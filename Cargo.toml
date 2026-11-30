@@ -6,6 +6,7 @@ description = "EDICT: authoritative persistent world simulation (state, ledger, 
 
 [lib]
 name = "edict"
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 blackaxiom-nexus = { path = "../blackaxiom-nexus" }

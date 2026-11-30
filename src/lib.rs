@@ -1,7 +1,9 @@
 //! EDICT: authoritative persistent world simulation.
 
+pub mod abi;
 pub mod diagnostics;
 pub mod domain;
+pub mod ext;
 pub mod scenario;
 pub mod module;
 pub mod ops;
@@ -9,5 +11,12 @@ pub mod rules;
 pub mod state;
 pub mod world;
 
-pub use rules::{Content, Expr, Rule};
-pub use world::{AdvanceResult, TickResult, World, WorldConfig};
+pub use diagnostics::{DecisionTrace, Report};
+pub use ext::{
+    ActiveRule, ActiveRuleKind, CollectionDef, CollectionKind, CollectionVisibility, CombineOp,
+    DomainProfile, LightweightModel, PendingOp, PendingOrder, PrecedenceGroup, ProcedureWindow,
+    ProposedEvent,
+};
+pub use rules::{ActionDef, Content, Expr, ResourceDef, Rule, RuleTrigger};
+pub use state::Phase;
+pub use world::{AdvanceResult, AutonomousIntent, DecisionHook, EventFilter, TickResult, World, WorldConfig};

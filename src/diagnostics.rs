@@ -40,3 +40,83 @@ pub fn counters(w: &World) -> Value {
         ("events_per_tick", (w.events().len() as i64 / ticks).into()),
     ])
 }
+
+/// Diagnostic trace of an autonomous decision (spec 27). Never stored in authoritative State.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionTrace {
+    pub tick: nexus::Tick,
+    pub actor_id: String,
+    pub intent_id: String,
+    pub action_id: String,
+    pub priority: i64,
+    pub outcome: String,
+    pub reason: String,
+}
+
+impl DecisionTrace {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("tick", self.tick.into()),
+            ("actor_id", self.actor_id.as_str().into()),
+            ("intent_id", self.intent_id.as_str().into()),
+            ("action_id", self.action_id.as_str().into()),
+            ("priority", self.priority.into()),
+            ("outcome", self.outcome.as_str().into()),
+            ("reason", self.reason.as_str().into()),
+        ])
+    }
+}
+
+/// Structured development report derived from committed events (spec 25). Read-only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub template_id: String,
+    pub event_ids: Vec<String>,
+    pub participants: Vec<String>,
+    pub place: Option<String>,
+    pub tick: nexus::Tick,
+    pub severity: String,
+    pub params: Value,
+}
+
+impl Report {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("template_id", self.template_id.as_str().into()),
+            ("event_ids", Value::List(self.event_ids.iter().map(|s| s.as_str().into()).collect())),
+            ("participants", Value::List(self.participants.iter().map(|s| s.as_str().into()).collect())),
+            ("place", self.place.as_deref().map_or(Value::Null, Value::from)),
+            ("tick", self.tick.into()),
+            ("severity", self.severity.as_str().into()),
+            ("params", self.params.clone()),
+        ])
+    }
+}
+
+/// Generates structured reports from committed events after `after_seq` without mutating world state.
+pub fn generate_reports(w: &World, after_seq: u64) -> Vec<Report> {
+    let mut reports = Vec::new();
+    for ev in w.events().iter().filter(|e| e.sequence > after_seq) {
+        let (template_id, severity) = match ev.event_type.as_str() {
+            "office.vacated" => ("report:office_vacated", "warning"),
+            "office.filled" => ("report:office_filled", "info"),
+            "commitment.expired" => ("report:commitment_expired", "warning"),
+            "commitment.fulfilled" => ("report:commitment_fulfilled", "info"),
+            "individual.deactivated" => ("report:individual_deactivated", "warning"),
+            "diagnostic.reactions_deferred" => ("report:reactions_deferred", "warning"),
+            "example:delivery_report" => ("report:delivery_completed", "info"),
+            _ => continue,
+        };
+        let place = ev.payload.get("place").and_then(Value::as_str).map(str::to_string);
+        reports.push(Report {
+            template_id: template_id.into(),
+            event_ids: vec![ev.event_id.clone()],
+            participants: ev.subject_ids.clone(),
+            place,
+            tick: ev.tick,
+            severity: severity.into(),
+            params: ev.payload.clone(),
+        });
+    }
+    reports
+}

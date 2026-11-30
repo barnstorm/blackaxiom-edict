@@ -8,6 +8,40 @@ use std::collections::BTreeMap;
 pub const FORMAT_VERSION: i64 = 2;
 pub const ENGINE_VERSION: &str = "0.1.0";
 
+/// Default tick phases (spec 17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Phase {
+    Clock = 1,
+    Commands = 2,
+    Scheduled = 3,
+    Periodic = 4,
+    Information = 5,
+    Decision = 6,
+    Resolution = 7,
+    Reactions = 8,
+    Projections = 9,
+    Commit = 10,
+}
+
+impl Phase {
+    pub fn from_u8(v: u8) -> Option<Phase> {
+        match v {
+            1 => Some(Phase::Clock),
+            2 => Some(Phase::Commands),
+            3 => Some(Phase::Scheduled),
+            4 => Some(Phase::Periodic),
+            5 => Some(Phase::Information),
+            6 => Some(Phase::Decision),
+            7 => Some(Phase::Resolution),
+            8 => Some(Phase::Reactions),
+            9 => Some(Phase::Projections),
+            10 => Some(Phase::Commit),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entity {
     pub id: String,
@@ -109,6 +143,8 @@ pub struct State {
     pub relationships: BTreeMap<String, Relationship>,
     pub rng: BTreeMap<String, RngStream>,
     pub scheduled: BTreeMap<(Tick, u64), Intent>,
+    /// Phase-aware scheduled work ordered by (due_tick, phase, priority, sequence) (spec 17, AT-20).
+    pub phase_work: BTreeMap<(Tick, u8, i64, u64), Intent>,
     pub receipts: BTreeMap<String, StoredReceipt>,
     /// Committed events whose reactions were deferred by a limit.
     pub deferred: Vec<String>,
@@ -131,6 +167,7 @@ impl State {
             relationships: BTreeMap::new(),
             rng: BTreeMap::new(),
             scheduled: BTreeMap::new(),
+            phase_work: BTreeMap::new(),
             receipts: BTreeMap::new(),
             deferred: Vec::new(),
             records: BTreeMap::new(),
@@ -182,39 +219,58 @@ impl State {
     }
 
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("world_id", self.world_id.as_str().into()),
-            ("tick", self.tick.into()),
-            ("revision", (self.revision as i64).into()),
-            ("seed", (self.seed as i64).into()),
-            ("next_id", (self.next_id as i64).into()),
-            ("next_event_seq", (self.next_event_seq as i64).into()),
-            ("next_sched", (self.next_sched as i64).into()),
-            ("entities", map_values(&self.entities, entity_value)),
-            ("accounts", map_values(&self.accounts, account_value)),
-            ("relationships", map_values(&self.relationships, relationship_value)),
-            (
-                "rng",
-                map_values(&self.rng, |r| Value::map([("state", (r.state as i64).into()), ("draws", (r.draws as i64).into())])),
+        let mut m = BTreeMap::new();
+        m.insert("world_id".to_string(), self.world_id.as_str().into());
+        m.insert("tick".into(), self.tick.into());
+        m.insert("revision".into(), (self.revision as i64).into());
+        m.insert("seed".into(), (self.seed as i64).into());
+        m.insert("next_id".into(), (self.next_id as i64).into());
+        m.insert("next_event_seq".into(), (self.next_event_seq as i64).into());
+        m.insert("next_sched".into(), (self.next_sched as i64).into());
+        m.insert("entities".into(), map_values(&self.entities, entity_value));
+        m.insert("accounts".into(), map_values(&self.accounts, account_value));
+        m.insert("relationships".into(), map_values(&self.relationships, relationship_value));
+        m.insert(
+            "rng".into(),
+            map_values(&self.rng, |r| Value::map([("state", (r.state as i64).into()), ("draws", (r.draws as i64).into())])),
+        );
+        m.insert(
+            "scheduled".into(),
+            Value::List(
+                self.scheduled
+                    .iter()
+                    .map(|((t, s), i)| Value::map([("tick", (*t).into()), ("seq", (*s as i64).into()), ("intent", i.to_value())]))
+                    .collect(),
             ),
-            (
-                "scheduled",
+        );
+        if !self.phase_work.is_empty() {
+            m.insert(
+                "phase_work".into(),
                 Value::List(
-                    self.scheduled
+                    self.phase_work
                         .iter()
-                        .map(|((t, s), i)| Value::map([("tick", (*t).into()), ("seq", (*s as i64).into()), ("intent", i.to_value())]))
+                        .map(|((t, ph, pr, s), i)| {
+                            Value::map([
+                                ("tick", (*t).into()),
+                                ("phase", (*ph as i64).into()),
+                                ("priority", (*pr).into()),
+                                ("seq", (*s as i64).into()),
+                                ("intent", i.to_value()),
+                            ])
+                        })
                         .collect(),
                 ),
-            ),
-            (
-                "receipts",
-                map_values(&self.receipts, |r| {
-                    Value::map([("hash", r.payload_hash.as_str().into()), ("receipt", r.receipt.to_value())])
-                }),
-            ),
-            ("deferred", Value::List(self.deferred.iter().map(|s| s.as_str().into()).collect())),
-            ("records", Value::Map(self.records.iter().map(|(k, m)| (k.clone(), Value::Map(m.clone()))).collect())),
-        ])
+            );
+        }
+        m.insert(
+            "receipts".into(),
+            map_values(&self.receipts, |r| {
+                Value::map([("hash", r.payload_hash.as_str().into()), ("receipt", r.receipt.to_value())])
+            }),
+        );
+        m.insert("deferred".into(), Value::List(self.deferred.iter().map(|s| s.as_str().into()).collect()));
+        m.insert("records".into(), Value::Map(self.records.iter().map(|(k, v)| (k.clone(), Value::Map(v.clone()))).collect()));
+        Value::Map(m)
     }
 
     pub fn hash(&self) -> String {
@@ -246,6 +302,15 @@ impl State {
         for x in list_of(v, "scheduled")? {
             s.scheduled.insert((req_int(x, "tick")?, req_int(x, "seq")? as u64), Intent::from_value(req(x, "intent")?)?);
         }
+        if let Some(pw) = v.get("phase_work") {
+            for x in pw.as_list().ok_or_else(|| bad("phase_work must be a list"))? {
+                let t = req_int(x, "tick")?;
+                let ph = u8::try_from(req_int(x, "phase")?).map_err(|_| bad("phase out of range"))?;
+                let pr = req_int(x, "priority")?;
+                let seq = req_int(x, "seq")? as u64;
+                s.phase_work.insert((t, ph, pr, seq), Intent::from_value(req(x, "intent")?)?);
+            }
+        }
         for (k, x) in map_of(v, "receipts")? {
             s.receipts.insert(
                 k.clone(),
@@ -264,15 +329,25 @@ impl State {
 
     /// Checks cross-record invariants. Used after restore.
     pub fn validate_references(&self) -> Result<()> {
+        self.validate_references_with_defs(&BTreeMap::new())
+    }
+
+    pub fn validate_references_with_defs(&self, defs: &BTreeMap<String, crate::rules::ResourceDef>) -> Result<()> {
         for a in self.accounts.values() {
             if !self.entities.contains_key(&a.owner) {
                 return Err(unknown(&a.owner));
             }
-            if a.balances.values().chain(a.reserved.values()).any(|q| *q < 0) {
-                return Err(bad("negative balance"));
+            if a.reserved.values().any(|q| *q < 0) {
+                return Err(bad("negative reservation"));
+            }
+            for (r, q) in &a.balances {
+                let allow_debt = defs.get(r).map_or(false, |d| d.allow_debt);
+                if !allow_debt && *q < 0 {
+                    return Err(bad("negative balance"));
+                }
             }
             for (r, q) in &a.reserved {
-                if *q > a.balance(r) {
+                if *q > a.balance(r).max(0) {
                     return Err(bad("reservation exceeds balance"));
                 }
             }

@@ -60,6 +60,7 @@ fn ping(id: &str) -> Intent {
         schema_version: 1,
         effective_tick: None,
         expected_revision: None,
+        execution_epoch: None,
         parameters: Value::map([("event_type", "example:ping".into())]),
     }
 }

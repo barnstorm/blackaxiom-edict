@@ -35,7 +35,7 @@ fn load(path: &str) -> Result<World, String> {
 }
 
 fn mk(id: String, ty: &str, p: Value) -> Intent {
-    Intent { operation_id: id, issuer_id: "host:bench".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, parameters: p }
+    Intent { operation_id: id, issuer_id: "host:bench".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: p }
 }
 
 fn run() -> Result<(), String> {
@@ -100,6 +100,18 @@ fn run() -> Result<(), String> {
                 std::process::exit(2);
             }
         }
+        "invariants" => {
+            let w = load(args.get(1).ok_or("missing checkpoint")?)?;
+            w.check_invariants().map_err(e)?;
+            println!("invariants ok (tick {}, state_hash {})", w.tick(), w.state_hash());
+        }
+        "reports" => {
+            let w = load(args.get(1).ok_or("missing checkpoint")?)?;
+            let after = num(&args, "--after", 0) as u64;
+            for r in diagnostics::generate_reports(&w, after) {
+                println!("{}", json::encode(&r.to_value()));
+            }
+        }
         "bench" => {
             let n = args.get(1).and_then(|v| v.parse::<usize>().ok()).ok_or("missing individual count")?;
             let ticks = num(&args, "--ticks", 10);
@@ -138,7 +150,7 @@ fn run() -> Result<(), String> {
                 ]))
             );
         }
-        _ => println!("usage: edict validate|scenario|batch|inspect|history|compare|bench (see source header)"),
+        _ => println!("usage: edict validate|scenario|batch|inspect|history|compare|invariants|reports|bench (see source header)"),
     }
     Ok(())
 }

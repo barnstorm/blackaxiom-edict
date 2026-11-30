@@ -215,7 +215,7 @@ pub fn modules() -> ModuleRegistry {
 }
 
 fn intent(id: &str, ty: &str, p: Value) -> Intent {
-    Intent { operation_id: id.into(), issuer_id: "host:scenario".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, parameters: p }
+    Intent { operation_id: id.into(), issuer_id: "host:scenario".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: p }
 }
 
 /// The setup commands, executed at tick 1. Settlement `place:s3` starts with no food.

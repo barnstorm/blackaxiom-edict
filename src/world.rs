@@ -1,15 +1,17 @@
 //! The world: command intake, tick pipeline, reactions, queries, persistence.
 
+use crate::diagnostics::DecisionTrace;
 use crate::domain;
 use crate::module::{Batch, Module, ModuleContext, ModuleRegistry};
 use crate::ops::{self, Op, COMMAND_TYPES, EMIT};
 use crate::rules::Content;
-use crate::state::{self, account_projection, bad, entity_projection, relationship_projection, State};
+use crate::state::{self, account_projection, bad, entity_projection, relationship_projection, Phase, State};
 use nexus::message::{req, req_int, req_str};
 use nexus::{
     cap, json, ErrorCode, Event, Frontier, Intent, NexusError, Observer, Provider, Receipt, Result, ServiceDescriptor, Status, Tick, Value,
 };
 use nexus::provider::{EventPage, ProjectionPage, ValidationResult};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Debug)]
@@ -20,6 +22,14 @@ pub struct WorldConfig {
     pub max_events_per_tick: usize,
     /// When non-empty, only these issuers may submit commands.
     pub authorised_issuers: BTreeSet<String>,
+    /// Enables non-authoritative decision traces (spec 27, AT-24). Never affects state hash.
+    pub diagnostics_enabled: bool,
+    /// Decision budget: maximum candidate actions evaluated per actor per tick (spec 14.4).
+    pub max_candidates_per_decision: usize,
+    /// Minimum score threshold for declarative autonomous action selection (spec 14.3).
+    pub min_decision_score: i64,
+    /// Domain profile controlling active modules (Addendum 01 §E2).
+    pub profile: crate::ext::DomainProfile,
 }
 
 impl WorldConfig {
@@ -30,8 +40,40 @@ impl WorldConfig {
             max_reaction_depth: 8,
             max_events_per_tick: 10_000,
             authorised_issuers: BTreeSet::new(),
+            diagnostics_enabled: false,
+            max_candidates_per_decision: 64,
+            min_decision_score: 0,
+            profile: crate::ext::DomainProfile::PersistentSociety,
         }
     }
+}
+
+/// Filter for journal queries (spec 20).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventFilter {
+    pub min_tick: Option<Tick>,
+    pub max_tick: Option<Tick>,
+    pub entity_id: Option<String>,
+    pub event_type: Option<String>,
+    pub correlation_id: Option<String>,
+}
+
+/// Autonomous intent collected at phase 6 and resolved in stable order at phase 7 (spec 15.1, 15.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutonomousIntent {
+    pub intent_id: String,
+    pub actor_id: String,
+    pub action_id: String,
+    pub parameters: Value,
+    pub priority: i64,
+    pub due_tick: Tick,
+}
+
+/// Phase-6 decision-module hook (NEXUS spec 11 B1/B2, EDICT spec 14.3).
+/// Receives an immutable phase view and returns autonomous intents without mutating committed state.
+pub trait DecisionHook {
+    fn collect(&mut self, view: &State, tick: Tick, budget: usize) -> Result<Vec<AutonomousIntent>>;
+    fn boxed_clone(&self) -> Box<dyn DecisionHook>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +92,6 @@ pub struct AdvanceResult {
     pub complete: bool,
 }
 
-#[derive(Clone)]
 pub struct World {
     cfg: WorldConfig,
     content: Content,
@@ -59,6 +100,33 @@ pub struct World {
     log: Vec<Intent>,
     tick_events: usize,
     modules: ModuleRegistry,
+    traces: Vec<DecisionTrace>,
+    decision_hook: Option<Box<dyn DecisionHook>>,
+    current_phase: u8,
+    /// Addendum 01: Active rule instances, decision authority leases, and pending op counter.
+    active_rules: Vec<crate::ext::ActiveRule>,
+    decision_leases: nexus::LeaseManager,
+    next_pending_seq: u64,
+}
+
+impl Clone for World {
+    fn clone(&self) -> World {
+        World {
+            cfg: self.cfg.clone(),
+            content: self.content.clone(),
+            state: self.state.clone(),
+            journal: self.journal.clone(),
+            log: self.log.clone(),
+            tick_events: self.tick_events,
+            modules: self.modules.clone(),
+            traces: self.traces.clone(),
+            decision_hook: self.decision_hook.as_ref().map(|h| h.boxed_clone()),
+            current_phase: self.current_phase,
+            active_rules: self.active_rules.clone(),
+            decision_leases: self.decision_leases.clone(),
+            next_pending_seq: self.next_pending_seq,
+        }
+    }
 }
 
 fn rev_string(r: u64) -> String {
@@ -69,7 +137,255 @@ impl World {
     pub fn create(cfg: WorldConfig, content: Content) -> Result<World> {
         nexus::QualifiedId::parse(&format!("edict:{}", cfg.world_id))?;
         let state = State::new(&cfg.world_id, cfg.seed);
-        Ok(World { cfg, content, state, journal: Vec::new(),         log: Vec::new(), tick_events: 0, modules: ModuleRegistry::default() })
+        Ok(World {
+            cfg,
+            content,
+            state,
+            journal: Vec::new(),
+            log: Vec::new(),
+            tick_events: 0,
+            modules: ModuleRegistry::default(),
+            traces: Vec::new(),
+            decision_hook: None,
+            current_phase: 0,
+            active_rules: Vec::new(),
+            decision_leases: nexus::LeaseManager::new(),
+            next_pending_seq: 1,
+        })
+    }
+
+    // ---------------------------------------------------------------- Addendum 01: Collections, Active Rules, Procedures, Stabilization & Decision Authority
+
+    pub fn create_collection(&mut self, def: crate::ext::CollectionDef) -> Result<()> {
+        crate::ext::create_collection(&mut self.state, def)?;
+        self.state.revision += 1;
+        Ok(())
+    }
+
+    pub fn collection_insert(&mut self, coll_id: &str, item_id: &str) -> Result<()> {
+        crate::ext::collection_insert(&mut self.state, coll_id, item_id)?;
+        self.state.revision += 1;
+        Ok(())
+    }
+
+    pub fn collection_move(&mut self, from_coll: &str, to_coll: &str, item_id: &str) -> Result<u64> {
+        let backup = self.state.clone();
+        match crate::ext::collection_move(&mut self.state, from_coll, to_coll, item_id) {
+            Ok(inc) => {
+                self.state.revision += 1;
+                Ok(inc)
+            }
+            Err(e) => {
+                self.state = backup;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn collection_shuffle(&mut self, coll_id: &str) -> Result<()> {
+        crate::ext::collection_shuffle(&mut self.state, coll_id)?;
+        self.state.revision += 1;
+        Ok(())
+    }
+
+    pub fn read_collection(&self, coll_id: &str, observer: &Observer) -> Result<Value> {
+        crate::ext::read_collection(&self.state, coll_id, observer)
+    }
+
+    pub fn incarnation_of(&self, entity_id: &str) -> u64 {
+        crate::ext::incarnation_of(&self.state, entity_id)
+    }
+
+    pub fn validate_incarnation(&self, entity_id: &str, expected: u64) -> Result<()> {
+        crate::ext::validate_incarnation(&self.state, entity_id, expected)
+    }
+
+    pub fn add_active_rule(&mut self, rule: crate::ext::ActiveRule) -> Result<()> {
+        let mut next = self.active_rules.clone();
+        next.push(rule);
+        crate::ext::validate_derived_dependencies(&next)?;
+        self.active_rules = next;
+        Ok(())
+    }
+
+    pub fn compute_derived(&self, entity_id: &str, field: &str, base_value: i64) -> i64 {
+        crate::ext::compute_derived(&self.state, entity_id, field, base_value, &self.active_rules)
+    }
+
+    pub fn evaluate_cost(&self, op_type: &str, actor: Option<&str>, base_cost: i64) -> Result<i64> {
+        crate::ext::evaluate_cost_and_restrictions(&self.state, op_type, actor, base_cost, &self.active_rules)
+    }
+
+    pub fn resolve_proposed(&self, proposal: crate::ext::ProposedEvent) -> crate::ext::ProposedEvent {
+        crate::ext::resolve_proposed_event(&self.state, proposal, &self.active_rules)
+    }
+
+    /// Mandatory stabilization loop (E6, ED-AT-14, ED-AT-15): deactivates active entities whose
+    /// derived `field <= threshold` until quiescent. Aborts uncommitted changes if `max_iterations` is exceeded.
+    pub fn stabilize_threshold(&mut self, field: &str, threshold: i64, max_iterations: usize) -> Result<Vec<String>> {
+        let backup = self.state.clone();
+        let mut removed = Vec::new();
+        for _ in 0..max_iterations {
+            let failing: Vec<String> = self
+                .state
+                .entities
+                .values()
+                .filter(|e| {
+                    if !e.active {
+                        return false;
+                    }
+                    let Some(base) = e.attrs.get(field).and_then(Value::as_int) else { return false };
+                    crate::ext::compute_derived(&self.state, &e.id, field, base, &self.active_rules) <= threshold
+                })
+                .map(|e| e.id.clone())
+                .collect();
+            if failing.is_empty() {
+                if !removed.is_empty() {
+                    self.state.revision += 1;
+                }
+                return Ok(removed);
+            }
+            for id in failing {
+                if let Some(e) = self.state.entities.get_mut(&id) {
+                    e.active = false;
+                    e.revision += 1;
+                }
+                removed.push(id);
+            }
+        }
+        self.state = backup;
+        Err(NexusError::new(ErrorCode::WorkLimitReached, "stabilization limit exceeded; aborted uncommitted unit"))
+    }
+
+    /// Opens an authoritative procedure window without advancing the logical tick (E7.2, ED-AT-20).
+    pub fn open_window(&mut self, window: crate::ext::ProcedureWindow) -> Result<()> {
+        let wid = window.window_id.clone();
+        let val = window.to_value();
+        self.state.records.entry("windows".into()).or_default().insert(wid, val);
+        self.state.revision += 1;
+        Ok(())
+    }
+
+    /// Submits an operation to an open procedure window (checking active_actor and permitted_ops; ED-AT-18, ED-AT-20).
+    pub fn submit_window_op(
+        &mut self,
+        window_id: &str,
+        actor: &str,
+        op_id: &str,
+        op_type: &str,
+        parameters: Value,
+        base_cost: i64,
+        priority: i64,
+    ) -> Result<crate::ext::PendingOp> {
+        let wv = self.state.rec("windows", window_id).ok_or_else(|| state::unknown(window_id))?.clone();
+        let mut win = crate::ext::ProcedureWindow::from_value(&wv).ok_or_else(|| bad("corrupt window"))?;
+        if !win.open {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("window {window_id} is closed")));
+        }
+        if win.active_actor != actor {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} does not have priority in {window_id}")));
+        }
+        if !win.permitted_ops.is_empty() && !win.permitted_ops.contains(op_type) {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{op_type} not permitted in {window_id}")));
+        }
+        let cost = self.evaluate_cost(op_type, Some(actor), base_cost)?;
+        let seq = self.next_pending_seq;
+        self.next_pending_seq += 1;
+        let pop = crate::ext::PendingOp {
+            op_id: op_id.into(),
+            actor: actor.into(),
+            op_type: op_type.into(),
+            parameters,
+            cost_paid: cost,
+            priority,
+            seq,
+            cancelled: false,
+        };
+        win.passes.clear();
+        self.state.records.entry("windows".into()).or_default().insert(window_id.into(), win.to_value());
+        self.state.records.entry("pending_ops".into()).or_default().insert(op_id.into(), pop.to_value());
+        self.state.revision += 1;
+        Ok(pop)
+    }
+
+    /// Cancels a pending operation on the stack without refunding legally paid costs (E5.2, ED-AT-17).
+    pub fn cancel_pending_op(&mut self, op_id: &str) -> Result<()> {
+        let pv = self.state.rec("pending_ops", op_id).ok_or_else(|| state::unknown(op_id))?.clone();
+        let mut pop = crate::ext::PendingOp::from_value(&pv).ok_or_else(|| bad("corrupt pending op"))?;
+        pop.cancelled = true;
+        self.state.records.entry("pending_ops".into()).or_default().insert(op_id.into(), pop.to_value());
+        self.state.revision += 1;
+        Ok(())
+    }
+
+    /// Resolves the next pending operation according to `order` (FIFO, LIFO stack, or Priority; ED-AT-17, ED-AT-20).
+    /// Increments revision without advancing logical tick.
+    pub fn resolve_boundary(&mut self, order: crate::ext::PendingOrder) -> Result<Option<crate::ext::PendingOp>> {
+        let mut ops: Vec<crate::ext::PendingOp> = self
+            .state
+            .recs("pending_ops")
+            .filter_map(|(_, v)| crate::ext::PendingOp::from_value(v))
+            .collect();
+        if ops.is_empty() {
+            return Ok(None);
+        }
+        match order {
+            crate::ext::PendingOrder::Fifo => ops.sort_by_key(|o| o.seq),
+            crate::ext::PendingOrder::Lifo => ops.sort_by_key(|o| Reverse(o.seq)),
+            crate::ext::PendingOrder::Priority => ops.sort_by_key(|o| (Reverse(o.priority), o.seq)),
+        }
+        let next = ops.remove(0);
+        if let Some(map) = self.state.records.get_mut("pending_ops") {
+            map.remove(&next.op_id);
+        }
+        self.state.revision += 1;
+        Ok(Some(next))
+    }
+
+    pub fn read_windows(&self) -> Vec<crate::ext::ProcedureWindow> {
+        self.state.recs("windows").filter_map(|(_, v)| crate::ext::ProcedureWindow::from_value(v)).collect()
+    }
+
+    pub fn read_pending_operations(&self) -> Vec<crate::ext::PendingOp> {
+        self.state.recs("pending_ops").filter_map(|(_, v)| crate::ext::PendingOp::from_value(v)).collect()
+    }
+
+    /// Registers a decision provider for `scope`, rejecting overlapping authority (E9, ED-A020).
+    pub fn register_decision_provider(&mut self, scope: &str, provider_id: &str) -> Result<nexus::Lease> {
+        self.decision_leases.grant(scope, provider_id)
+    }
+
+    /// Transfers decision authority at a safe boundary, revoking old epoch and granting a higher epoch (ED-AT-24).
+    pub fn transfer_decision_authority(&mut self, scope: &str, new_provider_id: &str) -> Result<nexus::Lease> {
+        self.decision_leases.transfer(scope, new_provider_id)
+    }
+
+    pub fn validate_decision_epoch(&self, scope: &str, provider_id: &str, epoch: u64) -> Result<()> {
+        self.decision_leases.validate(scope, provider_id, epoch)
+    }
+
+    pub fn set_decision_hook(&mut self, hook: Box<dyn DecisionHook>) {
+        self.decision_hook = Some(hook);
+    }
+
+    pub fn decision_traces(&self) -> &[DecisionTrace] {
+        &self.traces
+    }
+
+    /// Creates an isolated hypothetical branch without affecting the parent world (NEXUS branch.clone).
+    pub fn branch_clone(&self) -> World {
+        self.clone()
+    }
+
+    /// Closes the world and returns a final summary envelope (spec 21).
+    pub fn close(self) -> Value {
+        Value::map([
+            ("world_id", self.cfg.world_id.as_str().into()),
+            ("tick", self.state.tick.into()),
+            ("revision", self.revision().as_str().into()),
+            ("state_hash", self.state.hash().as_str().into()),
+            ("events", (self.journal.len() as i64).into()),
+        ])
     }
 
     pub fn instance_id(&self) -> String {
@@ -154,6 +470,17 @@ impl World {
         if intent.schema_version != 1 {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "unsupported command schema version"));
         }
+        if !self.cfg.profile.supports_society() && crate::domain::is_command(&intent.action_type) {
+            return Err(NexusError::new(
+                ErrorCode::MissingCapability,
+                format!("profile {} does not activate society command {}", self.cfg.profile.as_str(), intent.action_type),
+            ));
+        }
+        if let (Some(epoch), Some(actor)) = (intent.execution_epoch, intent.actor_ref.as_deref()) {
+            if self.decision_leases.current(actor).is_some() {
+                self.decision_leases.validate(actor, &intent.issuer_id, epoch)?;
+            }
+        }
         if !COMMAND_TYPES.contains(&intent.action_type.as_str()) && intent.action_type != EMIT {
             return Err(bad(&format!("unknown command type {:?}", intent.action_type)));
         }
@@ -193,16 +520,46 @@ impl World {
         }
     }
 
+    /// Schedules work for a specific `(due_tick, phase, priority)` (spec 17, AT-20).
+    /// If `due_tick == current tick` and `phase` has already passed (or the tick already completed),
+    /// the work is automatically scheduled for `due_tick + 1`.
+    pub fn schedule_work(&mut self, due_tick: Tick, phase: Phase, priority: i64, intent: Intent) -> Result<Receipt> {
+        if due_tick < self.state.tick {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("due_tick {due_tick} is in the past")));
+        }
+        Op::parse(&intent.action_type, &intent.parameters)?;
+        let effective_tick = if due_tick == self.state.tick && (self.current_phase == 0 || (phase as u8) <= self.current_phase) {
+            due_tick + 1
+        } else {
+            due_tick
+        };
+        let mut canonical = intent.clone();
+        canonical.effective_tick = None;
+        canonical.expected_revision = None;
+        let hash = canonical.payload_hash();
+        let r = Receipt::new(&intent.operation_id, Status::Queued);
+        let seq = self.state.next_sched;
+        self.state.next_sched += 1;
+        let mut stored = intent;
+        stored.effective_tick = Some(effective_tick);
+        self.state.phase_work.insert((effective_tick, phase as u8, priority, seq), stored);
+        self.state.receipts.insert(r.operation_id.clone(), state::StoredReceipt { payload_hash: hash, receipt: r.clone() });
+        Ok(r)
+    }
+
     // ---------------------------------------------------------------- time
 
     pub fn step(&mut self) -> Result<TickResult> {
-        let backup = (self.state.clone(), self.journal.len(), self.log.len());
+        let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len());
         match self.step_inner() {
             Ok(r) => Ok(r),
             Err(e) => {
                 self.state = backup.0;
                 self.journal.truncate(backup.1);
                 self.log.truncate(backup.2);
+                self.modules = backup.3;
+                self.traces.truncate(backup.4);
+                self.current_phase = 0;
                 Err(e)
             }
         }
@@ -223,23 +580,36 @@ impl World {
         Ok(AdvanceResult { tick: self.state.tick, steps, complete: true })
     }
 
-    fn step_inner(&mut self) -> Result<TickResult> {
-        // Phase 1: clock.
-        self.state.tick += 1;
-        self.tick_events = 0;
-        let mut queue: VecDeque<(String, u32)> = std::mem::take(&mut self.state.deferred).into_iter().map(|id| (id, 0)).collect();
-
-        // Phase 2: maintenance (expiry, decay).
-        let mut maint = domain::expire(&mut self.state);
-        maint.extend(domain::decay(&mut self.state));
-        if !maint.is_empty() {
-            self.state.revision += 1;
-            for e in self.commit(maint, &[], None, None)? {
+    fn run_phase_work(&mut self, tick: Tick, phase: Phase, queue: &mut VecDeque<(String, u32)>) -> Result<usize> {
+        let ph = phase as u8;
+        let keys: Vec<(Tick, u8, i64, u64)> = self
+            .state
+            .phase_work
+            .range(..=(tick, ph, i64::MAX, u64::MAX))
+            .filter(|((t, p, _, _), _)| *t < tick || (*t == tick && *p <= ph))
+            .map(|(k, _)| *k)
+            .collect();
+        let mut count = 0;
+        for k in keys {
+            let intent = self.state.phase_work.remove(&k).unwrap();
+            for e in self.execute(&intent)? {
                 queue.push_back((e.event_id, 0));
             }
+            count += 1;
         }
-        // Phases 2-3: due commands (scheduled work shares the same ordered queue).
+        Ok(count)
+    }
+
+    fn step_inner(&mut self) -> Result<TickResult> {
+        // Phase 1: advance logical clock.
+        self.current_phase = Phase::Clock as u8;
+        self.state.tick += 1;
+        self.tick_events = 0;
         let tick = self.state.tick;
+        let mut queue: VecDeque<(String, u32)> = std::mem::take(&mut self.state.deferred).into_iter().map(|id| (id, 0)).collect();
+
+        // Phase 2: due host commands + phase-2 scheduled work.
+        self.current_phase = Phase::Commands as u8;
         let due: Vec<(Tick, u64)> = self.state.scheduled.range(..=(tick, u64::MAX)).map(|(k, _)| *k).collect();
         let mut executed = 0;
         for key in due {
@@ -249,21 +619,148 @@ impl World {
             }
             executed += 1;
         }
+        executed += self.run_phase_work(tick, Phase::Commands, &mut queue)?;
 
-        // Phase 5: module decision phase.
+        // Phase 3: due scheduled actions and expirations.
+        self.current_phase = Phase::Scheduled as u8;
+        let exp = domain::expire(&mut self.state, &self.content.resources);
+        if !exp.is_empty() {
+            self.state.revision += 1;
+            for e in self.commit(exp, &[], None, None)? {
+                queue.push_back((e.event_id, 0));
+            }
+        }
+        executed += self.run_phase_work(tick, Phase::Scheduled, &mut queue)?;
+
+        // Phase 4: periodic resource and relationship updates + scheduled rules.
+        self.current_phase = Phase::Periodic as u8;
+        let dec = domain::decay(&mut self.state);
+        if !dec.is_empty() {
+            self.state.revision += 1;
+            for e in self.commit(dec, &[], None, None)? {
+                queue.push_back((e.event_id, 0));
+            }
+        }
+        for e in self.run_scheduled_rules(tick)? {
+            queue.push_back((e.event_id, 0));
+        }
+        executed += self.run_phase_work(tick, Phase::Periodic, &mut queue)?;
+
+        // Phase 5: information delivery and belief updates.
+        self.current_phase = Phase::Information as u8;
+        let deliv = domain::deliver_information(&mut self.state);
+        if !deliv.is_empty() {
+            self.state.revision += 1;
+            for e in self.commit(deliv, &[], None, None)? {
+                queue.push_back((e.event_id, 0));
+            }
+        }
+        executed += self.run_phase_work(tick, Phase::Information, &mut queue)?;
+
+        // Phase 6: goal evaluation, office vacancy appointments, declarative actions, decision hook, and module decision phase.
+        self.current_phase = Phase::Decision as u8;
+        let goal_evs = domain::evaluate_goals(&mut self.state);
+        if !goal_evs.is_empty() {
+            self.state.revision += 1;
+            for e in self.commit(goal_evs, &[], None, None)? {
+                queue.push_back((e.event_id, 0));
+            }
+        }
+        let appts = domain::fill_vacancies(&mut self.state);
+        if !appts.is_empty() {
+            self.state.revision += 1;
+            for e in self.commit(appts, &[], None, None)? {
+                queue.push_back((e.event_id, 0));
+            }
+        }
+        let mut auto_intents = self.collect_declarative_intents(tick);
+        if let Some(mut hook) = self.decision_hook.take() {
+            let res = hook.collect(&self.state, tick, self.cfg.max_candidates_per_decision);
+            self.decision_hook = Some(hook);
+            auto_intents.extend(res?);
+        }
         for e in self.run_modules(&[], None, &mut |m, ctx| m.handle_phase(ctx, "decision"))? {
             queue.push_back((e.event_id, 0));
         }
+        executed += self.run_phase_work(tick, Phase::Decision, &mut queue)?;
+
+        // Phase 7: resolve autonomous intents in stable order (spec 15.3, AT-07).
+        self.current_phase = Phase::Resolution as u8;
+        auto_intents.sort_by(|a, b| {
+            (Reverse(a.priority), a.due_tick, &a.actor_id, &a.intent_id)
+                .cmp(&(Reverse(b.priority), b.due_tick, &b.actor_id, &b.intent_id))
+        });
+        for ai in auto_intents {
+            let outcome = if domain::explicitly_denied(&self.state, &ai.actor_id, &ai.action_id) {
+                Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is denied {}", ai.actor_id, ai.action_id)))
+            } else {
+                Op::parse(&ai.action_id, &ai.parameters)
+                    .and_then(|op| self.transact(&[op], &[], Some(ai.intent_id.clone()), Some(ai.actor_id.clone())))
+            };
+            match outcome {
+                Ok(events) => {
+                    for e in events {
+                        queue.push_back((e.event_id, 0));
+                    }
+                    if self.cfg.diagnostics_enabled {
+                        self.traces.push(DecisionTrace {
+                            tick,
+                            actor_id: ai.actor_id,
+                            intent_id: ai.intent_id,
+                            action_id: ai.action_id,
+                            priority: ai.priority,
+                            outcome: "completed".into(),
+                            reason: String::new(),
+                        });
+                    }
+                }
+                Err(e) if e.code == ErrorCode::Internal => return Err(e),
+                Err(e) => {
+                    if self.cfg.diagnostics_enabled {
+                        self.traces.push(DecisionTrace {
+                            tick,
+                            actor_id: ai.actor_id,
+                            intent_id: ai.intent_id,
+                            action_id: ai.action_id,
+                            priority: ai.priority,
+                            outcome: "rejected".into(),
+                            reason: e.message,
+                        });
+                    }
+                }
+            }
+        }
+        executed += self.run_phase_work(tick, Phase::Resolution, &mut queue)?;
 
         // Phase 8: reactions.
+        self.current_phase = Phase::Reactions as u8;
         let deferred = self.react(queue)?;
 
-        // Phase 10: commit is implicit; state, journal and receipts are already consistent.
+        // Phase 9: terminal conditions and projections.
+        self.current_phase = Phase::Projections as u8;
+        executed += self.run_phase_work(tick, Phase::Projections, &mut VecDeque::new())?;
+
+        // Phase 10: commit.
+        self.current_phase = 0;
         Ok(TickResult { tick, commands_executed: executed, events_committed: self.tick_events, reactions_deferred: deferred })
     }
 
     fn execute(&mut self, intent: &Intent) -> Result<Vec<Event>> {
-        let outcome = Op::parse(&intent.action_type, &intent.parameters)
+        let auth_check = if let Some(actor) = &intent.actor_ref {
+            if domain::explicitly_denied(&self.state, actor, &intent.action_type) {
+                Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} is denied {}", intent.action_type)))
+            } else if intent.parameters.get("require_authority").and_then(Value::as_bool) == Some(true)
+                && !domain::authorised(&self.state, actor, &intent.action_type)
+            {
+                Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} lacks authority for {}", intent.action_type)))
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        let outcome = auth_check
+            .and_then(|_| Op::parse(&intent.action_type, &intent.parameters))
             .and_then(|op| self.transact(&[op], &[], Some(intent.operation_id.clone()), intent.actor_ref.clone()));
         let mut receipt = Receipt::new(&intent.operation_id, Status::Completed);
         let events = match outcome {
@@ -291,7 +788,7 @@ impl World {
         let backup = needs_backup.then(|| self.state.clone());
         let mut pend = Vec::new();
         for op in ops {
-            match ops::apply(&mut self.state, &self.content.resources, op) {
+            match ops::apply_with_defs(&mut self.state, &self.content.resources, &self.content.resource_defs, op) {
                 Ok(p) => pend.extend(p),
                 Err(e) => {
                     if let Some(b) = backup {
@@ -338,8 +835,210 @@ impl World {
         Ok(out)
     }
 
+    fn rule_on_cooldown(&self, rule_id: &str, cooldown: Option<Tick>) -> bool {
+        let Some(cd) = cooldown else { return false };
+        if cd <= 0 {
+            return false;
+        }
+        self.state
+            .rec("rule_cooldowns", rule_id)
+            .and_then(|r| r.get("last_tick"))
+            .and_then(Value::as_int)
+            .map_or(false, |last| self.state.tick - last < cd)
+    }
+
+    fn record_rule_fired(&mut self, rule_id: &str) {
+        let tick = self.state.tick;
+        if self.state.rec("rule_cooldowns", rule_id).is_some() {
+            self.state.update("rule_cooldowns", rule_id, vec![("last_tick", tick.into())]);
+        } else {
+            self.state.put_new("rule_cooldowns", rule_id, "rule_cooldown", vec![("last_tick", tick.into())]);
+        }
+    }
+
+    fn fire_rule(&mut self, rule: &crate::rules::Rule, ev: &Event, causes: &[String]) -> Result<Vec<Event>> {
+        let verdict = match &rule.condition {
+            None => Ok(true),
+            Some(c) => c
+                .eval(&mut self.state, Some(ev))
+                .and_then(|v| v.as_bool().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "condition must be boolean"))),
+        };
+        match verdict {
+            Ok(true) => {}
+            Ok(false) => return Ok(Vec::new()),
+            Err(e) => {
+                self.rule_failed(&rule.id, ev, &e)?;
+                return Ok(Vec::new());
+            }
+        }
+        if rule.cooldown.is_some() {
+            self.record_rule_fired(&rule.id);
+        }
+        let applied = rule
+            .effects
+            .iter()
+            .map(|f| f.instantiate(&mut self.state, ev))
+            .collect::<Result<Vec<Op>>>()
+            .and_then(|ops| self.transact(&ops, causes, ev.correlation_id.clone(), None));
+        match applied {
+            Ok(events) => Ok(events),
+            Err(e) if e.code == ErrorCode::Internal => Err(e),
+            Err(e) => {
+                self.rule_failed(&rule.id, ev, &e)?;
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn run_scheduled_rules(&mut self, tick: Tick) -> Result<Vec<Event>> {
+        let mut out = Vec::new();
+        let synthetic = Event {
+            event_id: format!("scheduled:{tick}"),
+            source: self.instance_id(),
+            sequence: 0,
+            tick,
+            event_type: "scheduled".into(),
+            actor_id: None,
+            subject_ids: vec![],
+            payload: Value::map([("tick", tick.into())]),
+            cause_event_ids: vec![],
+            correlation_id: None,
+            visibility: "public".into(),
+            schema_version: 1,
+        };
+        for ri in 0..self.content.rules.len() {
+            let rule = self.content.rules[ri].clone();
+            if let crate::rules::RuleTrigger::Scheduled { every } = rule.trigger_kind {
+                if tick > 0 && tick % every == 0 && !self.rule_on_cooldown(&rule.id, rule.cooldown) {
+                    out.extend(self.fire_rule(&rule, &synthetic, &[])?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Explicitly triggers rules registered with `{"host": "<name>"}` (spec 16.1).
+    pub fn trigger_host_rules(&mut self, trigger_name: &str, payload: Value) -> Result<Vec<Event>> {
+        let synthetic = Event {
+            event_id: format!("host_trigger:{trigger_name}:{}", self.state.tick),
+            source: self.instance_id(),
+            sequence: 0,
+            tick: self.state.tick,
+            event_type: format!("host:{trigger_name}"),
+            actor_id: None,
+            subject_ids: vec![],
+            payload,
+            cause_event_ids: vec![],
+            correlation_id: Some(format!("host_trigger:{trigger_name}")),
+            visibility: "public".into(),
+            schema_version: 1,
+        };
+        let mut out = Vec::new();
+        for ri in 0..self.content.rules.len() {
+            let rule = self.content.rules[ri].clone();
+            if matches!(&rule.trigger_kind, crate::rules::RuleTrigger::Host(n) if n == trigger_name)
+                && !self.rule_on_cooldown(&rule.id, rule.cooldown)
+            {
+                out.extend(self.fire_rule(&rule, &synthetic, &[])?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Evaluates declarative `Content::actions` for active individuals with active goals (spec 14.2-14.4).
+    fn collect_declarative_intents(&mut self, tick: Tick) -> Vec<AutonomousIntent> {
+        if self.content.actions.is_empty() {
+            return Vec::new();
+        }
+        let mut actors_with_goals: BTreeSet<String> = BTreeSet::new();
+        for (_, g) in self.state.recs("goals") {
+            if g.get("status").and_then(Value::as_str) == Some("active") {
+                if let Some(ind) = g.get("individual").and_then(Value::as_str) {
+                    if self.state.rec("individuals", ind).and_then(|r| r.get("status")).and_then(Value::as_str) == Some("active") {
+                        actors_with_goals.insert(ind.to_string());
+                    }
+                }
+            }
+        }
+        let mut intents = Vec::new();
+        for actor in actors_with_goals {
+            let caps: Vec<String> = self
+                .state
+                .rec("individuals", &actor)
+                .and_then(|r| r.get("capabilities"))
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let ctx_ev = Event {
+                event_id: format!("decision:{tick}:{actor}"),
+                source: self.instance_id(),
+                sequence: 0,
+                tick,
+                event_type: "decision".into(),
+                actor_id: Some(actor.clone()),
+                subject_ids: vec![actor.clone()],
+                payload: Value::map([("actor_id", actor.as_str().into()), ("tick", tick.into())]),
+                cause_event_ids: vec![],
+                correlation_id: None,
+                visibility: "public".into(),
+                schema_version: 1,
+            };
+            let mut best: Option<(i64, String, String, Value)> = None;
+            let actions = self.content.actions.clone();
+            for act in actions.iter().take(self.cfg.max_candidates_per_decision) {
+                if !act.required_capabilities.iter().all(|rc| caps.contains(rc)) {
+                    continue;
+                }
+                if let Some(pre) = &act.precondition {
+                    if !matches!(pre.eval(&mut self.state, Some(&ctx_ev)), Ok(Value::Bool(true))) {
+                        continue;
+                    }
+                }
+                let sc = act.score();
+                if sc < self.cfg.min_decision_score {
+                    continue;
+                }
+                let mut params = BTreeMap::new();
+                let mut ok = true;
+                for (k, e) in &act.parameters {
+                    match e.eval(&mut self.state, Some(&ctx_ev)) {
+                        Ok(v) => {
+                            params.insert(k.clone(), v);
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let take = match &best {
+                    None => true,
+                    Some((bsc, bid, _, _)) => sc > *bsc || (sc == *bsc && act.id < *bid),
+                };
+                if take {
+                    best = Some((sc, act.id.clone(), act.command.clone(), Value::Map(params)));
+                }
+            }
+            if let Some((sc, act_id, cmd_name, params)) = best {
+                intents.push(AutonomousIntent {
+                    intent_id: format!("auto:{tick}:{actor}:{act_id}"),
+                    actor_id: actor,
+                    action_id: cmd_name,
+                    parameters: params,
+                    priority: sc,
+                    due_tick: tick,
+                });
+            }
+        }
+        intents
+    }
+
     fn react(&mut self, mut queue: VecDeque<(String, u32)>) -> Result<usize> {
         let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
         let mut deferred: Vec<String> = Vec::new();
         while let Some((eid, depth)) = queue.pop_front() {
             if self.tick_events >= self.cfg.max_events_per_tick {
@@ -351,46 +1050,33 @@ impl World {
             let ev = self.journal.get(seq - 1).cloned().ok_or_else(|| internal("missing event"))?;
             for ri in 0..self.content.rules.len() {
                 let rule = &self.content.rules[ri];
-                if rule.trigger != ev.event_type {
+                let matches_trigger = match &rule.trigger_kind {
+                    crate::rules::RuleTrigger::Event(t) => t == &ev.event_type,
+                    crate::rules::RuleTrigger::StateTransition { event_type } => event_type == &ev.event_type,
+                    _ => false,
+                };
+                if !matches_trigger {
+                    continue;
+                }
+                if seen.contains(&(rule.id.clone(), ev.event_id.clone())) {
                     continue;
                 }
                 if rule.max_per_tick.map_or(false, |m| counts.get(&rule.id).copied().unwrap_or(0) >= m) {
                     continue;
                 }
-                let rule = rule.clone();
-                let verdict = match &rule.condition {
-                    None => Ok(true),
-                    Some(c) => c
-                        .eval(&mut self.state, Some(&ev))
-                        .and_then(|v| v.as_bool().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "condition must be boolean"))),
-                };
-                match verdict {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(e) => {
-                        self.rule_failed(&rule.id, &ev, &e)?;
-                        continue;
-                    }
+                if self.rule_on_cooldown(&rule.id, rule.cooldown) {
+                    continue;
                 }
+                let rule = rule.clone();
+                seen.insert((rule.id.clone(), ev.event_id.clone()));
                 *counts.entry(rule.id.clone()).or_insert(0) += 1;
-                let applied = rule
-                    .effects
-                    .iter()
-                    .map(|f| f.instantiate(&mut self.state, &ev))
-                    .collect::<Result<Vec<Op>>>()
-                    .and_then(|ops| self.transact(&ops, &[ev.event_id.clone()], ev.correlation_id.clone(), None));
-                match applied {
-                    Ok(events) => {
-                        for e in events {
-                            if depth + 1 > self.cfg.max_reaction_depth {
-                                deferred.push(e.event_id);
-                            } else {
-                                queue.push_back((e.event_id, depth + 1));
-                            }
-                        }
+                let events = self.fire_rule(&rule, &ev, &[ev.event_id.clone()])?;
+                for e in events {
+                    if depth + 1 > self.cfg.max_reaction_depth {
+                        deferred.push(e.event_id);
+                    } else {
+                        queue.push_back((e.event_id, depth + 1));
                     }
-                    Err(e) if e.code == ErrorCode::Internal => return Err(e),
-                    Err(e) => self.rule_failed(&rule.id, &ev, &e)?,
                 }
             }
             if !self.modules.ordered.is_empty() && !ev.event_type.starts_with("module.") {
@@ -514,12 +1200,149 @@ impl World {
                     items.push(r.clone());
                 }
             }
+            "entity_status" => {
+                let id = req_str(query, "id")?;
+                let e = entity_projection(self.state.entities.get(&id).ok_or_else(|| state::unknown(&id))?, privileged);
+                let ind = self.state.rec("individuals", &id).cloned().unwrap_or(Value::Null);
+                let accts: Vec<Value> = self.state.accounts.values().filter(|a| a.owner == id).map(account_projection).collect();
+                items.push(Value::map([("entity", e), ("individual", ind), ("accounts", Value::List(accts))]));
+            }
+            "institution_structure" => {
+                let id = req_str(query, "id")?;
+                let inst = self.state.rec("institutions", &id).ok_or_else(|| state::unknown(&id))?.clone();
+                let members: Vec<Value> = self
+                    .state
+                    .recs("memberships")
+                    .filter(|(_, m)| m.get("institution").and_then(Value::as_str) == Some(id.as_str()) && m.get("active").and_then(Value::as_bool).unwrap_or(false))
+                    .map(|(_, m)| m.clone())
+                    .collect();
+                let offices: Vec<Value> = self
+                    .state
+                    .recs("offices")
+                    .filter(|(_, o)| o.get("institution").and_then(Value::as_str) == Some(id.as_str()))
+                    .map(|(_, o)| o.clone())
+                    .collect();
+                items.push(Value::map([("institution", inst), ("members", Value::List(members)), ("offices", Value::List(offices))]));
+            }
+            "local_resources" => {
+                let place = req_str(query, "place")?;
+                let pl = self.state.rec("places", &place).ok_or_else(|| state::unknown(&place))?.clone();
+                let mut totals: BTreeMap<String, i64> = BTreeMap::new();
+                for (id, ind) in self.state.recs("individuals") {
+                    if ind.get("place_id").and_then(Value::as_str) == Some(place.as_str()) {
+                        for a in self.state.accounts.values().filter(|a| &a.owner == id) {
+                            for (res, qty) in &a.balances {
+                                *totals.entry(res.clone()).or_insert(0) += qty;
+                            }
+                        }
+                    }
+                }
+                items.push(Value::map([
+                    ("place", pl),
+                    ("totals", Value::Map(totals.into_iter().map(|(k, v)| (k, Value::Int(v))).collect())),
+                ]));
+            }
+            "commitments" => {
+                for (_, c) in self.state.recs("commitments") {
+                    if opt("status").map_or(true, |st| c.get("status").and_then(Value::as_str) == Some(st))
+                        && opt("debtor").map_or(true, |d| c.get("debtor").and_then(Value::as_str) == Some(d))
+                        && opt("creditor").map_or(true, |cr| c.get("creditor").and_then(Value::as_str) == Some(cr))
+                    {
+                        items.push(c.clone());
+                    }
+                }
+            }
+            "active_goals" => {
+                for (_, g) in self.state.recs("goals") {
+                    if g.get("status").and_then(Value::as_str) != Some("active") {
+                        continue;
+                    }
+                    let ind = g.get("individual").and_then(Value::as_str).unwrap_or("");
+                    if !privileged && ind != observer.id && !observer.may_read(&format!("goal:{ind}")) {
+                        continue;
+                    }
+                    if opt("individual").map_or(true, |i| i == ind) {
+                        items.push(g.clone());
+                    }
+                }
+            }
+            "scheduled_work" => {
+                if !privileged && !observer.may_read("schedule") {
+                    return Err(NexusError::new(ErrorCode::NotAuthorised, "observer may not read scheduled_work"));
+                }
+                for ((t, seq), intent) in &self.state.scheduled {
+                    items.push(Value::map([("due_tick", (*t).into()), ("seq", (*seq as i64).into()), ("intent", intent.to_value())]));
+                }
+                for ((t, ph, pr, seq), intent) in &self.state.phase_work {
+                    items.push(Value::map([
+                        ("due_tick", (*t).into()),
+                        ("phase", (*ph as i64).into()),
+                        ("priority", (*pr).into()),
+                        ("seq", (*seq as i64).into()),
+                        ("intent", intent.to_value()),
+                    ]));
+                }
+            }
+            "pending_tasks" => {
+                items.extend(self.read_pending_tasks(opt("kind")));
+            }
+            "changes_since" => {
+                let after = query.get("cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
+                let lim = query.get("limit").and_then(Value::as_int).unwrap_or(1000).max(0) as usize;
+                let page = self.read_events(after, lim, observer)?;
+                for ev in page.events {
+                    items.push(ev.to_value());
+                }
+                return Ok(ProjectionPage { frontier: self.frontier(), items });
+            }
             other => return Err(bad(&format!("unknown query kind {other:?}"))),
         }
+        // Revision-bound pagination cursor: "r<rev>:<offset>" (spec 21.3).
+        let offset = if let Some(cur) = opt("cursor") {
+            let (rev, off) = cur.split_once(':').ok_or_else(|| bad("cursor must have format r<rev>:<offset>"))?;
+            if rev != self.revision() {
+                return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor revision {rev} does not match {}", self.revision())));
+            }
+            off.parse::<usize>().map_err(|_| bad("cursor offset must be a non-negative integer"))?
+        } else {
+            0
+        };
+        let sliced: Vec<Value> = items.into_iter().skip(offset).collect();
+        let mut out = sliced;
         if let Some(Value::Int(l)) = query.get("limit") {
-            items.truncate((*l).max(0) as usize);
+            out.truncate((*l).max(0) as usize);
         }
-        Ok(ProjectionPage { frontier: self.frontier(), items })
+        Ok(ProjectionPage { frontier: self.frontier(), items: out })
+    }
+
+    /// Paginated query returning `(page, next_cursor)` bound to the current committed revision (spec 21.3).
+    pub fn query_paged(&self, query: &Value, observer: &Observer) -> Result<(ProjectionPage, Option<String>)> {
+        let limit = query.get("limit").and_then(Value::as_int).map(|l| l.max(0) as usize);
+        let offset = match query.get("cursor").and_then(Value::as_str) {
+            Some(cur) => {
+                let (rev, off) = cur.split_once(':').ok_or_else(|| bad("cursor must have format r<rev>:<offset>"))?;
+                if rev != self.revision() {
+                    return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor revision {rev} does not match {}", self.revision())));
+                }
+                off.parse::<usize>().map_err(|_| bad("cursor offset must be a non-negative integer"))?
+            }
+            None => 0,
+        };
+        let mut probe = query.clone();
+        if let Value::Map(m) = &mut probe {
+            if let Some(l) = limit {
+                m.insert("limit".into(), ((l + 1) as i64).into());
+            }
+        }
+        let mut page = self.query(&probe, observer)?;
+        let next_cursor = match limit {
+            Some(l) if page.items.len() > l => {
+                page.items.truncate(l);
+                Some(format!("{}:{}", self.revision(), offset + l))
+            }
+            _ => None,
+        };
+        Ok((page, next_cursor))
     }
 
     pub fn read_events(&self, after: u64, limit: usize, observer: &Observer) -> Result<EventPage> {
@@ -531,6 +1354,126 @@ impl World {
         let slice = &slice[..slice.len().min(limit)];
         let events = slice.iter().filter(|e| observer.may_read(&e.visibility)).cloned().collect();
         Ok(EventPage { events, next_cursor: after + slice.len() as u64, frontier: self.frontier() })
+    }
+
+    /// Filtered journal query by time range, entity, event type, and correlation ID (spec 20).
+    pub fn query_events(&self, after: u64, limit: usize, filter: &EventFilter, observer: &Observer) -> Result<EventPage> {
+        let head = self.state.next_event_seq - 1;
+        if after > head {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} is beyond the journal head {head}")));
+        }
+        let mut events = Vec::new();
+        let mut scanned = 0u64;
+        for e in &self.journal[after as usize..] {
+            scanned += 1;
+            if !observer.may_read(&e.visibility) {
+                continue;
+            }
+            if filter.min_tick.map_or(false, |t| e.tick < t) || filter.max_tick.map_or(false, |t| e.tick > t) {
+                continue;
+            }
+            if let Some(et) = &filter.event_type {
+                if &e.event_type != et {
+                    continue;
+                }
+            }
+            if let Some(corr) = &filter.correlation_id {
+                if e.correlation_id.as_deref() != Some(corr.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(ent) = &filter.entity_id {
+                let in_actor = e.actor_id.as_deref() == Some(ent.as_str());
+                let in_subj = e.subject_ids.iter().any(|s| s == ent);
+                if !in_actor && !in_subj {
+                    continue;
+                }
+            }
+            events.push(e.clone());
+            if events.len() >= limit {
+                break;
+            }
+        }
+        Ok(EventPage { events, next_cursor: after + scanned, frontier: self.frontier() })
+    }
+
+    /// Reads pending or accepted external tasks, optionally filtered by `kind` (spec 21).
+    pub fn read_pending_tasks(&self, kind_filter: Option<&str>) -> Vec<Value> {
+        self.state
+            .recs("external_tasks")
+            .filter(|(_, t)| {
+                matches!(t.get("status").and_then(Value::as_str), Some("pending" | "accepted"))
+                    && kind_filter.map_or(true, |k| t.get("kind").and_then(Value::as_str) == Some(k))
+            })
+            .map(|(_, t)| t.clone())
+            .collect()
+    }
+
+    /// Verifies all world invariants (spec 29.1): references, lifecycle states, memberships & appointments,
+    /// resource/reservation bounds, authority validity, relationship bounds, monotonic journal, causal acyclicity,
+    /// and schedule consistency.
+    pub fn check_invariants(&self) -> Result<()> {
+        self.state.validate_references_with_defs(&self.content.resource_defs)?;
+        // Lifecycle states
+        for (id, ind) in self.state.recs("individuals") {
+            let st = ind.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(st, "active" | "unavailable" | "inactive" | "archived") {
+                return Err(bad(&format!("individual {id} has invalid lifecycle status {st:?}")));
+            }
+            if st == "archived" && self.state.entities.get(id).map_or(false, |e| e.active) {
+                return Err(bad(&format!("archived individual {id} still has active entity")));
+            }
+        }
+        // Memberships & appointments consistency
+        for (oid, o) in self.state.recs("offices") {
+            if let Some(holder) = o.get("holder").and_then(Value::as_str) {
+                let inst = o.get("institution").and_then(Value::as_str).unwrap_or("");
+                let mid = format!("membership:{inst}:{holder}");
+                let is_member = self.state.rec("memberships", &mid).and_then(|m| m.get("active")).and_then(Value::as_bool).unwrap_or(false);
+                if !is_member {
+                    return Err(bad(&format!("office {oid} holder {holder} is not an active member of {inst}")));
+                }
+            }
+        }
+        // Relationship dimension bounds
+        for (id, rd) in self.state.recs("relationship_dimensions") {
+            let dim_name = rd.get("dimension").and_then(Value::as_str).unwrap_or("");
+            if let Some(d) = self.state.rec("dimensions", &format!("dimension:{dim_name}")) {
+                let lo = d.get("min").and_then(Value::as_int).unwrap_or(i64::MIN);
+                let hi = d.get("max").and_then(Value::as_int).unwrap_or(i64::MAX);
+                let val = rd.get("value").and_then(Value::as_int).unwrap_or(0);
+                if !(lo..=hi).contains(&val) {
+                    return Err(bad(&format!("relationship dimension {id} value {val} outside [{lo}, {hi}]")));
+                }
+            }
+        }
+        // Monotonic event sequence & causal acyclicity
+        if self.journal.len() as u64 != self.state.next_event_seq - 1 {
+            return Err(bad("journal length does not match next_event_seq"));
+        }
+        for (i, e) in self.journal.iter().enumerate() {
+            if e.sequence != i as u64 + 1 {
+                return Err(bad(&format!("non-monotonic event sequence at index {i}")));
+            }
+            for c in &e.cause_event_ids {
+                let n = c.strip_prefix("event:").and_then(|x| x.parse::<u64>().ok());
+                if !n.map_or(false, |n| n >= 1 && n < e.sequence) {
+                    return Err(bad(&format!("event {} has invalid or forward cause {c}", e.event_id)));
+                }
+            }
+        }
+        // Schedule consistency
+        for ((t, _), _) in &self.state.scheduled {
+            if *t <= self.state.tick {
+                return Err(bad(&format!("scheduled command at tick {t} was not drained at tick {}", self.state.tick)));
+            }
+        }
+        for ((t, _, _, _), _) in &self.state.phase_work {
+            if *t <= self.state.tick {
+                return Err(bad(&format!("phase_work at tick {t} was not drained at tick {}", self.state.tick)));
+            }
+        }
+        Ok(())
     }
 
     // ---------------------------------------------------------------- persistence
@@ -597,7 +1540,21 @@ impl World {
                 }
             }
         }
-        Ok(World { cfg, content, state: st, journal, log: Vec::new(), tick_events: 0, modules: ModuleRegistry::default() })
+        Ok(World {
+            cfg,
+            content,
+            state: st,
+            journal,
+            log: Vec::new(),
+            tick_events: 0,
+            modules: ModuleRegistry::default(),
+            traces: Vec::new(),
+            decision_hook: None,
+            current_phase: 0,
+            active_rules: Vec::new(),
+            decision_leases: nexus::LeaseManager::new(),
+            next_pending_seq: 1,
+        })
     }
 
     /// Rebuilds a world from its configuration and accepted command log.
@@ -741,8 +1698,11 @@ impl Provider for World {
             cap::ACTION_SUBMIT,
             cap::ACTION_STATUS,
             cap::ACTION_CANCEL,
+            cap::RESERVATION_ACQUIRE,
             cap::CHECKPOINT_EXPORT,
             cap::CHECKPOINT_RESTORE,
+            cap::BRANCH_CLONE,
+            cap::DECISION_COLLECT,
         ]
         .iter()
         .map(|s| s.to_string())
@@ -771,7 +1731,7 @@ impl Provider for World {
         let check = self.admit(intent).and_then(|_| {
             let op = Op::parse(&intent.action_type, &intent.parameters)?;
             let mut scratch = self.state.clone();
-            ops::apply(&mut scratch, &self.content.resources, &op).map(|_| ())
+            ops::apply_with_defs(&mut scratch, &self.content.resources, &self.content.resource_defs, &op).map(|_| ())
         });
         Ok(match check {
             Ok(()) => ValidationResult::ok(),

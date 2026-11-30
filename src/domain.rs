@@ -21,16 +21,22 @@ pub const DOMAIN_COMMANDS: &[&str] = &[
     "core:appoint",
     "core:vacate_office",
     "core:grant_authority",
+    "core:revoke_authority",
     "core:institution_decide",
     "core:create_commitment",
     "core:transition_commitment",
     "core:settle_commitment",
     "core:assert_fact",
+    "core:update_fact",
     "core:set_belief",
+    "core:create_channel",
+    "core:transmit_information",
     "core:set_dimension",
     "core:define_dimension",
     "core:set_goal",
     "core:create_external_task",
+    "core:accept_external_task",
+    "core:cancel_external_task",
     "core:resolve_external_task",
 ];
 
@@ -42,6 +48,8 @@ pub const MULTI_STEP: &[&str] = &[
     "core:institution_decide",
     "core:relocate_individual",
     "core:appoint",
+    "core:create_external_task",
+    "core:cancel_external_task",
     "core:resolve_external_task",
 ];
 
@@ -126,16 +134,21 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
         "core:appoint" => &["office", "individual"],
         "core:vacate_office" => &["office"],
         "core:grant_authority" => &["subject", "action", "effect"],
+        "core:revoke_authority" => &["grant"],
         "core:institution_decide" => &["institution", "proposal"],
         "core:create_commitment" => &["debtor", "creditor", "resource"],
         "core:transition_commitment" => &["commitment", "to"],
         "core:settle_commitment" => &["commitment", "from_account", "to_account"],
         "core:assert_fact" => &["subject", "predicate"],
+        "core:update_fact" => &["fact"],
         "core:set_belief" => &["holder", "fact"],
+        "core:create_channel" => &["id"],
+        "core:transmit_information" => &["channel", "sender", "recipient", "fact"],
         "core:define_dimension" => &["name"],
         "core:set_dimension" => &["from", "to", "dimension"],
         "core:set_goal" => &["individual", "name"],
         "core:create_external_task" => &["kind"],
+        "core:accept_external_task" | "core:cancel_external_task" => &["task"],
         "core:resolve_external_task" => &["task", "idempotency_key"],
         _ => return Err(bad(&format!("unknown command type {cmd:?}"))),
     };
@@ -253,6 +266,7 @@ pub fn route(s: &State, from: &str, to: &str) -> Option<(i64, Vec<String>)> {
 }
 
 /// Effective authority: deny overrides allow; subjects are the individual, its institutions and held offices.
+/// Ignores revoked grants and grants outside their validity period.
 pub fn authorised(s: &State, individual: &str, action: &str) -> bool {
     let mut subjects: BTreeSet<String> = BTreeSet::from([individual.to_string()]);
     for (_, m) in s.recs("memberships") {
@@ -265,8 +279,22 @@ pub fn authorised(s: &State, individual: &str, action: &str) -> bool {
             subjects.insert(id.clone());
         }
     }
+    let tick = s.tick;
     let mut allowed = false;
     for (_, g) in s.recs("authority_grants") {
+        if g.get("revoked").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        if let Some(vf) = g.get("valid_from").and_then(Value::as_int) {
+            if tick < vf {
+                continue;
+            }
+        }
+        if let Some(vu) = g.get("valid_until").and_then(Value::as_int) {
+            if tick > vu {
+                continue;
+            }
+        }
         let act = field_str(g, "action");
         if subjects.contains(field_str(g, "subject")) && (act == action || act == "*") {
             if field_str(g, "effect") == "deny" {
@@ -276,6 +304,38 @@ pub fn authorised(s: &State, individual: &str, action: &str) -> bool {
         }
     }
     allowed
+}
+
+/// Returns true if an explicit active `deny` grant blocks `individual` from `action`.
+pub fn explicitly_denied(s: &State, individual: &str, action: &str) -> bool {
+    let mut subjects: BTreeSet<String> = BTreeSet::from([individual.to_string()]);
+    for (_, m) in s.recs("memberships") {
+        if field_str(m, "individual") == individual && m.get("active").and_then(Value::as_bool).unwrap_or(false) {
+            subjects.insert(field_str(m, "institution").to_string());
+        }
+    }
+    for (id, o) in s.recs("offices") {
+        if field_str(o, "holder") == individual {
+            subjects.insert(id.clone());
+        }
+    }
+    let tick = s.tick;
+    for (_, g) in s.recs("authority_grants") {
+        if g.get("revoked").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        if g.get("valid_from").and_then(Value::as_int).map_or(false, |vf| tick < vf) {
+            continue;
+        }
+        if g.get("valid_until").and_then(Value::as_int).map_or(false, |vu| tick > vu) {
+            continue;
+        }
+        let act = field_str(g, "action");
+        if subjects.contains(field_str(g, "subject")) && (act == action || act == "*") && field_str(g, "effect") == "deny" {
+            return true;
+        }
+    }
+    false
 }
 
 const COMMITMENT_NEXT: &[(&str, &[&str])] = &[
@@ -389,11 +449,16 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
         }
         "core:archive_individual" => {
             let id = s_of(p, "individual")?;
-            let r = need(s, "individuals", &id)?;
-            if field_str(r, "status") != "inactive" {
-                return Err(transition_err(format!("{id} must be inactive before it is archived")));
+            let r = need(s, "individuals", &id)?.clone();
+            let mut out = Vec::new();
+            if field_str(&r, "status") != "inactive" {
+                if p.get("deactivate").and_then(Value::as_bool) == Some(true) {
+                    out.extend(apply(s, resources, "core:deactivate_individual", &Value::map([("individual", id.as_str().into())]))?);
+                } else {
+                    return Err(transition_err(format!("{id} must be inactive before it is archived")));
+                }
             }
-            let mut out = apply_op(s, resources, &Op::ArchiveEntity { entity: id.clone(), transfer_to: s_opt(p, "transfer_to")? })?;
+            out.extend(apply_op(s, resources, &Op::ArchiveEntity { entity: id.clone(), transfer_to: s_opt(p, "transfer_to")? })?);
             s.update("individuals", &id, vec![("status", "archived".into())]);
             out.push(ev("individual.archived", vec![id.clone()], Value::map([("id", id.as_str().into())])));
             Ok(out)
@@ -483,7 +548,20 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             let inst = s_of(p, "institution")?;
             need(s, "institutions", &inst)?;
             let id = new_id(s, "office", "offices", s_opt(p, "id")?)?;
-            s.put_new("offices", &id, "office", vec![("institution", inst.as_str().into()), ("title", s_of(p, "title")?.into()), ("holder", Value::Null)]);
+            let req_caps = Value::List(str_list(p, "required_capabilities")?.into_iter().map(Value::from).collect());
+            let auto_appoint = p.get("auto_appoint").and_then(Value::as_bool).unwrap_or(false);
+            s.put_new(
+                "offices",
+                &id,
+                "office",
+                vec![
+                    ("institution", inst.as_str().into()),
+                    ("title", s_of(p, "title")?.into()),
+                    ("holder", Value::Null),
+                    ("required_capabilities", req_caps),
+                    ("auto_appoint", auto_appoint.into()),
+                ],
+            );
             Ok(vec![ev("office.created", vec![id.clone(), inst], Value::map([("id", id.as_str().into())]))])
         }
         "core:appoint" => {
@@ -515,9 +593,35 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             if s.rec("individuals", &subject).is_none() && s.rec("institutions", &subject).is_none() && s.rec("offices", &subject).is_none() {
                 return Err(unknown(&subject));
             }
-            let id = s.alloc_id("grant");
-            s.put_new("authority_grants", &id, "authority_grant", vec![("subject", subject.as_str().into()), ("action", action.as_str().into()), ("effect", effect.as_str().into())]);
+            let id = new_id(s, "grant", "authority_grants", s_opt(p, "id")?)?;
+            let scope = s_opt(p, "scope")?.map_or(Value::Null, Value::from);
+            let valid_from = i_opt(p, "valid_from")?.map_or(Value::Null, Value::from);
+            let valid_until = i_opt(p, "valid_until")?.map_or(Value::Null, Value::from);
+            s.put_new(
+                "authority_grants",
+                &id,
+                "authority_grant",
+                vec![
+                    ("subject", subject.as_str().into()),
+                    ("action", action.as_str().into()),
+                    ("effect", effect.as_str().into()),
+                    ("scope", scope),
+                    ("valid_from", valid_from),
+                    ("valid_until", valid_until),
+                    ("revoked", false.into()),
+                ],
+            );
             Ok(vec![ev("authority.granted", vec![subject.clone()], Value::map([("id", id.as_str().into()), ("effect", effect.as_str().into())]))])
+        }
+        "core:revoke_authority" => {
+            let id = s_of(p, "grant")?;
+            let g = need(s, "authority_grants", &id)?.clone();
+            if g.get("revoked").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(transition_err(format!("grant {id} is already revoked")));
+            }
+            let subject = field_str(&g, "subject").to_string();
+            s.update("authority_grants", &id, vec![("revoked", true.into())]);
+            Ok(vec![ev("authority.revoked", vec![id.clone(), subject], Value::map([("id", id.as_str().into())]))])
         }
         "core:institution_decide" => decide(s, p),
         "core:create_commitment" => {
@@ -580,6 +684,76 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             s.put_new("facts", &id, "fact", vec![("subject", s_of(p, "subject")?.into()), ("predicate", s_of(p, "predicate")?.into()), ("value", p.get("value").cloned().unwrap_or(Value::Unknown))]);
             Ok(vec![ev("fact.asserted", vec![id.clone()], Value::map([("id", id.as_str().into())]))])
         }
+        "core:update_fact" => {
+            let id = s_of(p, "fact")?;
+            need(s, "facts", &id)?;
+            let val = p.get("value").cloned().unwrap_or(Value::Unknown);
+            s.update("facts", &id, vec![("value", val.clone())]);
+            Ok(vec![ev("fact.updated", vec![id.clone()], Value::map([("id", id.as_str().into()), ("value", val)]))])
+        }
+        "core:create_channel" => {
+            let id = new_id(s, "channel", "channels", s_opt(p, "id")?)?;
+            let delay = i_opt(p, "delay")?.unwrap_or(1);
+            if delay < 0 {
+                return Err(bad("channel delay must be non-negative"));
+            }
+            let reliability = i_opt(p, "reliability")?.unwrap_or(1000);
+            if !(0..=1000).contains(&reliability) {
+                return Err(bad("channel reliability must be within 0..1000"));
+            }
+            let senders = Value::List(str_list(p, "senders")?.into_iter().map(Value::from).collect());
+            let recipients = Value::List(str_list(p, "recipients")?.into_iter().map(Value::from).collect());
+            s.put_new(
+                "channels",
+                &id,
+                "channel",
+                vec![("delay", delay.into()), ("reliability", reliability.into()), ("senders", senders), ("recipients", recipients)],
+            );
+            Ok(vec![ev("channel.created", vec![id.clone()], Value::map([("id", id.as_str().into())]))])
+        }
+        "core:transmit_information" => {
+            let (ch_id, sender, recipient, fact) = (s_of(p, "channel")?, s_of(p, "sender")?, s_of(p, "recipient")?, s_of(p, "fact")?);
+            let ch = need(s, "channels", &ch_id)?.clone();
+            active_individual(s, &sender)?;
+            active_individual(s, &recipient)?;
+            need(s, "facts", &fact)?;
+            let allowed_senders = ch.get("senders").and_then(Value::as_list).unwrap_or(&[]);
+            if !allowed_senders.is_empty() && !allowed_senders.iter().any(|x| x.as_str() == Some(sender.as_str())) {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{sender} cannot send on {ch_id}")));
+            }
+            let allowed_recips = ch.get("recipients").and_then(Value::as_list).unwrap_or(&[]);
+            if !allowed_recips.is_empty() && !allowed_recips.iter().any(|x| x.as_str() == Some(recipient.as_str())) {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{recipient} cannot receive on {ch_id}")));
+            }
+            let conf = i_opt(p, "confidence")?.unwrap_or(500);
+            if !(0..=1000).contains(&conf) {
+                return Err(bad("confidence must be within 0..1000"));
+            }
+            let delay = ch.get("delay").and_then(Value::as_int).unwrap_or(1);
+            let source = s_opt(p, "source")?.unwrap_or_else(|| sender.clone());
+            let delivery_tick = tick + delay;
+            let did = s.alloc_id("delivery");
+            s.put_new(
+                "pending_deliveries",
+                &did,
+                "information_delivery",
+                vec![
+                    ("channel", ch_id.as_str().into()),
+                    ("sender", sender.as_str().into()),
+                    ("recipient", recipient.as_str().into()),
+                    ("fact", fact.as_str().into()),
+                    ("source", source.as_str().into()),
+                    ("confidence", conf.into()),
+                    ("delivery_tick", delivery_tick.into()),
+                    ("status", "pending".into()),
+                ],
+            );
+            Ok(vec![ev(
+                "information.transmitted",
+                vec![did.clone(), sender, recipient],
+                Value::map([("id", did.as_str().into()), ("delivery_tick", delivery_tick.into())]),
+            )])
+        }
         "core:set_belief" => {
             let (holder, fact, conf) = (s_of(p, "holder")?, s_of(p, "fact")?, i_req(p, "confidence")?);
             active_individual(s, &holder)?;
@@ -636,7 +810,17 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             let (ind, name) = (s_of(p, "individual")?, s_of(p, "name")?);
             active_individual(s, &ind)?;
             let id = format!("goal:{ind}:{name}");
-            let fields = vec![("individual", ind.as_str().into()), ("name", name.as_str().into()), ("weight", i_opt(p, "weight")?.unwrap_or(1000).into()), ("condition", p.get("condition").cloned().unwrap_or(Value::Null)), ("status", "active".into())];
+            let deadline = i_opt(p, "deadline_tick")?.map_or(Value::Null, Value::from);
+            let priority = i_opt(p, "priority")?.unwrap_or(100);
+            let fields = vec![
+                ("individual", ind.as_str().into()),
+                ("name", name.as_str().into()),
+                ("weight", i_opt(p, "weight")?.unwrap_or(1000).into()),
+                ("priority", priority.into()),
+                ("deadline_tick", deadline),
+                ("condition", p.get("condition").cloned().unwrap_or(Value::Null)),
+                ("status", "active".into()),
+            ];
             if s.rec("goals", &id).is_some() {
                 s.update("goals", &id, fields);
             } else {
@@ -650,6 +834,20 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             if expires.map_or(false, |e| e <= tick) {
                 return Err(precondition("expires_tick must be in the future".into()));
             }
+            let mut out = Vec::new();
+            let mut stored_res = Vec::new();
+            if let Some(Value::List(res_list)) = p.get("reservations") {
+                for r in res_list {
+                    let acct = s_of(r, "account")?;
+                    let res = s_of(r, "resource")?;
+                    let qty = i_req(r, "quantity")?;
+                    if qty <= 0 {
+                        return Err(bad("reservation quantity must be positive"));
+                    }
+                    out.extend(apply_op(s, resources, &Op::Reserve { account: acct.clone(), resource: res.clone(), quantity: qty })?);
+                    stored_res.push(Value::map([("account", acct.as_str().into()), ("resource", res.as_str().into()), ("quantity", qty.into())]));
+                }
+            }
             s.put_new(
                 "external_tasks",
                 &id,
@@ -658,12 +856,34 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
                     ("kind", s_of(p, "kind")?.into()),
                     ("subject", s_opt(p, "subject")?.map_or(Value::Null, Value::from)),
                     ("request", p.get("request").cloned().unwrap_or(Value::Null)),
+                    ("reservations", Value::List(stored_res)),
                     ("status", "pending".into()),
                     ("expires_tick", expires.map_or(Value::Null, Value::from)),
                     ("resolution_key", Value::Null),
                 ],
             );
-            Ok(vec![ev("task.created", vec![id.clone()], Value::map([("id", id.as_str().into())]))])
+            out.push(ev("task.created", vec![id.clone()], Value::map([("id", id.as_str().into())])));
+            Ok(out)
+        }
+        "core:accept_external_task" => {
+            let id = s_of(p, "task")?;
+            let t = need(s, "external_tasks", &id)?;
+            if field_str(t, "status") != "pending" {
+                return Err(transition_err(format!("task {id} is {}", field_str(t, "status"))));
+            }
+            s.update("external_tasks", &id, vec![("status", "accepted".into())]);
+            Ok(vec![ev("task.accepted", vec![id.clone()], Value::map([("id", id.as_str().into())]))])
+        }
+        "core:cancel_external_task" => {
+            let id = s_of(p, "task")?;
+            let t = need(s, "external_tasks", &id)?;
+            if !matches!(field_str(t, "status"), "pending" | "accepted") {
+                return Err(transition_err(format!("task {id} is {}", field_str(t, "status"))));
+            }
+            let mut out = release_task_reservations(s, resources, &id)?;
+            s.update("external_tasks", &id, vec![("status", "cancelled".into())]);
+            out.push(ev("task.cancelled", vec![id.clone()], Value::map([("id", id.as_str().into())])));
+            Ok(out)
         }
         "core:resolve_external_task" => {
             let (id, key) = (s_of(p, "task")?, s_of(p, "idempotency_key")?);
@@ -676,14 +896,41 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
                         Err(duplicate(format!("task {id} was already resolved differently")))
                     };
                 }
-                "pending" => {}
+                "pending" | "accepted" => {}
                 other => return Err(transition_err(format!("task {id} is {other}"))),
             }
+            let mut out = release_task_reservations(s, resources, &id)?;
             s.update("external_tasks", &id, vec![("status", "resolved".into()), ("resolution_key", key.as_str().into()), ("result", p.get("result").cloned().unwrap_or(Value::Null))]);
-            Ok(vec![ev("task.resolved", vec![id.clone()], Value::map([("id", id.as_str().into()), ("result", p.get("result").cloned().unwrap_or(Value::Null))]))])
+            out.push(ev("task.resolved", vec![id.clone()], Value::map([("id", id.as_str().into()), ("result", p.get("result").cloned().unwrap_or(Value::Null))])));
+            Ok(out)
         }
         other => Err(bad(&format!("unknown command type {other:?}"))),
     }
+}
+
+fn release_task_reservations(s: &mut State, resources: &BTreeSet<String>, task_id: &str) -> Result<Vec<Pending>> {
+    let list: Vec<(String, String, i64)> = s
+        .rec("external_tasks", task_id)
+        .and_then(|t| t.get("reservations"))
+        .and_then(Value::as_list)
+        .map(|l| {
+            l.iter()
+                .filter_map(|r| {
+                    let a = r.get("account")?.as_str()?.to_string();
+                    let res = r.get("resource")?.as_str()?.to_string();
+                    let q = r.get("quantity")?.as_int()?;
+                    Some((a, res, q))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for (account, resource, quantity) in list {
+        if s.accounts.get(&account).map_or(false, |a| a.active && a.reserved.get(&resource).copied().unwrap_or(0) >= quantity) {
+            out.extend(apply_op(s, resources, &Op::Release { account, resource, quantity })?);
+        }
+    }
+    Ok(out)
 }
 
 fn vacate(s: &mut State, office: &str, reason: &str) -> Result<Vec<Pending>> {
@@ -756,12 +1003,19 @@ fn decide(s: &mut State, p: &Value) -> Result<Vec<Pending>> {
     Ok(vec![ev("institution.decided", vec![inst.clone()], Value::map([("institution", inst.as_str().into()), ("proposal", proposal.as_str().into()), ("procedure", procedure.as_str().into()), ("outcome", outcome.into())]))])
 }
 
-/// Expires pending external tasks and overdue commitments; run in the maintenance phase.
-pub fn expire(s: &mut State) -> Vec<Pending> {
+/// Expires pending external tasks (releasing any reservations) and overdue commitments; run in phase 3.
+pub fn expire(s: &mut State, resources: &BTreeSet<String>) -> Vec<Pending> {
     let tick = s.tick;
     let mut out = Vec::new();
-    let tasks: Vec<String> = s.recs("external_tasks").filter(|(_, t)| field_str(t, "status") == "pending" && t.get("expires_tick").and_then(Value::as_int).map_or(false, |e| e <= tick)).map(|(k, _)| k.clone()).collect();
+    let tasks: Vec<String> = s
+        .recs("external_tasks")
+        .filter(|(_, t)| matches!(field_str(t, "status"), "pending" | "accepted") && t.get("expires_tick").and_then(Value::as_int).map_or(false, |e| e <= tick))
+        .map(|(k, _)| k.clone())
+        .collect();
     for t in tasks {
+        if let Ok(rel) = release_task_reservations(s, resources, &t) {
+            out.extend(rel);
+        }
         s.update("external_tasks", &t, vec![("status", "expired".into())]);
         out.push(ev("task.expired", vec![t.clone()], Value::map([("id", t.as_str().into())])));
     }
@@ -769,6 +1023,128 @@ pub fn expire(s: &mut State) -> Vec<Pending> {
     for c in cs {
         s.update("commitments", &c, vec![("status", "expired".into())]);
         out.push(ev("commitment.expired", vec![c.clone()], Value::map([("id", c.as_str().into())])));
+    }
+    out
+}
+
+/// Phase 5: delivers scheduled information transmissions that have reached their delivery tick (spec 13.3).
+pub fn deliver_information(s: &mut State) -> Vec<Pending> {
+    let tick = s.tick;
+    let due: Vec<(String, Value)> = s
+        .recs("pending_deliveries")
+        .filter(|(_, d)| field_str(d, "status") == "pending" && d.get("delivery_tick").and_then(Value::as_int).map_or(false, |dt| dt <= tick))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut out = Vec::new();
+    for (id, d) in due {
+        let recipient = field_str(&d, "recipient").to_string();
+        let fact = field_str(&d, "fact").to_string();
+        let source = field_str(&d, "source").to_string();
+        let channel = field_str(&d, "channel").to_string();
+        let conf = d.get("confidence").and_then(Value::as_int).unwrap_or(500);
+        let active = s.rec("individuals", &recipient).map_or(false, |r| matches!(field_str(r, "status"), "active" | "unavailable"));
+        if !active || s.rec("facts", &fact).is_none() {
+            s.update("pending_deliveries", &id, vec![("status", "failed".into())]);
+            out.push(ev("information.failed", vec![id.clone(), recipient], Value::map([("id", id.as_str().into()), ("channel", channel.as_str().into())])));
+            continue;
+        }
+        let bid = format!("belief:{recipient}:{fact}");
+        if let Some(b) = s.rec("beliefs", &bid) {
+            let mut sources: Vec<Value> = b.get("sources").and_then(Value::as_list).unwrap_or(&[]).to_vec();
+            let old = b.get("confidence").and_then(Value::as_int).unwrap_or(0);
+            let new = if sources.iter().any(|x| x.as_str() == Some(&source)) {
+                old.max(conf)
+            } else {
+                sources.push(source.as_str().into());
+                clamp(old + (1000 - old) * conf / 1000, 0, 1000)
+            };
+            s.update("beliefs", &bid, vec![("confidence", new.into()), ("sources", Value::List(sources)), ("last_channel", channel.as_str().into())]);
+        } else {
+            s.put_new(
+                "beliefs",
+                &bid,
+                "belief",
+                vec![
+                    ("holder", recipient.as_str().into()),
+                    ("fact", fact.as_str().into()),
+                    ("confidence", conf.into()),
+                    ("sources", Value::List(vec![source.as_str().into()])),
+                    ("last_channel", channel.as_str().into()),
+                ],
+            );
+        }
+        s.update("pending_deliveries", &id, vec![("status", "delivered".into())]);
+        out.push(Pending {
+            event_type: "belief.updated".into(),
+            subjects: vec![recipient.clone(), fact.clone()],
+            payload: Value::map([("id", bid.as_str().into())]),
+            visibility: format!("belief:{recipient}"),
+        });
+        out.push(ev(
+            "information.delivered",
+            vec![id.clone(), recipient, fact],
+            Value::map([("id", id.as_str().into()), ("channel", channel.as_str().into())]),
+        ));
+    }
+    out
+}
+
+/// Phase 6: applies configured appointment policies to vacant offices (spec 10.3, AT-10, AT-11).
+/// Leaves an office vacant if no valid candidate exists; never creates individuals to fill vacancies.
+pub fn fill_vacancies(s: &mut State) -> Vec<Pending> {
+    let vacant: Vec<(String, String, Vec<String>)> = s
+        .recs("offices")
+        .filter(|(_, o)| {
+            o.get("auto_appoint").and_then(Value::as_bool).unwrap_or(false)
+                && o.get("holder").map_or(true, |h| matches!(h, Value::Null))
+        })
+        .map(|(id, o)| {
+            let inst = field_str(o, "institution").to_string();
+            let req_caps = o
+                .get("required_capabilities")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            (id.clone(), inst, req_caps)
+        })
+        .collect();
+    let mut out = Vec::new();
+    let tick = s.tick;
+    for (office, inst, req_caps) in vacant {
+        let mut candidates: Vec<String> = s
+            .recs("memberships")
+            .filter(|(_, m)| field_str(m, "institution") == inst && m.get("active").and_then(Value::as_bool).unwrap_or(false))
+            .map(|(_, m)| field_str(m, "individual").to_string())
+            .filter(|ind| {
+                let Some(rec) = s.rec("individuals", ind) else { return false };
+                if field_str(rec, "status") != "active" {
+                    return false;
+                }
+                let caps: Vec<&str> = rec
+                    .get("capabilities")
+                    .and_then(Value::as_list)
+                    .map(|l| l.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                req_caps.iter().all(|rc| caps.contains(&rc.as_str()))
+            })
+            .collect();
+        candidates.sort();
+        candidates.dedup();
+        if let Some(chosen) = candidates.first() {
+            let aid = s.alloc_id("appointment");
+            s.put_new(
+                "appointments",
+                &aid,
+                "appointment",
+                vec![("office", office.as_str().into()), ("individual", chosen.as_str().into()), ("start_tick", tick.into()), ("end_tick", Value::Null)],
+            );
+            s.update("offices", &office, vec![("holder", chosen.as_str().into()), ("appointment", aid.as_str().into())]);
+            out.push(ev(
+                "office.filled",
+                vec![office.clone(), chosen.clone()],
+                Value::map([("office", office.as_str().into()), ("individual", chosen.as_str().into()), ("automatic", true.into())]),
+            ));
+        }
     }
     out
 }
@@ -790,6 +1166,38 @@ pub fn decay(s: &mut State) -> Vec<Pending> {
         s.update("relationship_dimensions", &id, vec![("value", v.into())]);
     }
     Vec::new()
+}
+
+/// Phase 6: evaluates active goals for deadline expiry and condition completion (spec 14.1).
+pub fn evaluate_goals(s: &mut State) -> Vec<Pending> {
+    let tick = s.tick;
+    let active_goals: Vec<(String, Value)> = s
+        .recs("goals")
+        .filter(|(_, g)| field_str(g, "status") == "active")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut out = Vec::new();
+    for (id, g) in active_goals {
+        let ind = field_str(&g, "individual").to_string();
+        if let Some(dl) = g.get("deadline_tick").and_then(Value::as_int) {
+            if tick >= dl {
+                s.update("goals", &id, vec![("status", "expired".into())]);
+                out.push(ev("goal.expired", vec![id.clone(), ind], Value::map([("id", id.as_str().into())])));
+                continue;
+            }
+        }
+        if let Some(cond) = g.get("condition") {
+            if !matches!(cond, Value::Null) {
+                if let Ok(expr) = crate::rules::Expr::parse(cond) {
+                    if let Ok(Value::Bool(true)) = expr.eval(s, None) {
+                        s.update("goals", &id, vec![("status", "completed".into())]);
+                        out.push(ev("goal.completed", vec![id.clone(), ind], Value::map([("id", id.as_str().into())])));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Goal-based action scoring: `goal_contribution + expected_benefit + preference - resource_cost - expected_risk - time_cost`.

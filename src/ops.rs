@@ -30,16 +30,22 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:appoint",
     "core:vacate_office",
     "core:grant_authority",
+    "core:revoke_authority",
     "core:institution_decide",
     "core:create_commitment",
     "core:transition_commitment",
     "core:settle_commitment",
     "core:assert_fact",
+    "core:update_fact",
     "core:set_belief",
+    "core:create_channel",
+    "core:transmit_information",
     "core:set_dimension",
     "core:define_dimension",
     "core:set_goal",
     "core:create_external_task",
+    "core:accept_external_task",
+    "core:cancel_external_task",
     "core:resolve_external_task",
 ];
 
@@ -218,6 +224,16 @@ fn fresh_id(s: &mut State, kind: &str, given: &Option<String>, exists: impl Fn(&
 /// Applies one operation. Each operation validates fully before mutating, so a failure
 /// leaves the state untouched.
 pub fn apply(s: &mut State, resources: &BTreeSet<String>, op: &Op) -> Result<Vec<Pending>> {
+    apply_with_defs(s, resources, &BTreeMap::new(), op)
+}
+
+/// Applies one operation with optional rich resource definitions (capacity, debt rules; spec 12.1).
+pub fn apply_with_defs(
+    s: &mut State,
+    resources: &BTreeSet<String>,
+    defs: &BTreeMap<String, crate::rules::ResourceDef>,
+    op: &Op,
+) -> Result<Vec<Pending>> {
     let tick = s.tick;
     match op {
         Op::CreateEntity { id, etype, attrs } => {
@@ -341,6 +357,11 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, op: &Op) -> Result<Vec
                 .balance(resource)
                 .checked_add(*quantity)
                 .ok_or_else(|| precondition("balance overflow".into()))?;
+            if let Some(cap) = defs.get(resource).and_then(|d| d.max_per_account) {
+                if nb > cap {
+                    return Err(precondition(format!("{account} would exceed capacity {cap} for {resource}")));
+                }
+            }
             let a = s.accounts.get_mut(account).unwrap();
             a.balances.insert(resource.clone(), nb);
             touch(a, tick);
@@ -349,10 +370,11 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, op: &Op) -> Result<Vec
         Op::Consume { account, resource, quantity } => {
             known_resource(resources, resource)?;
             let a = active_account(s, account)?;
-            if a.available(resource) < *quantity {
+            let allow_debt = defs.get(resource).map_or(false, |d| d.allow_debt);
+            if !allow_debt && a.available(resource) < *quantity {
                 return Err(insufficient(account, resource, *quantity, a.available(resource)));
             }
-            let nb = a.balance(resource) - quantity;
+            let nb = a.balance(resource).checked_sub(*quantity).ok_or_else(|| precondition("balance underflow".into()))?;
             let a = s.accounts.get_mut(account).unwrap();
             a.balances.insert(resource.clone(), nb);
             touch(a, tick);
@@ -365,11 +387,17 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, op: &Op) -> Result<Vec
             }
             let f = active_account(s, from)?;
             let t = active_account(s, to)?;
-            if f.available(resource) < *quantity {
+            let allow_debt = defs.get(resource).map_or(false, |d| d.allow_debt);
+            if !allow_debt && f.available(resource) < *quantity {
                 return Err(insufficient(from, resource, *quantity, f.available(resource)));
             }
             let tb = t.balance(resource).checked_add(*quantity).ok_or_else(|| precondition("balance overflow".into()))?;
-            let fb = f.balance(resource) - quantity;
+            if let Some(cap) = defs.get(resource).and_then(|d| d.max_per_account) {
+                if tb > cap {
+                    return Err(precondition(format!("{to} would exceed capacity {cap} for {resource}")));
+                }
+            }
+            let fb = f.balance(resource).checked_sub(*quantity).ok_or_else(|| precondition("balance underflow".into()))?;
             let fa = s.accounts.get_mut(from).unwrap();
             fa.balances.insert(resource.clone(), fb);
             touch(fa, tick);

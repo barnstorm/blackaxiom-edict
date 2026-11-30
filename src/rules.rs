@@ -204,14 +204,25 @@ impl Effect {
     }
 }
 
+/// Trigger kind for a declarative rule (spec 16.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleTrigger {
+    Event(String),
+    Scheduled { every: nexus::Tick },
+    StateTransition { event_type: String },
+    Host(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct Rule {
     pub id: String,
     pub trigger: String,
+    pub trigger_kind: RuleTrigger,
     pub priority: i64,
     pub condition: Option<Expr>,
     pub effects: Vec<Effect>,
     pub max_per_tick: Option<i64>,
+    pub cooldown: Option<nexus::Tick>,
     pub raw: Value,
 }
 
@@ -219,13 +230,45 @@ impl Rule {
     pub fn parse(v: &Value) -> Result<Rule> {
         let id = req_str(v, "id")?;
         QualifiedId::parse(&id)?;
-        let trigger = req_str(v, "trigger")?;
-        if trigger.is_empty() {
-            return Err(bad("trigger must not be empty"));
-        }
+        let (trigger, trigger_kind) = match v.get("trigger") {
+            Some(Value::Str(s)) if !s.is_empty() => {
+                if s == "scheduled" {
+                    let every = v.get("interval").and_then(Value::as_int).unwrap_or(1);
+                    if every <= 0 {
+                        return Err(bad("scheduled interval must be a positive integer"));
+                    }
+                    ("scheduled".to_string(), RuleTrigger::Scheduled { every })
+                } else {
+                    (s.clone(), RuleTrigger::Event(s.clone()))
+                }
+            }
+            Some(Value::Map(m)) if m.len() == 1 => {
+                let (k, val) = m.iter().next().unwrap();
+                match k.as_str() {
+                    "scheduled" => {
+                        let every = val.get("every").and_then(Value::as_int).unwrap_or(0);
+                        if every <= 0 {
+                            return Err(bad("scheduled.every must be a positive integer"));
+                        }
+                        ("scheduled".to_string(), RuleTrigger::Scheduled { every })
+                    }
+                    "host" => {
+                        let name = val.as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad("host trigger must be a non-empty string"))?;
+                        (format!("host:{name}"), RuleTrigger::Host(name.to_string()))
+                    }
+                    "state_transition" => {
+                        let ev = val.as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad("state_transition must name an event type"))?;
+                        (ev.to_string(), RuleTrigger::StateTransition { event_type: ev.to_string() })
+                    }
+                    other => return Err(bad(&format!("unknown trigger kind {other:?}"))),
+                }
+            }
+            _ => return Err(bad("trigger must be a non-empty string or trigger object")),
+        };
         if let Some(p) = v.get("phase") {
-            if p.as_str() != Some("reactions") {
-                return Err(bad("only the \"reactions\" phase is supported"));
+            match p.as_str() {
+                Some("reactions" | "periodic" | "decision" | "commands") => {}
+                _ => return Err(bad("unsupported rule phase")),
             }
         }
         let priority = match v.get("priority") {
@@ -237,6 +280,11 @@ impl Rule {
             None => None,
             Some(Value::Int(i)) if *i > 0 => Some(*i),
             _ => return Err(bad("max_applications_per_tick must be a positive integer")),
+        };
+        let cooldown = match v.get("cooldown") {
+            None => None,
+            Some(Value::Int(i)) if *i >= 0 => Some(*i),
+            _ => return Err(bad("cooldown must be a non-negative integer")),
         };
         let condition = v.get("condition").map(Expr::parse).transpose()?;
         let mut effects = Vec::new();
@@ -253,14 +301,114 @@ impl Rule {
             }
             effects.push(Effect { op_type: t, args });
         }
-        Ok(Rule { id, trigger, priority, condition, effects, max_per_tick, raw: v.clone() })
+        Ok(Rule { id, trigger, trigger_kind, priority, condition, effects, max_per_tick, cooldown, raw: v.clone() })
+    }
+}
+
+/// Rich resource definition (spec 12.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceDef {
+    pub id: String,
+    pub unit: String,
+    pub precision: i64,
+    pub allow_debt: bool,
+    pub max_per_account: Option<i64>,
+    pub expiry_ticks: Option<nexus::Tick>,
+}
+
+impl ResourceDef {
+    pub fn new(id: &str) -> Result<Self> {
+        QualifiedId::parse(id)?;
+        Ok(ResourceDef {
+            id: id.to_string(),
+            unit: "unit".into(),
+            precision: 1,
+            allow_debt: false,
+            max_per_account: None,
+            expiry_ticks: None,
+        })
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.id.as_str().into()),
+            ("unit", self.unit.as_str().into()),
+            ("precision", self.precision.into()),
+            ("allow_debt", self.allow_debt.into()),
+            ("max_per_account", self.max_per_account.map_or(Value::Null, Value::from)),
+            ("expiry_ticks", self.expiry_ticks.map_or(Value::Null, Value::from)),
+        ])
+    }
+}
+
+/// Declarative action definition for autonomous candidate enumeration and scoring (spec 14.2-14.3).
+#[derive(Clone, Debug)]
+pub struct ActionDef {
+    pub id: String,
+    pub command: String,
+    pub required_capabilities: Vec<String>,
+    pub precondition: Option<Expr>,
+    pub goal_contribution: i64,
+    pub expected_benefit: i64,
+    pub preference: i64,
+    pub resource_cost: i64,
+    pub expected_risk: i64,
+    pub time_cost: i64,
+    pub parameters: BTreeMap<String, Expr>,
+    pub raw: Value,
+}
+
+impl ActionDef {
+    pub fn parse(v: &Value) -> Result<ActionDef> {
+        let id = req_str(v, "id")?;
+        QualifiedId::parse(&id)?;
+        let command = req_str(v, "command")?;
+        if command != EMIT && !COMMAND_TYPES.contains(&command.as_str()) {
+            return Err(bad(&format!("unknown action command {command:?}")));
+        }
+        let required_capabilities = match v.get("required_capabilities") {
+            None => Vec::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|x| x.as_str().map(str::to_string).ok_or_else(|| bad("required_capabilities must hold strings")))
+                .collect::<Result<_>>()?,
+            _ => return Err(bad("required_capabilities must be a list")),
+        };
+        let precondition = v.get("precondition").map(Expr::parse).transpose()?;
+        let int_or = |k: &str| v.get(k).and_then(Value::as_int).unwrap_or(0);
+        let mut parameters = BTreeMap::new();
+        if let Some(p) = v.get("parameters") {
+            for (k, x) in p.as_map().ok_or_else(|| bad("action parameters must be an object"))? {
+                parameters.insert(k.clone(), Expr::parse(x)?);
+            }
+        }
+        Ok(ActionDef {
+            id,
+            command,
+            required_capabilities,
+            precondition,
+            goal_contribution: int_or("goal_contribution"),
+            expected_benefit: int_or("expected_benefit"),
+            preference: int_or("preference"),
+            resource_cost: int_or("resource_cost"),
+            expected_risk: int_or("expected_risk"),
+            time_cost: int_or("time_cost"),
+            parameters,
+            raw: v.clone(),
+        })
+    }
+
+    pub fn score(&self) -> i64 {
+        self.goal_contribution + self.expected_benefit + self.preference - self.resource_cost - self.expected_risk - self.time_cost
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Content {
     pub resources: BTreeSet<String>,
+    pub resource_defs: BTreeMap<String, ResourceDef>,
     pub rules: Vec<Rule>,
+    pub actions: Vec<ActionDef>,
 }
 
 impl Content {
@@ -271,6 +419,24 @@ impl Content {
     pub fn add_resource(&mut self, id: &str) -> Result<()> {
         QualifiedId::parse(id)?;
         self.resources.insert(id.to_string());
+        Ok(())
+    }
+
+    pub fn add_resource_def(&mut self, def: ResourceDef) -> Result<()> {
+        QualifiedId::parse(&def.id)?;
+        self.resources.insert(def.id.clone());
+        self.resource_defs.insert(def.id.clone(), def);
+        Ok(())
+    }
+
+    /// Validates and registers a declarative action definition (spec 14.2).
+    pub fn add_action(&mut self, def: &Value) -> Result<()> {
+        let a = ActionDef::parse(def)?;
+        if self.actions.iter().any(|x| x.id == a.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate action {}", a.id)));
+        }
+        self.actions.push(a);
+        self.actions.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(())
     }
 
@@ -288,10 +454,19 @@ impl Content {
     pub fn manifest(&self) -> Value {
         let mut rules: Vec<(&String, &Value)> = self.rules.iter().map(|r| (&r.id, &r.raw)).collect();
         rules.sort();
-        Value::map([
-            ("resources", Value::List(self.resources.iter().map(|r| r.as_str().into()).collect())),
-            ("rules", Value::List(rules.into_iter().map(|(_, v)| v.clone()).collect())),
-        ])
+        let mut m = BTreeMap::new();
+        m.insert("resources".to_string(), Value::List(self.resources.iter().map(|r| r.as_str().into()).collect()));
+        m.insert("rules".to_string(), Value::List(rules.into_iter().map(|(_, v)| v.clone()).collect()));
+        if !self.resource_defs.is_empty() {
+            m.insert(
+                "resource_defs".to_string(),
+                Value::List(self.resource_defs.values().map(ResourceDef::to_value).collect()),
+            );
+        }
+        if !self.actions.is_empty() {
+            m.insert("actions".to_string(), Value::List(self.actions.iter().map(|a| a.raw.clone()).collect()));
+        }
+        Value::Map(m)
     }
 
     pub fn manifest_hash(&self) -> String {
