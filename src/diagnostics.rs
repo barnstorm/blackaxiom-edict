@@ -67,6 +67,36 @@ impl DecisionTrace {
     }
 }
 
+/// Diagnostic trace of one rule evaluation (which rule was considered for which triggering event, and what
+/// happened). Recorded only while `WorldConfig::diagnostics_enabled` is set. Never stored in authoritative State.
+///
+/// `outcome` is one of `fired`, `condition_false`, `failed`, `skipped_limit`, `skipped_cooldown`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleTrace {
+    pub tick: nexus::Tick,
+    pub rule_id: String,
+    pub trigger_event_id: String,
+    pub trigger_type: String,
+    pub outcome: String,
+    pub message: String,
+    /// Events committed by the rule's effects (empty unless `outcome == "fired"`).
+    pub event_ids: Vec<String>,
+}
+
+impl RuleTrace {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("tick", self.tick.into()),
+            ("rule_id", self.rule_id.as_str().into()),
+            ("trigger_event_id", self.trigger_event_id.as_str().into()),
+            ("trigger_type", self.trigger_type.as_str().into()),
+            ("outcome", self.outcome.as_str().into()),
+            ("message", self.message.as_str().into()),
+            ("event_ids", Value::List(self.event_ids.iter().map(|s| s.as_str().into()).collect())),
+        ])
+    }
+}
+
 /// Structured development report derived from committed events (spec 25). Read-only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {

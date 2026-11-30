@@ -1,6 +1,6 @@
 //! The world: command intake, tick pipeline, reactions, queries, persistence.
 
-use crate::diagnostics::DecisionTrace;
+use crate::diagnostics::{DecisionTrace, RuleTrace};
 use crate::domain;
 use crate::module::{Batch, Module, ModuleContext, ModuleRegistry};
 use crate::ops::{self, Op, COMMAND_TYPES, EMIT};
@@ -101,6 +101,8 @@ pub struct World {
     tick_events: usize,
     modules: ModuleRegistry,
     traces: Vec<DecisionTrace>,
+    /// Non-authoritative rule evaluation traces (diagnostics only; never part of the state hash).
+    rule_traces: Vec<RuleTrace>,
     decision_hook: Option<Box<dyn DecisionHook>>,
     current_phase: u8,
     /// Addendum 01: Active rule instances, decision authority leases, and pending op counter.
@@ -120,6 +122,7 @@ impl Clone for World {
             tick_events: self.tick_events,
             modules: self.modules.clone(),
             traces: self.traces.clone(),
+            rule_traces: self.rule_traces.clone(),
             decision_hook: self.decision_hook.as_ref().map(|h| h.boxed_clone()),
             current_phase: self.current_phase,
             active_rules: self.active_rules.clone(),
@@ -146,6 +149,7 @@ impl World {
             tick_events: 0,
             modules: ModuleRegistry::default(),
             traces: Vec::new(),
+            rule_traces: Vec::new(),
             decision_hook: None,
             current_phase: 0,
             active_rules: Vec::new(),
@@ -372,6 +376,26 @@ impl World {
         &self.traces
     }
 
+    /// Rule evaluation traces recorded while `diagnostics_enabled` is set: which rule was considered for
+    /// which triggering event, and whether it fired, was skipped, or failed. Never affects the state hash.
+    pub fn rule_traces(&self) -> &[RuleTrace] {
+        &self.rule_traces
+    }
+
+    fn trace_rule(&mut self, rule_id: &str, ev: &Event, outcome: &str, message: &str, events: &[Event]) {
+        if self.cfg.diagnostics_enabled {
+            self.rule_traces.push(RuleTrace {
+                tick: self.state.tick,
+                rule_id: rule_id.to_string(),
+                trigger_event_id: ev.event_id.clone(),
+                trigger_type: ev.event_type.clone(),
+                outcome: outcome.to_string(),
+                message: message.to_string(),
+                event_ids: events.iter().map(|e| e.event_id.clone()).collect(),
+            });
+        }
+    }
+
     /// Creates an isolated hypothetical branch without affecting the parent world (NEXUS branch.clone).
     pub fn branch_clone(&self) -> World {
         self.clone()
@@ -550,7 +574,7 @@ impl World {
     // ---------------------------------------------------------------- time
 
     pub fn step(&mut self) -> Result<TickResult> {
-        let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len());
+        let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len(), self.rule_traces.len());
         match self.step_inner() {
             Ok(r) => Ok(r),
             Err(e) => {
@@ -559,6 +583,7 @@ impl World {
                 self.log.truncate(backup.2);
                 self.modules = backup.3;
                 self.traces.truncate(backup.4);
+                self.rule_traces.truncate(backup.5);
                 self.current_phase = 0;
                 Err(e)
             }
@@ -865,8 +890,12 @@ impl World {
         };
         match verdict {
             Ok(true) => {}
-            Ok(false) => return Ok(Vec::new()),
+            Ok(false) => {
+                self.trace_rule(&rule.id, ev, "condition_false", "", &[]);
+                return Ok(Vec::new());
+            }
             Err(e) => {
+                self.trace_rule(&rule.id, ev, "failed", &format!("condition: {}", e.message), &[]);
                 self.rule_failed(&rule.id, ev, &e)?;
                 return Ok(Vec::new());
             }
@@ -881,9 +910,13 @@ impl World {
             .collect::<Result<Vec<Op>>>()
             .and_then(|ops| self.transact(&ops, causes, ev.correlation_id.clone(), None));
         match applied {
-            Ok(events) => Ok(events),
+            Ok(events) => {
+                self.trace_rule(&rule.id, ev, "fired", "", &events);
+                Ok(events)
+            }
             Err(e) if e.code == ErrorCode::Internal => Err(e),
             Err(e) => {
+                self.trace_rule(&rule.id, ev, "failed", &format!("{}: {}", e.code.as_str(), e.message), &[]);
                 self.rule_failed(&rule.id, ev, &e)?;
                 Ok(Vec::new())
             }
@@ -1062,9 +1095,13 @@ impl World {
                     continue;
                 }
                 if rule.max_per_tick.map_or(false, |m| counts.get(&rule.id).copied().unwrap_or(0) >= m) {
+                    let rid = rule.id.clone();
+                    self.trace_rule(&rid, &ev, "skipped_limit", "max_applications_per_tick reached", &[]);
                     continue;
                 }
                 if self.rule_on_cooldown(&rule.id, rule.cooldown) {
+                    let rid = rule.id.clone();
+                    self.trace_rule(&rid, &ev, "skipped_cooldown", "rule is on cooldown", &[]);
                     continue;
                 }
                 let rule = rule.clone();
@@ -1549,6 +1586,7 @@ impl World {
             tick_events: 0,
             modules: ModuleRegistry::default(),
             traces: Vec::new(),
+            rule_traces: Vec::new(),
             decision_hook: None,
             current_phase: 0,
             active_rules: Vec::new(),

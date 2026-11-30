@@ -24,7 +24,7 @@ pub enum Expr {
     Call(String, Vec<Expr>),
 }
 
-const OPS: [&str; 13] = ["and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge", "add", "sub", "mul", "div"];
+pub const OPS: [&str; 13] = ["and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge", "add", "sub", "mul", "div"];
 
 impl Expr {
     pub fn parse(v: &Value) -> Result<Expr> {
@@ -329,6 +329,32 @@ impl ResourceDef {
         })
     }
 
+    /// Inverse of [`ResourceDef::to_value`]. Absent optional fields take their defaults.
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let mut d = ResourceDef::new(&req_str(v, "id")?)?;
+        if let Some(u) = v.get("unit") {
+            d.unit = u.as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad("resource unit must be a non-empty string"))?.to_string();
+        }
+        match v.get("precision") {
+            None | Some(Value::Null) => {}
+            Some(Value::Int(p)) if *p > 0 => d.precision = *p,
+            _ => return Err(bad("resource precision must be a positive integer")),
+        }
+        match v.get("allow_debt") {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(b)) => d.allow_debt = *b,
+            _ => return Err(bad("resource allow_debt must be a boolean")),
+        }
+        let opt_pos = |k: &str| match v.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Int(i)) if *i > 0 => Ok(Some(*i)),
+            _ => Err(bad(&format!("resource {k} must be a positive integer or null"))),
+        };
+        d.max_per_account = opt_pos("max_per_account")?;
+        d.expiry_ticks = opt_pos("expiry_ticks")?;
+        Ok(d)
+    }
+
     pub fn to_value(&self) -> Value {
         Value::map([
             ("id", self.id.as_str().into()),
@@ -449,6 +475,36 @@ impl Content {
         self.rules.push(r);
         self.rules.sort_by(|a, b| (a.priority, &a.id).cmp(&(b.priority, &b.id)));
         Ok(())
+    }
+
+    /// Builds content from the form produced by [`Content::manifest`] (`resources`, `resource_defs`, `rules`,
+    /// `actions`). Every definition passes the same validation as the incremental `add_*` calls.
+    pub fn from_manifest(v: &Value) -> Result<Content> {
+        let m = v.as_map().ok_or_else(|| bad("content must be an object"))?;
+        for k in m.keys() {
+            if !matches!(k.as_str(), "resources" | "resource_defs" | "rules" | "actions") {
+                return Err(bad(&format!("unknown content section {k:?}")));
+            }
+        }
+        let list = |k: &str| match m.get(k) {
+            None => Ok(&[][..]),
+            Some(Value::List(l)) => Ok(&l[..]),
+            _ => Err(bad(&format!("content {k} must be a list"))),
+        };
+        let mut c = Content::new();
+        for r in list("resources")? {
+            c.add_resource(r.as_str().ok_or_else(|| bad("resources must hold identifier strings"))?)?;
+        }
+        for d in list("resource_defs")? {
+            c.add_resource_def(ResourceDef::from_value(d)?)?;
+        }
+        for r in list("rules")? {
+            c.add_rule(r)?;
+        }
+        for a in list("actions")? {
+            c.add_action(a)?;
+        }
+        Ok(c)
     }
 
     pub fn manifest(&self) -> Value {

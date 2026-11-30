@@ -5,18 +5,21 @@ pub mod diagnostics;
 pub mod domain;
 pub mod ext;
 pub mod scenario;
+pub mod schema;
 pub mod module;
 pub mod ops;
+pub mod package;
 pub mod rules;
 pub mod state;
 pub mod world;
 
-pub use diagnostics::{DecisionTrace, Report};
+pub use diagnostics::{DecisionTrace, Report, RuleTrace};
 pub use ext::{
     ActiveRule, ActiveRuleKind, CollectionDef, CollectionKind, CollectionVisibility, CombineOp,
     DomainProfile, LightweightModel, PendingOp, PendingOrder, PrecedenceGroup, ProcedureWindow,
     ProposedEvent,
 };
+pub use package::WorldPackage;
 pub use rules::{ActionDef, Content, Expr, ResourceDef, Rule, RuleTrigger};
 pub use state::Phase;
 pub use world::{AdvanceResult, AutonomousIntent, DecisionHook, EventFilter, TickResult, World, WorldConfig};

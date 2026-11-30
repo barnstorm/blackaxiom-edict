@@ -32,6 +32,18 @@ impl DomainProfile {
         }
     }
 
+    pub const ALL: [DomainProfile; 5] = [
+        DomainProfile::Minimal,
+        DomainProfile::PersistentSociety,
+        DomainProfile::SpatialGameplay,
+        DomainProfile::StrategicSimulation,
+        DomainProfile::AbstractRules,
+    ];
+
+    pub fn parse(s: &str) -> Option<DomainProfile> {
+        Self::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+
     /// Returns whether social/institutional commands are active in this profile (ED-A006).
     pub fn supports_society(self) -> bool {
         matches!(self, DomainProfile::PersistentSociety | DomainProfile::StrategicSimulation)
