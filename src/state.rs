@@ -1,0 +1,443 @@
+//! Authoritative world state records and their canonical value forms.
+
+use nexus::message::{req, req_int, req_str};
+use nexus::{ErrorCode, Intent, NexusError, Receipt, Result, Tick, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+pub const FORMAT_VERSION: i64 = 2;
+pub const ENGINE_VERSION: &str = "0.1.0";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entity {
+    pub id: String,
+    pub etype: String,
+    pub attrs: BTreeMap<String, Value>,
+    pub active: bool,
+    pub created_tick: Tick,
+    pub updated_tick: Tick,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub id: String,
+    pub owner: String,
+    pub balances: BTreeMap<String, i64>,
+    pub reserved: BTreeMap<String, i64>,
+    pub active: bool,
+    pub created_tick: Tick,
+    pub updated_tick: Tick,
+    pub revision: u64,
+}
+
+impl Account {
+    pub fn balance(&self, resource: &str) -> i64 {
+        self.balances.get(resource).copied().unwrap_or(0)
+    }
+
+    pub fn available(&self, resource: &str) -> i64 {
+        self.balance(resource) - self.reserved.get(resource).copied().unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relationship {
+    pub id: String,
+    pub kind: String,
+    pub from: String,
+    pub to: String,
+    pub attrs: BTreeMap<String, Value>,
+    pub created_tick: Tick,
+}
+
+/// Named deterministic stream (SplitMix64). State and draw count persist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RngStream {
+    pub state: u64,
+    pub draws: u64,
+}
+
+impl RngStream {
+    pub fn seeded(world_seed: u64, name: &str) -> RngStream {
+        let mut h = Sha256::new();
+        h.update(b"edict.rng.v1");
+        h.update(world_seed.to_le_bytes());
+        h.update(name.as_bytes());
+        let d = h.finalize();
+        RngStream { state: u64::from_le_bytes(d[..8].try_into().unwrap()), draws: 0 }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.draws += 1;
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `0..bound` using rejection sampling (no modulo bias).
+    pub fn below(&mut self, bound: u64) -> u64 {
+        let zone = u64::MAX - (u64::MAX % bound);
+        loop {
+            let x = self.next_u64();
+            if x < zone {
+                return x % bound;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredReceipt {
+    pub payload_hash: String,
+    pub receipt: Receipt,
+}
+
+#[derive(Clone, Debug)]
+pub struct State {
+    pub world_id: String,
+    pub tick: Tick,
+    pub revision: u64,
+    pub seed: u64,
+    pub next_id: u64,
+    pub next_event_seq: u64,
+    pub next_sched: u64,
+    pub entities: BTreeMap<String, Entity>,
+    pub accounts: BTreeMap<String, Account>,
+    pub relationships: BTreeMap<String, Relationship>,
+    pub rng: BTreeMap<String, RngStream>,
+    pub scheduled: BTreeMap<(Tick, u64), Intent>,
+    pub receipts: BTreeMap<String, StoredReceipt>,
+    /// Committed events whose reactions were deferred by a limit.
+    pub deferred: Vec<String>,
+    /// Domain records by collection (individuals, places, institutions, ...).
+    pub records: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+impl State {
+    pub fn new(world_id: &str, seed: u64) -> State {
+        State {
+            world_id: world_id.into(),
+            tick: 0,
+            revision: 0,
+            seed,
+            next_id: 1,
+            next_event_seq: 1,
+            next_sched: 1,
+            entities: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+            relationships: BTreeMap::new(),
+            rng: BTreeMap::new(),
+            scheduled: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+            deferred: Vec::new(),
+            records: BTreeMap::new(),
+        }
+    }
+
+    pub fn alloc_id(&mut self, kind: &str) -> String {
+        let id = format!("{kind}:{}", self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    pub fn stream(&mut self, name: &str) -> &mut RngStream {
+        let seed = self.seed;
+        self.rng.entry(name.to_string()).or_insert_with(|| RngStream::seeded(seed, name))
+    }
+
+    pub fn rec(&self, coll: &str, id: &str) -> Option<&Value> {
+        self.records.get(coll).and_then(|c| c.get(id))
+    }
+
+    pub fn recs(&self, coll: &str) -> impl Iterator<Item = (&String, &Value)> {
+        self.records.get(coll).into_iter().flat_map(|c| c.iter())
+    }
+
+    /// Inserts a new record carrying the standard metadata (id, type, ticks, revision, extensions).
+    pub fn put_new(&mut self, coll: &str, id: &str, rtype: &str, fields: Vec<(&str, Value)>) {
+        let mut m: BTreeMap<String, Value> = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        m.insert("id".into(), id.into());
+        m.insert("type".into(), rtype.into());
+        m.insert("created_tick".into(), self.tick.into());
+        m.insert("updated_tick".into(), self.tick.into());
+        m.insert("revision".into(), 1.into());
+        m.entry("extensions".to_string()).or_insert_with(|| Value::Map(BTreeMap::new()));
+        self.records.entry(coll.to_string()).or_default().insert(id.to_string(), Value::Map(m));
+    }
+
+    /// Sets fields on an existing record and bumps its revision.
+    pub fn update(&mut self, coll: &str, id: &str, fields: Vec<(&str, Value)>) {
+        let tick = self.tick;
+        if let Some(Value::Map(m)) = self.records.get_mut(coll).and_then(|c| c.get_mut(id)) {
+            for (k, v) in fields {
+                m.insert(k.to_string(), v);
+            }
+            m.insert("updated_tick".into(), tick.into());
+            let r = m.get("revision").and_then(Value::as_int).unwrap_or(0);
+            m.insert("revision".into(), (r + 1).into());
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("world_id", self.world_id.as_str().into()),
+            ("tick", self.tick.into()),
+            ("revision", (self.revision as i64).into()),
+            ("seed", (self.seed as i64).into()),
+            ("next_id", (self.next_id as i64).into()),
+            ("next_event_seq", (self.next_event_seq as i64).into()),
+            ("next_sched", (self.next_sched as i64).into()),
+            ("entities", map_values(&self.entities, entity_value)),
+            ("accounts", map_values(&self.accounts, account_value)),
+            ("relationships", map_values(&self.relationships, relationship_value)),
+            (
+                "rng",
+                map_values(&self.rng, |r| Value::map([("state", (r.state as i64).into()), ("draws", (r.draws as i64).into())])),
+            ),
+            (
+                "scheduled",
+                Value::List(
+                    self.scheduled
+                        .iter()
+                        .map(|((t, s), i)| Value::map([("tick", (*t).into()), ("seq", (*s as i64).into()), ("intent", i.to_value())]))
+                        .collect(),
+                ),
+            ),
+            (
+                "receipts",
+                map_values(&self.receipts, |r| {
+                    Value::map([("hash", r.payload_hash.as_str().into()), ("receipt", r.receipt.to_value())])
+                }),
+            ),
+            ("deferred", Value::List(self.deferred.iter().map(|s| s.as_str().into()).collect())),
+            ("records", Value::Map(self.records.iter().map(|(k, m)| (k.clone(), Value::Map(m.clone()))).collect())),
+        ])
+    }
+
+    pub fn hash(&self) -> String {
+        nexus::json::hash(&self.to_value())
+    }
+
+    pub fn from_value(v: &Value) -> Result<State> {
+        let u = |k: &str| -> Result<u64> {
+            u64::try_from(req_int(v, k)?).map_err(|_| bad(&format!("{k} out of range")))
+        };
+        let mut s = State::new(&req_str(v, "world_id")?, req_int(v, "seed")? as u64);
+        s.tick = req_int(v, "tick")?;
+        s.revision = u("revision")?;
+        s.next_id = u("next_id")?;
+        s.next_event_seq = u("next_event_seq")?;
+        s.next_sched = u("next_sched")?;
+        for (k, x) in map_of(v, "entities")? {
+            s.entities.insert(k.clone(), entity_from(x)?);
+        }
+        for (k, x) in map_of(v, "accounts")? {
+            s.accounts.insert(k.clone(), account_from(x)?);
+        }
+        for (k, x) in map_of(v, "relationships")? {
+            s.relationships.insert(k.clone(), relationship_from(x)?);
+        }
+        for (k, x) in map_of(v, "rng")? {
+            s.rng.insert(k.clone(), RngStream { state: req_int(x, "state")? as u64, draws: req_int(x, "draws")? as u64 });
+        }
+        for x in list_of(v, "scheduled")? {
+            s.scheduled.insert((req_int(x, "tick")?, req_int(x, "seq")? as u64), Intent::from_value(req(x, "intent")?)?);
+        }
+        for (k, x) in map_of(v, "receipts")? {
+            s.receipts.insert(
+                k.clone(),
+                StoredReceipt { payload_hash: req_str(x, "hash")?, receipt: Receipt::from_value(req(x, "receipt")?)? },
+            );
+        }
+        for x in list_of(v, "deferred")? {
+            s.deferred.push(x.as_str().ok_or_else(|| bad("deferred must hold strings"))?.to_string());
+        }
+        for (k, x) in map_of(v, "records")? {
+            s.records.insert(k.clone(), x.as_map().ok_or_else(|| bad("collection must be an object"))?.clone());
+        }
+        s.validate_references()?;
+        Ok(s)
+    }
+
+    /// Checks cross-record invariants. Used after restore.
+    pub fn validate_references(&self) -> Result<()> {
+        for a in self.accounts.values() {
+            if !self.entities.contains_key(&a.owner) {
+                return Err(unknown(&a.owner));
+            }
+            if a.balances.values().chain(a.reserved.values()).any(|q| *q < 0) {
+                return Err(bad("negative balance"));
+            }
+            for (r, q) in &a.reserved {
+                if *q > a.balance(r) {
+                    return Err(bad("reservation exceeds balance"));
+                }
+            }
+        }
+        for r in self.relationships.values() {
+            for e in [&r.from, &r.to] {
+                if !self.entities.get(e).map_or(false, |x| x.active) {
+                    return Err(unknown(e));
+                }
+            }
+        }
+        let known = |coll: &str, id: &Value| -> bool { id.as_str().map_or(true, |i| self.rec(coll, i).is_some()) };
+        for (id, v) in self.recs("individuals") {
+            if !self.entities.contains_key(id) {
+                return Err(unknown(id));
+            }
+            if !v.get("place_id").map_or(true, |p| known("places", p)) {
+                return Err(bad("individual references an unknown place"));
+            }
+        }
+        for (_, v) in self.recs("place_links") {
+            if !(v.get("from").map_or(false, |p| known("places", p)) && v.get("to").map_or(false, |p| known("places", p))) {
+                return Err(bad("place link references an unknown place"));
+            }
+        }
+        for (_, v) in self.recs("memberships") {
+            if !(v.get("institution").map_or(false, |p| known("institutions", p)) && v.get("individual").map_or(false, |p| known("individuals", p))) {
+                return Err(bad("membership references an unknown record"));
+            }
+        }
+        for (_, v) in self.recs("offices") {
+            if !v.get("institution").map_or(false, |p| known("institutions", p)) || !v.get("holder").map_or(true, |p| known("individuals", p)) {
+                return Err(bad("office references an unknown record"));
+            }
+        }
+        for (_, v) in self.recs("commitments") {
+            if !(v.get("debtor").map_or(false, |p| known("individuals", p)) && v.get("creditor").map_or(false, |p| known("individuals", p))) {
+                return Err(bad("commitment references an unknown individual"));
+            }
+        }
+        for (_, v) in self.recs("beliefs") {
+            if !v.get("confidence").and_then(Value::as_int).map_or(false, |c| (0..=1000).contains(&c)) {
+                return Err(bad("belief confidence outside 0..1000"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn bad(m: &str) -> NexusError {
+    NexusError::new(ErrorCode::InvalidSchema, m)
+}
+
+pub fn unknown(id: &str) -> NexusError {
+    NexusError::new(ErrorCode::UnknownReference, format!("unknown reference {id}"))
+}
+
+fn map_values<T>(m: &BTreeMap<String, T>, f: impl Fn(&T) -> Value) -> Value {
+    Value::Map(m.iter().map(|(k, v)| (k.clone(), f(v))).collect())
+}
+
+fn map_of<'a>(v: &'a Value, k: &str) -> Result<&'a BTreeMap<String, Value>> {
+    req(v, k)?.as_map().ok_or_else(|| bad(&format!("{k} must be an object")))
+}
+
+fn list_of<'a>(v: &'a Value, k: &str) -> Result<&'a [Value]> {
+    req(v, k)?.as_list().ok_or_else(|| bad(&format!("{k} must be a list")))
+}
+
+fn ints(m: &BTreeMap<String, i64>) -> Value {
+    Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())
+}
+
+fn ints_from(v: &Value, k: &str) -> Result<BTreeMap<String, i64>> {
+    map_of(v, k)?.iter().map(|(k, x)| Ok((k.clone(), x.as_int().ok_or_else(|| bad("expected integer"))?))).collect()
+}
+
+fn entity_value(e: &Entity) -> Value {
+    Value::map([
+        ("id", e.id.as_str().into()),
+        ("type", e.etype.as_str().into()),
+        ("attrs", Value::Map(e.attrs.clone())),
+        ("active", e.active.into()),
+        ("created_tick", e.created_tick.into()),
+        ("updated_tick", e.updated_tick.into()),
+        ("revision", (e.revision as i64).into()),
+    ])
+}
+
+fn entity_from(v: &Value) -> Result<Entity> {
+    Ok(Entity {
+        id: req_str(v, "id")?,
+        etype: req_str(v, "type")?,
+        attrs: map_of(v, "attrs")?.clone(),
+        active: req(v, "active")?.as_bool().ok_or_else(|| bad("active must be bool"))?,
+        created_tick: req_int(v, "created_tick")?,
+        updated_tick: req_int(v, "updated_tick")?,
+        revision: req_int(v, "revision")? as u64,
+    })
+}
+
+fn account_value(a: &Account) -> Value {
+    Value::map([
+        ("id", a.id.as_str().into()),
+        ("owner", a.owner.as_str().into()),
+        ("balances", ints(&a.balances)),
+        ("reserved", ints(&a.reserved)),
+        ("active", a.active.into()),
+        ("created_tick", a.created_tick.into()),
+        ("updated_tick", a.updated_tick.into()),
+        ("revision", (a.revision as i64).into()),
+    ])
+}
+
+fn account_from(v: &Value) -> Result<Account> {
+    Ok(Account {
+        id: req_str(v, "id")?,
+        owner: req_str(v, "owner")?,
+        balances: ints_from(v, "balances")?,
+        reserved: ints_from(v, "reserved")?,
+        active: req(v, "active")?.as_bool().ok_or_else(|| bad("active must be bool"))?,
+        created_tick: req_int(v, "created_tick")?,
+        updated_tick: req_int(v, "updated_tick")?,
+        revision: req_int(v, "revision")? as u64,
+    })
+}
+
+fn relationship_value(r: &Relationship) -> Value {
+    Value::map([
+        ("id", r.id.as_str().into()),
+        ("kind", r.kind.as_str().into()),
+        ("from", r.from.as_str().into()),
+        ("to", r.to.as_str().into()),
+        ("attrs", Value::Map(r.attrs.clone())),
+        ("created_tick", r.created_tick.into()),
+    ])
+}
+
+fn relationship_from(v: &Value) -> Result<Relationship> {
+    Ok(Relationship {
+        id: req_str(v, "id")?,
+        kind: req_str(v, "kind")?,
+        from: req_str(v, "from")?,
+        to: req_str(v, "to")?,
+        attrs: map_of(v, "attrs")?.clone(),
+        created_tick: req_int(v, "created_tick")?,
+    })
+}
+
+pub fn entity_projection(e: &Entity, privileged: bool) -> Value {
+    let mut v = entity_value(e);
+    if !privileged {
+        if let Value::Map(m) = &mut v {
+            if let Some(Value::Map(a)) = m.get_mut("attrs") {
+                a.retain(|k, _| !k.starts_with("private."));
+            }
+        }
+    }
+    v
+}
+
+pub fn account_projection(a: &Account) -> Value {
+    account_value(a)
+}
+
+pub fn relationship_projection(r: &Relationship) -> Value {
+    relationship_value(r)
+}

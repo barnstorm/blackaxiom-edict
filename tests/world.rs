@@ -1,0 +1,266 @@
+use edict::{Content, World, WorldConfig};
+use nexus::provider::Provider;
+use nexus::{json, ErrorCode, Intent, LocalBus, Observer, Status, Value};
+
+fn cmd(id: &str, ty: &str, params: Value) -> Intent {
+    Intent {
+        operation_id: id.into(),
+        issuer_id: "host:test".into(),
+        actor_ref: None,
+        action_type: ty.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revision: None,
+        parameters: params,
+    }
+}
+
+fn at(mut i: Intent, tick: i64) -> Intent {
+    i.effective_tick = Some(tick);
+    i
+}
+
+fn content() -> Content {
+    let mut c = Content::new();
+    c.add_resource("example:food").unwrap();
+    c.add_resource("example:wood").unwrap();
+    // Every new agent gets an account, and every new account gets starter food.
+    c.add_rule(&json::parse(
+        r#"{"id":"example:open_account","trigger":"entity.created","priority":10,
+            "condition":{"op":"eq","args":[{"event_field":"type"},"agent"]},
+            "effects":[{"type":"core:create_account","args":{"owner":{"event_field":"id"}}}]}"#,
+    ).unwrap()).unwrap();
+    c.add_rule(&json::parse(
+        r#"{"id":"example:starter_food","trigger":"account.created",
+            "effects":[{"type":"core:produce","args":{"account":{"event_field":"id"},"resource":"example:food","quantity":5}}]}"#,
+    ).unwrap()).unwrap();
+    c.add_rule(&json::parse(
+        r#"{"id":"example:forage","trigger":"example:forage",
+            "effects":[{"type":"core:produce","args":{"account":{"event_field":"account"},"resource":"example:wood",
+                       "quantity":{"op":"add","args":[{"rand":{"stream":"forage","bound":5}},1]}}}]}"#,
+    ).unwrap()).unwrap();
+    c.add_rule(&json::parse(
+        r#"{"id":"example:stock_notice","trigger":"resource.produced","max_applications_per_tick":1,
+            "condition":{"op":"ge","args":[{"event_field":"balance"},10]},
+            "effects":[{"type":"core:emit","args":{"event_type":"example:stock_high","payload":{"map":{"account":{"event_field":"account"}}}}}]}"#,
+    ).unwrap()).unwrap();
+    c
+}
+
+fn agent(n: usize) -> Intent {
+    cmd(&format!("host:create:{n}"), "core:create_entity", Value::map([("id", format!("agent:{n}").into()), ("type", "agent".into())]))
+}
+
+fn account_of(w: &World, agent: &str) -> String {
+    let page = w.query(&Value::map([("kind", "accounts".into()), ("owner", agent.into())]), &Observer::unrestricted("t")).unwrap();
+    page.items[0].get("id").unwrap().as_str().unwrap().to_string()
+}
+
+fn run_settlement(seed: u64, ticks: i64) -> World {
+    let mut w = World::create(WorldConfig::new("t1", seed), content()).unwrap();
+    for n in 1..=20 {
+        w.submit_command(&agent(n)).unwrap();
+    }
+    w.step().unwrap();
+    for t in 2..=ticks {
+        let acct = account_of(&w, &format!("agent:{}", (t % 20) + 1));
+        w.submit_command(&cmd(&format!("host:forage:{t}"), "core:emit", Value::map([
+            ("event_type", "example:forage".into()),
+            ("payload", Value::map([("account", acct.as_str().into())])),
+        ]))).unwrap();
+        w.step().unwrap();
+    }
+    w
+}
+
+#[test]
+fn rules_build_the_world_and_ledger_conserves() {
+    let mut w = run_settlement(7, 1);
+    let obs = Observer::unrestricted("t");
+    let agents = w.query(&Value::map([("kind", "entities".into()), ("type", "agent".into())]), &obs).unwrap();
+    assert_eq!(agents.items.len(), 20);
+    let a1 = account_of(&w, "agent:1");
+    let a2 = account_of(&w, "agent:2");
+    let bal = |w: &World, a: &str| w.query(&Value::map([("kind", "balance".into()), ("account", a.into()), ("resource", "example:food".into())]), &obs).unwrap().items[0].get("balance").unwrap().as_int().unwrap();
+    assert_eq!(bal(&w, &a1), 5);
+
+    let p = |a: &str, b: &str, q: i64| Value::map([("from", a.into()), ("to", b.into()), ("resource", "example:food".into()), ("quantity", q.into())]);
+    w.submit_command(&cmd("host:t1", "core:transfer", p(&a1, &a2, 3))).unwrap();
+    w.submit_command(&cmd("host:t2", "core:transfer", p(&a1, &a2, 3))).unwrap();
+    w.step().unwrap();
+    assert_eq!((bal(&w, &a1), bal(&w, &a2)), (2, 8));
+    let failed = w.command_status("host:t2").unwrap();
+    assert_eq!((failed.status, failed.code), (Status::Failed, Some(ErrorCode::InsufficientResource)));
+    assert_eq!(bal(&w, &a1) + bal(&w, &a2), 10);
+
+    // Reserved quantity is not available.
+    w.submit_command(&cmd("host:r1", "core:reserve", Value::map([("account", a1.as_str().into()), ("resource", "example:food".into()), ("quantity", 2.into())]))).unwrap();
+    w.submit_command(&cmd("host:t3", "core:consume", Value::map([("account", a1.as_str().into()), ("resource", "example:food".into()), ("quantity", 1.into())]))).unwrap();
+    w.step().unwrap();
+    assert_eq!(w.command_status("host:t3").unwrap().code, Some(ErrorCode::InsufficientResource));
+}
+
+#[test]
+fn events_have_causal_links_and_visibility() {
+    let mut w = run_settlement(7, 1);
+    let created = w.events().iter().find(|e| e.event_type == "account.created").unwrap();
+    assert_eq!(created.cause_event_ids.len(), 1);
+    let cause = &w.events()[created.cause_event_ids[0].strip_prefix("event:").unwrap().parse::<usize>().unwrap() - 1];
+    assert_eq!(cause.event_type, "entity.created");
+    assert!(w.events().iter().all(|e| e.cause_event_ids.iter().all(|c| c < &e.event_id || c.len() < e.event_id.len())));
+
+    w.submit_command(&cmd("host:secret", "core:emit", Value::map([("event_type", "example:secret".into()), ("visibility", "policy:council".into())]))).unwrap();
+    w.step().unwrap();
+    let head = w.frontier().cursor;
+    let scoped = w.read_events(head - 1, 10, &Observer::scoped("npc", &[])).unwrap();
+    assert!(scoped.events.is_empty());
+    assert_eq!(scoped.next_cursor, head);
+    assert_eq!(w.read_events(head - 1, 10, &Observer::scoped("c", &["policy:council"])).unwrap().events.len(), 1);
+    assert_eq!(w.read_events(head + 1, 10, &Observer::unrestricted("x")).unwrap_err().code, ErrorCode::StaleCursor);
+}
+
+#[test]
+fn idempotency_revision_and_authority() {
+    let mut cfg = WorldConfig::new("t2", 1);
+    cfg.authorised_issuers.insert("host:test".into());
+    let mut w = World::create(cfg, content()).unwrap();
+    let c = agent(1);
+    let r1 = w.submit_command(&c).unwrap();
+    assert_eq!(r1.status, Status::Queued);
+    assert_eq!(w.submit_command(&c).unwrap(), r1);
+    let mut other = c.clone();
+    other.parameters = Value::map([("type", "x".into())]);
+    assert_eq!(w.submit_command(&other).unwrap_err().code, ErrorCode::DuplicateConflict);
+
+    let mut stranger = agent(2);
+    stranger.issuer_id = "host:evil".into();
+    assert_eq!(w.submit_command(&stranger).unwrap().code, Some(ErrorCode::NotAuthorised));
+    let mut stale = agent(3);
+    stale.expected_revision = Some("r99".into());
+    assert_eq!(w.submit_command(&stale).unwrap().code, Some(ErrorCode::RevisionConflict));
+    assert_eq!(w.submit_command(&cmd("host:bad", "core:nope", Value::map([]))).unwrap().code, Some(ErrorCode::InvalidSchema));
+    w.step().unwrap();
+    assert_eq!(w.command_status(&c.operation_id).unwrap().status, Status::Completed);
+    assert_eq!(w.submit_command(&at(agent(4), 1)).unwrap().code, Some(ErrorCode::PreconditionFailed));
+    assert_eq!(w.advance_to(0, None).unwrap_err().code, ErrorCode::PreconditionFailed);
+}
+
+#[test]
+fn reaction_limits_defer_instead_of_dropping() {
+    let mut c = Content::new();
+    c.add_rule(&json::parse(r#"{"id":"example:echo","trigger":"example:ping","effects":[{"type":"core:emit","args":{"event_type":"example:ping"}}]}"#).unwrap()).unwrap();
+    let mut cfg = WorldConfig::new("t3", 1);
+    cfg.max_reaction_depth = 3;
+    let mut w = World::create(cfg, c).unwrap();
+    w.submit_command(&cmd("host:ping", "core:emit", Value::map([("event_type", "example:ping".into())]))).unwrap();
+    let r = w.step().unwrap();
+    assert_eq!(r.reactions_deferred, 1);
+    assert!(w.events().iter().any(|e| e.event_type == "diagnostic.reactions_deferred"));
+    let before = w.events().len();
+    w.step().unwrap();
+    assert!(w.events().len() > before, "deferred work resumes next tick");
+}
+
+#[test]
+fn archiving_preserves_history_and_ends_associations() {
+    let mut w = run_settlement(7, 1);
+    let (a1, a2) = (account_of(&w, "agent:1"), account_of(&w, "agent:2"));
+    w.submit_command(&cmd("host:rel", "core:relate", Value::map([("kind", "ally".into()), ("from", "agent:1".into()), ("to", "agent:2".into())]))).unwrap();
+    w.step().unwrap();
+    w.submit_command(&cmd("host:arch1", "core:archive_entity", Value::map([("entity", "agent:1".into())]))).unwrap();
+    w.step().unwrap();
+    assert_eq!(w.command_status("host:arch1").unwrap().code, Some(ErrorCode::PreconditionFailed));
+    w.submit_command(&cmd("host:arch2", "core:archive_entity", Value::map([("entity", "agent:1".into()), ("transfer_to", a2.as_str().into())]))).unwrap();
+    w.step().unwrap();
+    assert_eq!(w.command_status("host:arch2").unwrap().status, Status::Completed);
+    let obs = Observer::unrestricted("t");
+    assert!(w.query(&Value::map([("kind", "relationships".into())]), &obs).unwrap().items.is_empty());
+    let bal = w.query(&Value::map([("kind", "balance".into()), ("account", a2.as_str().into()), ("resource", "example:food".into())]), &obs).unwrap();
+    assert_eq!(bal.items[0].get("balance").unwrap().as_int(), Some(10));
+    let e = w.query(&Value::map([("kind", "entity".into()), ("id", "agent:1".into())]), &obs).unwrap();
+    assert_eq!(e.items[0].get("active"), Some(&Value::Bool(false)));
+    w.submit_command(&cmd("host:late", "core:produce", Value::map([("account", a1.as_str().into()), ("resource", "example:food".into()), ("quantity", 1.into())]))).unwrap();
+    w.step().unwrap();
+    assert_eq!(w.command_status("host:late").unwrap().code, Some(ErrorCode::InvalidTransition));
+}
+
+#[test]
+fn deterministic_replay_and_persistence() {
+    let a = run_settlement(42, 30);
+    let b = run_settlement(42, 30);
+    assert_eq!(a.state_hash(), b.state_hash());
+    assert_eq!(a.journal_hash(), b.journal_hash());
+    assert_ne!(a.state_hash(), run_settlement(43, 30).state_hash());
+
+    // Replay from the accepted command log reproduces state and journal.
+    let r = World::replay(WorldConfig::new("t1", 42), content(), a.command_log(), a.tick()).unwrap();
+    assert_eq!(r.state_hash(), a.state_hash());
+    assert_eq!(r.journal_hash(), a.journal_hash());
+
+    // Checkpoint mid-run, restore, continue: identical to the uninterrupted run.
+    let mid = run_settlement(42, 15);
+    let ck = json::parse(&json::encode(&mid.export_checkpoint())).unwrap();
+    let mut restored = World::restore(WorldConfig::new("t1", 42), content(), &ck).unwrap();
+    assert_eq!(restored.state_hash(), mid.state_hash());
+    for t in 16..=30i64 {
+        let acct = account_of(&restored, &format!("agent:{}", (t % 20) + 1));
+        restored.submit_command(&cmd(&format!("host:forage:{t}"), "core:emit", Value::map([
+            ("event_type", "example:forage".into()),
+            ("payload", Value::map([("account", acct.as_str().into())])),
+        ]))).unwrap();
+        restored.step().unwrap();
+    }
+    assert_eq!(restored.state_hash(), a.state_hash());
+    assert_eq!(restored.journal_hash(), a.journal_hash());
+
+    // Tampering and incompatible content are rejected.
+    let mut bad = mid.export_checkpoint();
+    if let Value::Map(m) = &mut bad {
+        m.insert("tick".into(), 999.into());
+    }
+    assert!(World::restore(WorldConfig::new("t1", 42), content(), &bad).is_err());
+    assert_eq!(World::restore(WorldConfig::new("t1", 42), Content::new(), &ck).err().unwrap().code, ErrorCode::IncompatibleVersion);
+}
+
+#[test]
+fn pending_commands_survive_checkpoint_and_cancel_works() {
+    let mut w = World::create(WorldConfig::new("t4", 1), content()).unwrap();
+    w.submit_command(&at(agent(1), 5)).unwrap();
+    w.submit_command(&at(agent(2), 5)).unwrap();
+    w.cancel_command("host:create:2", "changed mind").unwrap();
+    assert_eq!(w.command_status("host:create:2").unwrap().status, Status::Cancelled);
+    let mut r = World::restore(WorldConfig::new("t4", 1), content(), &w.export_checkpoint()).unwrap();
+    assert_eq!(r.advance_to(2, Some(1)).unwrap().complete, false);
+    r.advance_to(5, None).unwrap();
+    assert_eq!(r.command_status("host:create:1").unwrap().status, Status::Completed);
+    assert_eq!(r.events().iter().filter(|e| e.event_type == "entity.created").count(), 1);
+}
+
+#[test]
+fn works_as_a_nexus_provider() {
+    let mut w = World::create(WorldConfig::new("t5", 1), content()).unwrap();
+    nexus::conformance::check_submission_contract(&mut w, &agent(1)).unwrap();
+    assert!(!w.validate(&cmd("host:v", "core:consume", Value::map([("account", "account:9".into()), ("resource", "example:food".into()), ("quantity", 1.into())]))).unwrap().ok);
+
+    let mut bus = LocalBus::new();
+    bus.attach(Box::new(World::create(WorldConfig::new("a", 1), content()).unwrap())).unwrap();
+    bus.attach(Box::new(World::create(WorldConfig::new("b", 1), content()).unwrap())).unwrap();
+    assert_eq!(bus.submit("edict:a", &agent(1)).unwrap().status, Status::Queued);
+    assert!(bus.registry.owner_of("edict:a.ledger").is_some());
+    assert_eq!(bus.provider("edict:b").unwrap().get_frontier("w").unwrap().cursor, 0);
+}
+
+#[test]
+fn content_validation_rejects_bad_rules() {
+    let mut c = Content::new();
+    for bad in [
+        r#"{"id":"example:a","trigger":"x","effects":[{"type":"core:unknown"}]}"#,
+        r#"{"id":"example:a","trigger":"x","effects":[],"condition":{"op":"nope","args":[]}}"#,
+        r#"{"id":"example:a","trigger":"x","effects":[],"condition":"x","phase":"early"}"#,
+        r#"{"id":"noqualifier","trigger":"x","effects":[]}"#,
+    ] {
+        assert!(c.add_rule(&json::parse(bad).unwrap()).is_err(), "{bad}");
+    }
+    c.add_rule(&json::parse(r#"{"id":"example:ok","trigger":"x","effects":[]}"#).unwrap()).unwrap();
+    assert_eq!(c.add_rule(&json::parse(r#"{"id":"example:ok","trigger":"x","effects":[]}"#).unwrap()).unwrap_err().code, ErrorCode::DuplicateConflict);
+}

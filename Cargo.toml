@@ -1,0 +1,12 @@
+[package]
+name = "blackaxiom-edict"
+version = "0.1.0"
+edition = "2021"
+description = "EDICT: authoritative persistent world simulation (state, ledger, rules, events, persistence, deterministic replay)"
+
+[lib]
+name = "edict"
+
+[dependencies]
+blackaxiom-nexus = { path = "../blackaxiom-nexus" }
+sha2 = "0.10"
