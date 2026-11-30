@@ -3,7 +3,8 @@
 Deterministic, headless authoritative world simulation engine. Depends only on `blackaxiom-nexus` (`../blackaxiom-nexus`).
 
 ```
-cargo test                                   # 39 tests (including AT-01..AT-28)
+cargo test                                   # 44 tests (base AT-01..AT-28 + Addendum 01 ED-AT-01..ED-AT-34)
+cargo build --release                        # builds rlib + cdylib (include/edict_sdk.h)
 cargo run --release --bin edict -- scenario --ticks 30
 cargo run --release --bin edict -- batch --from 1 --to 5
 cargo run --release --bin edict -- bench 1000
@@ -18,6 +19,8 @@ Rule expressions read event payload keys via `event_field`; metadata uses `$type
 - **Goals, Actions, Decision Hook & Rules (§14–16)**: Declarative goal evaluation (completion & deadline expiry), declarative action catalog (`ActionDef`) with candidate scoring/budgets, Phase-6 `DecisionHook` + Phase-7 stable-order concurrent intent arbitration, and rules supporting event, scheduled, state-transition, and host triggers with per-tick limits, deduplication, and cooldowns.
 - **Extension Modules (§5.1, §24.2)**: Executable modules (`edict::module`), dependency-ordered loader rejecting missing dependencies, cycles, and duplicates; manifest-restricted effects; module state persisted in checkpoints (`module_state`).
 - **Projections, Reports, Invariants & CLI (§21, §25, §27–29)**: Revision-bound paginated queries (`query_paged`, `StaleCursor`), observer-scoped projections (`entity_status`, `institution_structure`, `local_resources`, `commitments`, `active_goals`, `scheduled_work`, `pending_tasks`, `changes_since`), read-only reports (`generate_reports`), non-authoritative decision traces (`DecisionTrace`), full invariant verification (`check_invariants`), headless `edict` CLI (`validate|scenario|batch|inspect|history|compare|invariants|reports|bench`), and the `exchange_network` reference scenario.
+
+- **Addendum 01 (`edict::ext`, `edict::abi`, `include/edict_sdk.h`)**: Domain profiles (`Minimal`, `PersistentSociety`, `SpatialGameplay`, `StrategicSimulation`, `AbstractRules`), ordered/unordered/keyed collections with observer-scoped visibility and deterministic shuffle, incarnation identity renewal, active rules & continuous derived state with cycle rejection, proposed-event replacement/prevention lineage, simultaneous write conflict detection, mandatory stabilization loops, deferred pending operations (`FIFO`/`LIFO`/`Priority`), procedure windows advancing revisions within a tick, decision authority epoch fencing, reversible `LightweightModel`, and the `edict_*` C ABI.
 
 ## Benchmarks (release build, 10 ticks, 10% of individuals act per tick)
 
