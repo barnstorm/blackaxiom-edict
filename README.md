@@ -1,5 +1,7 @@
 # BlackAxiom EDICT
 
+**What it is for.** EDICT holds authoritative state and decides which changes to it are permitted. The domain can be physical, social, economic, procedural or abstract: a door, a parliament, a tannery and a deck of cards are all definitions, relationships, operations and rules on the same machinery. The society features listed below are one use of it; `Minimal`, `SpatialGameplay` and `AbstractRules` profiles are others. EDICT does not decide what an actor wants (ANIMUS), judge what a development means (OMEN), or draw or move anything (the host). How the packages divide the work: [BlackAxiom architecture](https://github.com/barnstorm/blackaxiom-nexus/blob/main/ARCHITECTURE.md).
+
 Deterministic, headless authoritative world simulation engine. Depends only on `blackaxiom-nexus` (`../blackaxiom-nexus`).
 
 ```
