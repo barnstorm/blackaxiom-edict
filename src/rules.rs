@@ -705,6 +705,46 @@ pub struct Content {
     /// (rotating): by a hash of the world seed, the tick and the actor, so no actor is always first; still
     /// deterministic and replayable.
     pub rotating_intent_order: bool,
+    /// Event types only those present see (visibility from presence). An event of one of these types, or any
+    /// event emitted with visibility `witnessed`, is committed with the list of its witnesses.
+    pub witnessed_events: BTreeSet<String>,
+    /// Report templates: how a committed event reads as news (spec 25 structured reports).
+    pub reports: Vec<ReportDef>,
+}
+
+/// A report template. An event of `event_type` whose payload matches `where_fields` yields a report with the
+/// template's severity, title and body. In the title and body, `{name}` is a payload field, and `{actor}`,
+/// `{subject}`, `{place}` and `{tick}` are the event's own.
+#[derive(Clone, Debug)]
+pub struct ReportDef {
+    pub id: String,
+    pub event_type: String,
+    pub severity: String,
+    pub title: String,
+    pub body: String,
+    pub where_fields: BTreeMap<String, Value>,
+    pub raw: Value,
+}
+
+impl ReportDef {
+    pub fn parse(v: &Value) -> Result<ReportDef> {
+        let id = req_str(v, "id")?;
+        QualifiedId::parse(&id)?;
+        let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let severity = if text("severity").is_empty() { "info".to_string() } else { text("severity") };
+        if !matches!(severity.as_str(), "info" | "notice" | "warning" | "critical") {
+            return Err(bad(&format!("report {id}: severity is info, notice, warning or critical, not {severity:?}")));
+        }
+        if text("title").is_empty() {
+            return Err(bad(&format!("report {id} needs a title")));
+        }
+        let where_fields = match v.get("where") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Map(m)) => m.clone(),
+            Some(_) => return Err(bad(&format!("report {id}: where must be an object of field to value"))),
+        };
+        Ok(ReportDef { event_type: req_str(v, "event_type")?, severity, title: text("title"), body: text("body"), where_fields, raw: v.clone(), id })
+    }
 }
 
 impl Content {
@@ -756,6 +796,16 @@ impl Content {
         Ok(())
     }
 
+    /// Validates and registers a report template.
+    pub fn add_report(&mut self, def: &Value) -> Result<()> {
+        let r = ReportDef::parse(def)?;
+        if self.reports.iter().any(|x| x.id == r.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate report {}", r.id)));
+        }
+        self.reports.push(r);
+        Ok(())
+    }
+
     /// Validates and registers a rule definition. Rejects duplicates and unknown effect types.
     pub fn add_rule(&mut self, def: &Value) -> Result<()> {
         let r = Rule::parse(def)?;
@@ -772,7 +822,7 @@ impl Content {
     pub fn from_manifest(v: &Value) -> Result<Content> {
         let m = v.as_map().ok_or_else(|| bad("content must be an object"))?;
         for k in m.keys() {
-            if !matches!(k.as_str(), "resources" | "resource_defs" | "rules" | "actions" | "projections" | "conditions" | "intent_order") {
+            if !matches!(k.as_str(), "resources" | "resource_defs" | "rules" | "actions" | "projections" | "conditions" | "intent_order" | "witnessed_events" | "reports") {
                 return Err(bad(&format!("unknown content section {k:?}")));
             }
         }
@@ -806,6 +856,12 @@ impl Content {
             Some(Value::Str(o)) if o == "rotating" => true,
             Some(_) => return Err(bad("intent_order must be stable or rotating")),
         };
+        for r in list("reports")? {
+            c.add_report(r)?;
+        }
+        for t in list("witnessed_events")? {
+            c.witnessed_events.insert(t.as_str().filter(|t| !t.is_empty()).ok_or_else(|| bad("witnessed_events must hold event type names"))?.to_string());
+        }
         Ok(c)
     }
 
@@ -832,6 +888,12 @@ impl Content {
         }
         if self.rotating_intent_order {
             m.insert("intent_order".to_string(), "rotating".into());
+        }
+        if !self.reports.is_empty() {
+            m.insert("reports".to_string(), Value::List(self.reports.iter().map(|r| r.raw.clone()).collect()));
+        }
+        if !self.witnessed_events.is_empty() {
+            m.insert("witnessed_events".to_string(), Value::List(self.witnessed_events.iter().map(|t| t.as_str().into()).collect()));
         }
         Value::Map(m)
     }

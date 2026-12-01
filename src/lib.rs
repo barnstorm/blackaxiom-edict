@@ -20,6 +20,6 @@ pub use ext::{
     ProposedEvent,
 };
 pub use package::WorldPackage;
-pub use rules::{ActionDef, Content, Expr, ResourceDef, Rule, RuleTrigger};
+pub use rules::{ActionDef, Content, ReportDef, Expr, ResourceDef, Rule, RuleTrigger};
 pub use state::Phase;
-pub use world::{AdvanceResult, AutonomousIntent, DecisionHook, EventFilter, TickResult, World, WorldConfig};
+pub use world::{event_readable, WITNESSED, AdvanceResult, AutonomousIntent, DecisionHook, EventFilter, TickResult, World, WorldConfig};

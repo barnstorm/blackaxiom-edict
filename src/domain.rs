@@ -39,6 +39,12 @@ pub const DOMAIN_COMMANDS: &[&str] = &[
     "core:accept_external_task",
     "core:cancel_external_task",
     "core:resolve_external_task",
+    "core:place_hold",
+    "core:release_hold",
+    "core:offer_work",
+    "core:set_offer",
+    "core:take_offer",
+    "core:leave_offer",
 ];
 
 /// Commands that mutate in several steps and so need rollback support on failure.
@@ -152,6 +158,11 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
         "core:create_external_task" => &["kind"],
         "core:accept_external_task" | "core:cancel_external_task" => &["task"],
         "core:resolve_external_task" => &["task", "idempotency_key"],
+        "core:place_hold" => &["entity", "holder"],
+        "core:release_hold" => &["hold", "holder"],
+        "core:offer_work" => &["place", "action"],
+        "core:set_offer" => &["offer"],
+        "core:take_offer" | "core:leave_offer" => &["offer", "individual"],
         _ => return Err(bad(&format!("unknown command type {cmd:?}"))),
     };
     for k in req {
@@ -229,6 +240,138 @@ fn active_individual(s: &State, id: &str) -> Result<()> {
 
 fn place_load(s: &State, place: &str) -> i64 {
     s.recs("individuals").filter(|(_, v)| field_str(v, "place_id") == place && field_str(v, "status") != "archived").count() as i64
+}
+
+/// Slots taken in an offer.
+fn offer_taken(s: &State, offer: &str) -> i64 {
+    s.recs("offer_slots").filter(|(_, r)| field_str(r, "offer") == offer).count() as i64
+}
+
+fn offer_event(s: &State, t: &str, offer: &str, extra: Vec<(&'static str, Value)>) -> Pending {
+    let o = s.rec("offers", offer).cloned().unwrap_or(Value::Null);
+    let capacity = o.get("capacity").and_then(Value::as_int).unwrap_or(0);
+    let remaining = (capacity - offer_taken(s, offer)).max(0);
+    let open = o.get("open").and_then(Value::as_bool).unwrap_or(false);
+    let place = field_str(&o, "place").to_string();
+    let mut payload = vec![
+        ("offer", offer.into()),
+        ("place", place.as_str().into()),
+        ("action", field_str(&o, "action").into()),
+        ("capacity", capacity.into()),
+        ("remaining", remaining.into()),
+        ("available", (open && remaining > 0).into()),
+    ];
+    payload.extend(extra);
+    ev(t, vec![offer.to_string(), place], Value::map(payload))
+}
+
+/// Frees every slot `individual` holds, or only those at places other than `keep_place`.
+fn release_slots(s: &mut State, individual: &str, keep_place: Option<&str>, reason: &str) -> Vec<Pending> {
+    let held: Vec<(String, String)> = s
+        .recs("offer_slots")
+        .filter(|(_, r)| field_str(r, "individual") == individual)
+        .map(|(k, r)| (k.clone(), field_str(r, "offer").to_string()))
+        .filter(|(_, offer)| keep_place.map_or(true, |p| s.rec("offers", offer).map_or(true, |o| field_str(o, "place") != p)))
+        .collect();
+    let mut out = Vec::new();
+    for (slot, offer) in held {
+        if let Some(t) = s.records.get_mut("offer_slots") {
+            t.remove(&slot);
+        }
+        out.push(offer_event(s, "offer.left", &offer, vec![("individual", individual.into()), ("reason", reason.into())]));
+    }
+    out
+}
+
+/// Work a place offers must be taken before it is done: if any offer exists for `action`, the actor must hold a
+/// slot in one of them (ANIMUS 14.3: reserve a limited-capacity opportunity before execution).
+pub fn require_offer_slot(s: &State, action: &str, actor: &str) -> Result<()> {
+    let mut offered = false;
+    for (id, o) in s.recs("offers") {
+        if field_str(o, "action") == action {
+            offered = true;
+            if s.rec("offer_slots", &format!("slot:{id}:{actor}")).is_some() {
+                return Ok(());
+            }
+        }
+    }
+    if offered {
+        return Err(precondition(format!("{actor} has not taken a place that offers {action}")));
+    }
+    Ok(())
+}
+
+/// Whether a hold record is in force at the state's tick.
+fn hold_active(s: &State, h: &Value) -> bool {
+    field_str(h, "status") == "active" && h.get("until").and_then(Value::as_int).map_or(true, |u| s.tick < u)
+}
+
+/// Refuses `operation` (a core command or a content action id) if any of `targets` is under a hold that names
+/// it (OMEN 11.2: the provider's own reservation of a world entity). A hold binds everyone, its holder included;
+/// the holder releases it first.
+pub fn refuse_if_held<'a>(s: &State, operation: &str, targets: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    if s.records.get("holds").map_or(true, |h| h.is_empty()) {
+        return Ok(());
+    }
+    for t in targets {
+        for (id, h) in s.recs("holds") {
+            if field_str(h, "entity") != t || !hold_active(s, h) {
+                continue;
+            }
+            let refused = h.get("refuses").and_then(Value::as_list).map_or(false, |l| l.iter().any(|x| x.as_str() == Some(operation) || x.as_str() == Some("*")));
+            if refused {
+                let until = h.get("until").and_then(Value::as_int).map_or("until it is released".to_string(), |u| format!("until tick {u}"));
+                let reason = field_str(h, "reason");
+                let why = if reason.is_empty() { String::new() } else { format!(" ({reason})") };
+                return Err(precondition(format!("{t} is held by {}{why} {until}: {operation} is refused [{id}]", field_str(h, "holder"))));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Text values a command names, top level and inside lists: the things it could act on.
+fn named_targets(p: &Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    for v in p.as_map().into_iter().flat_map(|m| m.values()) {
+        match v {
+            Value::Str(x) => out.push(x.as_str()),
+            Value::List(l) => out.extend(l.iter().filter_map(Value::as_str)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Refuses a content action or command whose parameters name a held entity.
+pub fn refuse_params_if_held(s: &State, operation: &str, params: &Value) -> Result<()> {
+    refuse_if_held(s, operation, named_targets(params))
+}
+
+/// Who witnesses an event (spec: event visibility from presence), and where. The place is the payload's `place`,
+/// else a subject that is a place, else where the actor or a subject individual is (or, if it left in this same
+/// transaction, where it left from: `departed`). The witnesses are the active individuals at that place, and the
+/// actor and the subject individuals themselves.
+pub fn witnesses(s: &State, actor: Option<&str>, subjects: &[String], payload: &Value, departed: &BTreeMap<String, String>) -> (Option<String>, BTreeSet<String>) {
+    let is_place = |p: &str| s.rec("places", p).is_some();
+    let involved: Vec<&str> = actor.into_iter().chain(subjects.iter().map(String::as_str)).filter(|i| s.rec("individuals", i).is_some()).collect();
+    let place = payload
+        .get("place")
+        .and_then(Value::as_str)
+        .filter(|p| is_place(p))
+        .map(str::to_string)
+        .or_else(|| subjects.iter().find(|x| is_place(x)).cloned())
+        .or_else(|| {
+            involved.iter().find_map(|i| {
+                let here = s.rec("individuals", i).map(|r| field_str(r, "place_id")).filter(|p| !p.is_empty()).map(str::to_string);
+                here.or_else(|| departed.get(*i).cloned())
+            })
+        });
+    let mut out: BTreeSet<String> = involved.iter().map(|i| i.to_string()).collect();
+    if let Some(pl) = &place {
+        out.extend(s.recs("individuals").filter(|(_, r)| field_str(r, "status") == "active" && field_str(r, "place_id") == pl).map(|(k, _)| k.clone()));
+    }
+    (place, out)
 }
 
 fn check_capacity(s: &State, place: &str, excluding: Option<&str>) -> Result<()> {
@@ -378,7 +521,128 @@ fn clamp(v: i64, lo: i64, hi: i64) -> i64 {
 pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) -> Result<Vec<Pending>> {
     check(cmd, p)?;
     let tick = s.tick;
+    if cmd != "core:place_hold" && cmd != "core:release_hold" {
+        refuse_params_if_held(s, cmd, p)?;
+    }
     match cmd {
+        "core:offer_work" => {
+            let (place, action) = (s_of(p, "place")?, s_of(p, "action")?);
+            need(s, "places", &place)?;
+            let capacity = i_opt(p, "capacity")?.unwrap_or(1);
+            if capacity < 1 {
+                return Err(bad("capacity must be at least 1"));
+            }
+            let id = new_id(s, "offer", "offers", s_opt(p, "id")?)?;
+            s.put_new(
+                "offers",
+                &id,
+                "offer",
+                vec![
+                    ("place", place.as_str().into()),
+                    ("action", action.as_str().into()),
+                    ("capacity", capacity.into()),
+                    ("open", p.get("open").and_then(Value::as_bool).unwrap_or(true).into()),
+                    ("tags", Value::List(str_list(p, "tags")?.into_iter().map(Value::from).collect())),
+                ],
+            );
+            let open = s.rec("offers", &id).and_then(|o| o.get("open")).and_then(Value::as_bool).unwrap_or(true);
+            Ok(vec![offer_event(s, if open { "offer.opened" } else { "offer.closed" }, &id, vec![])])
+        }
+        "core:set_offer" => {
+            let id = s_of(p, "offer")?;
+            let o = need(s, "offers", &id)?.clone();
+            let was_open = o.get("open").and_then(Value::as_bool).unwrap_or(false);
+            let open = match p.get("open") {
+                None | Some(Value::Null) => was_open,
+                Some(Value::Bool(b)) => *b,
+                _ => return Err(bad("open must be true or false")),
+            };
+            let capacity = i_opt(p, "capacity")?.unwrap_or_else(|| o.get("capacity").and_then(Value::as_int).unwrap_or(1));
+            if capacity < 1 {
+                return Err(bad("capacity must be at least 1"));
+            }
+            s.update("offers", &id, vec![("open", open.into()), ("capacity", capacity.into())]);
+            // Closing stops new takers; those already working keep their slots until they leave.
+            Ok(vec![offer_event(s, if open { "offer.opened" } else { "offer.closed" }, &id, vec![])])
+        }
+        "core:take_offer" => {
+            let (id, ind) = (s_of(p, "offer")?, s_of(p, "individual")?);
+            let o = need(s, "offers", &id)?.clone();
+            active_individual(s, &ind)?;
+            let slot = format!("slot:{id}:{ind}");
+            if s.rec("offer_slots", &slot).is_some() {
+                return Err(duplicate(format!("{ind} already holds a slot in {id}")));
+            }
+            if o.get("open").and_then(Value::as_bool) != Some(true) {
+                return Err(precondition(format!("{id} is closed")));
+            }
+            let place = field_str(&o, "place").to_string();
+            let here = field_str(need(s, "individuals", &ind)?, "place_id").to_string();
+            if here != place && !ancestors(s, &here).contains(&place) {
+                return Err(precondition(format!("{ind} is not at {place}")));
+            }
+            let capacity = o.get("capacity").and_then(Value::as_int).unwrap_or(0);
+            if offer_taken(s, &id) >= capacity {
+                return Err(precondition(format!("{id} is at capacity {capacity}")));
+            }
+            s.put_new("offer_slots", &slot, "offer_slot", vec![("offer", id.as_str().into()), ("individual", ind.as_str().into())]);
+            Ok(vec![offer_event(s, "offer.taken", &id, vec![("individual", ind.as_str().into())])])
+        }
+        "core:leave_offer" => {
+            let (id, ind) = (s_of(p, "offer")?, s_of(p, "individual")?);
+            need(s, "offers", &id)?;
+            let slot = format!("slot:{id}:{ind}");
+            if s.rec("offer_slots", &slot).is_none() {
+                return Err(precondition(format!("{ind} holds no slot in {id}")));
+            }
+            if let Some(t) = s.records.get_mut("offer_slots") {
+                t.remove(&slot);
+            }
+            let reason = s_opt(p, "reason")?.unwrap_or_else(|| "finished".into());
+            Ok(vec![offer_event(s, "offer.left", &id, vec![("individual", ind.as_str().into()), ("reason", reason.as_str().into())])])
+        }
+        "core:place_hold" => {
+            let (entity, holder) = (s_of(p, "entity")?, s_of(p, "holder")?);
+            if !s.entities.contains_key(&entity) && !s.records.values().any(|t| t.contains_key(&entity)) {
+                return Err(unknown(&entity));
+            }
+            let refuses = str_list(p, "refuses")?;
+            if refuses.is_empty() {
+                return Err(bad("refuses must name at least one operation, or \"*\""));
+            }
+            let until = i_opt(p, "until")?;
+            if until.map_or(false, |u| u <= tick) {
+                return Err(precondition(format!("until {} has passed", until.unwrap_or(0))));
+            }
+            let id = new_id(s, "hold", "holds", s_opt(p, "id")?)?;
+            s.put_new(
+                "holds",
+                &id,
+                "hold",
+                vec![
+                    ("entity", entity.as_str().into()),
+                    ("holder", holder.as_str().into()),
+                    ("refuses", Value::List(refuses.into_iter().map(Value::from).collect())),
+                    ("until", until.map_or(Value::Null, Value::from)),
+                    ("reason", s_opt(p, "reason")?.map_or(Value::Null, Value::from)),
+                    ("status", "active".into()),
+                ],
+            );
+            Ok(vec![ev("hold.placed", vec![id.clone(), entity.clone()], Value::map([("id", id.as_str().into()), ("entity", entity.as_str().into()), ("holder", holder.as_str().into())]))])
+        }
+        "core:release_hold" => {
+            let (id, holder) = (s_of(p, "hold")?, s_of(p, "holder")?);
+            let h = need(s, "holds", &id)?.clone();
+            if field_str(&h, "status") != "active" {
+                return Err(transition_err(format!("{id} is {}", field_str(&h, "status"))));
+            }
+            if field_str(&h, "holder") != holder {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{id} is held by {}, not {holder}", field_str(&h, "holder"))));
+            }
+            let entity = field_str(&h, "entity").to_string();
+            s.update("holds", &id, vec![("status", "released".into())]);
+            Ok(vec![ev("hold.released", vec![id.clone(), entity.clone()], Value::map([("id", id.as_str().into()), ("entity", entity.as_str().into())]))])
+        }
         "core:create_individual" => {
             let id = new_id(s, "individual", "individuals", s_opt(p, "id")?)?;
             let place = s_opt(p, "place")?;
@@ -428,10 +692,10 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
                 }
             }
             s.update("individuals", &id, vec![("place_id", to.as_str().into())]);
-            Ok(vec![
-                ev("individual.departed", vec![id.clone(), from.clone()], Value::map([("individual", id.as_str().into()), ("place", from.as_str().into())])),
-                ev("individual.arrived", vec![id.clone(), to.clone()], Value::map([("individual", id.as_str().into()), ("place", to.as_str().into())])),
-            ])
+            let mut out = if from != to { release_slots(s, &id, Some(&to), "departed") } else { Vec::new() };
+            out.push(ev("individual.departed", vec![id.clone(), from.clone()], Value::map([("individual", id.as_str().into()), ("place", from.as_str().into())])));
+            out.push(ev("individual.arrived", vec![id.clone(), to.clone()], Value::map([("individual", id.as_str().into()), ("place", to.as_str().into())])));
+            Ok(out)
         }
         "core:deactivate_individual" => {
             let id = s_of(p, "individual")?;
@@ -460,6 +724,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
                 s.update("memberships", &m, vec![("active", false.into())]);
                 out.push(ev("membership.ended", vec![m.clone(), id.clone()], Value::map([("id", m.as_str().into()), ("reason", "deactivation".into())])));
             }
+            out.extend(release_slots(s, &id, None, "deactivation"));
             // 5 beliefs remain history; 6 departure from the place
             let place = field_str(need(s, "individuals", &id)?, "place_id").to_string();
             if !place.is_empty() {

@@ -107,6 +107,11 @@ pub struct Report {
     pub tick: nexus::Tick,
     pub severity: String,
     pub params: Value,
+    /// The report as a content template words it; empty for the engine's built-in reports.
+    pub title: String,
+    pub body: String,
+    /// Who could tell of it: the event's recorded witnesses, when it was a witnessed event.
+    pub sources: Vec<String>,
 }
 
 impl Report {
@@ -119,6 +124,9 @@ impl Report {
             ("tick", self.tick.into()),
             ("severity", self.severity.as_str().into()),
             ("params", self.params.clone()),
+            ("title", self.title.as_str().into()),
+            ("body", self.body.as_str().into()),
+            ("sources", Value::List(self.sources.iter().map(|s| s.as_str().into()).collect())),
         ])
     }
 }
@@ -146,7 +154,58 @@ pub fn generate_reports(w: &World, after_seq: u64) -> Vec<Report> {
             tick: ev.tick,
             severity: severity.into(),
             params: ev.payload.clone(),
+            title: String::new(),
+            body: String::new(),
+            sources: Vec::new(),
         });
     }
     reports
+}
+
+fn fill_template(template: &str, ev: &nexus::Event, place: Option<&str>) -> String {
+    let mut out = template
+        .replace("{actor}", ev.actor_id.as_deref().unwrap_or("someone"))
+        .replace("{subject}", ev.subject_ids.first().map_or("", String::as_str))
+        .replace("{place}", place.unwrap_or("somewhere"))
+        .replace("{tick}", &ev.tick.to_string());
+    for (k, v) in ev.payload.as_map().into_iter().flatten() {
+        let text = match v {
+            Value::Str(s) => s.clone(),
+            Value::Int(i) => i.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        out = out.replace(&format!("{{{k}}}"), &text);
+    }
+    out
+}
+
+/// The news in the events after `after_seq` that `observer` may read, worded by the content's report templates
+/// (spec 25). An observer that is an individual gets only what it witnessed or was otherwise permitted to read,
+/// so the same call answers "what happened" for the host and "what does this person know of" for a witness.
+pub fn content_reports(w: &World, after_seq: u64, observer: &nexus::Observer) -> Vec<Report> {
+    let defs = &w.content().reports;
+    if defs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for ev in w.events().iter().filter(|e| e.sequence > after_seq && crate::world::event_readable(e, observer)) {
+        for d in defs.iter().filter(|d| d.event_type == ev.event_type && d.where_fields.iter().all(|(k, v)| ev.payload.get(k) == Some(v))) {
+            let place = ev.payload.get("place").or_else(|| ev.payload.get("witnessed_at")).and_then(Value::as_str).map(str::to_string);
+            let sources = ev.payload.get("witnesses").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            out.push(Report {
+                template_id: d.id.clone(),
+                event_ids: vec![ev.event_id.clone()],
+                participants: ev.subject_ids.clone(),
+                tick: ev.tick,
+                severity: d.severity.clone(),
+                params: ev.payload.clone(),
+                title: fill_template(&d.title, ev, place.as_deref()),
+                body: fill_template(&d.body, ev, place.as_deref()),
+                sources,
+                place,
+            });
+        }
+    }
+    out
 }

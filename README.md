@@ -51,3 +51,59 @@ command. This is spec 14.2-14.3 and 15.2-15.3. At phase 7, intents resolve in st
   carries the intent's parameters and actor. Phase-8 rules can react to it.
 
 Every outcome leaves a receipt.
+
+## Holds, witnesses and places that offer work
+
+Three world-side parts of artificial life (see `blackaxiom-nexus/A_LIFE_REVIEW.md`, gaps G7, G6 and G2). Each is
+generic: none names a game's content.
+
+**Entity holds** (`tests/holds_and_witnesses.rs`). A hold keeps an entity available by refusing named operations
+on it, for everyone, until its holder releases it or it lapses.
+
+| Command | Parameters | Event |
+|---|---|---|
+| `core:place_hold` | `entity`, `holder`, `refuses` (core commands or content action ids, or `*`), optional `id`, `until` (tick), `reason` | `hold.placed` |
+| `core:release_hold` | `hold`, `holder` (must be the hold's holder) | `hold.released` |
+
+- A refused operation fails with `PRECONDITION_FAILED` and a message naming the holder, the reason and the end.
+- A command that reaches a refused one indirectly is refused as well, and nothing changes.
+- A content action is refused when any of its parameters names the held entity.
+- What the hold does not name still works: the held individual keeps acting.
+
+**Witnessed events.** An event is committed as `witnessed` when it is emitted with that visibility, or when its type
+is listed in the content's `witnessed_events`. The world then records who saw it:
+
+- `witnessed_at`: the payload's `place`, else a subject that is a place, else where the actor or a subject
+  individual is (or left from in the same transaction).
+- `witnesses`: the active individuals at that place, with the actor and the subject individuals.
+- An observer reads a witnessed event only if it is unrestricted or its id is among the witnesses
+  (`edict::event_readable`).
+
+**Places that offer work** (`tests/place_offers.rs`). A place declares a world action it offers and how many may do
+it at once.
+
+| Command | Parameters | Event |
+|---|---|---|
+| `core:offer_work` | `place`, `action`, optional `id`, `capacity` (default 1), `open`, `tags` | `offer.opened` |
+| `core:set_offer` | `offer`, optional `open`, `capacity` | `offer.opened` or `offer.closed` |
+| `core:take_offer` | `offer`, `individual` (must be at the place) | `offer.taken` |
+| `core:leave_offer` | `offer`, `individual`, optional `reason` | `offer.left` |
+
+- Once any offer exists for an action, an actor must hold a slot in one before the world lets it do that action.
+- A slot is freed when the individual leaves it, moves to another place, or is deactivated.
+- Closing an offer stops new takers; those already working keep their slots.
+- Every offer event carries `remaining` and `available`, so one perception rule keeps actors' beliefs current.
+
+**Report templates.** Content may say how an event reads as news (spec 25):
+
+```json
+"reports": [{"id": "report:raid", "event_type": "example:raid", "severity": "warning", "where": {"loud": true},
+             "title": "Raid at {place}", "body": "{leader} led a raid at {place} on tick {tick}."}]
+```
+
+- `{name}` is a payload field; `{actor}`, `{subject}`, `{place}` and `{tick}` are the event's own. `where` limits
+  the template to events whose payload has those values. Severity is `info`, `notice`, `warning` or `critical`.
+- `diagnostics::content_reports(world, after_seq, observer)` returns the reports of the events that observer may
+  read. An unrestricted observer gets all of them. An individual gets only the reports of events it witnessed or
+  was otherwise permitted to read, so the same call says what one person could tell of.
+- Each report names its `sources`: the event's witnesses.

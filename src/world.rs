@@ -132,6 +132,17 @@ impl Clone for World {
     }
 }
 
+/// Visibility of an event only those present saw. Its payload lists them in `witnesses` (world individual ids)
+/// and says where in `witnessed_at`.
+pub const WITNESSED: &str = "witnessed";
+
+/// Whether `observer` may read `event`: by its visibility policy, or, for a witnessed event, by having been there.
+pub fn event_readable(event: &Event, observer: &Observer) -> bool {
+    observer.may_read(&event.visibility)
+        || (event.visibility == WITNESSED
+            && event.payload.get("witnesses").and_then(Value::as_list).map_or(false, |l| l.iter().any(|w| w.as_str() == Some(observer.id.as_str()))))
+}
+
 fn rev_string(r: u64) -> String {
     format!("r{r}")
 }
@@ -964,7 +975,24 @@ impl World {
         }
         let source = self.instance_id();
         let mut out = Vec::new();
-        for p in pend {
+        // Where an individual left from in this transaction, for an event about someone who is no longer anywhere.
+        let departed: BTreeMap<String, String> = pend
+            .iter()
+            .filter(|p| p.event_type == "individual.departed")
+            .filter_map(|p| Some((p.payload.get("individual")?.as_str()?.to_string(), p.payload.get("place")?.as_str()?.to_string())))
+            .collect();
+        for mut p in pend {
+            if p.visibility == WITNESSED || (p.visibility == "public" && self.content.witnessed_events.contains(&p.event_type)) {
+                let (place, seen_by) = domain::witnesses(&self.state, actor.as_deref(), &p.subjects, &p.payload, &departed);
+                if p.payload == Value::Null {
+                    p.payload = Value::Map(BTreeMap::new());
+                }
+                if let Value::Map(m) = &mut p.payload {
+                    m.insert("witnesses".into(), Value::List(seen_by.into_iter().map(Value::from).collect()));
+                    m.insert("witnessed_at".into(), place.map_or(Value::Null, Value::from));
+                }
+                p.visibility = WITNESSED.into();
+            }
             let seq = self.state.next_event_seq;
             self.state.next_event_seq += 1;
             let ev = Event {
@@ -1121,6 +1149,8 @@ impl World {
         if let Some(missing) = act.required_capabilities.iter().find(|c| !caps.contains(c)) {
             return Err(NexusError::new(ErrorCode::MissingCapability, format!("{} lacks {missing} for {}", ai.actor_id, act.id)));
         }
+        domain::refuse_params_if_held(&self.state, &act.id, &ai.parameters)?;
+        domain::require_offer_slot(&self.state, &act.id, &ai.actor_id)?;
         let mut fields = ai.parameters.as_map().cloned().unwrap_or_default();
         fields.insert("actor_id".into(), ai.actor_id.as_str().into());
         let ctx = Event {
@@ -1575,7 +1605,7 @@ impl World {
         }
         let slice = &self.journal[after as usize..];
         let slice = &slice[..slice.len().min(limit)];
-        let events = slice.iter().filter(|e| observer.may_read(&e.visibility)).cloned().collect();
+        let events = slice.iter().filter(|e| event_readable(e, observer)).cloned().collect();
         Ok(EventPage { events, next_cursor: after + slice.len() as u64, frontier: self.frontier() })
     }
 
@@ -1589,7 +1619,7 @@ impl World {
         let mut scanned = 0u64;
         for e in &self.journal[after as usize..] {
             scanned += 1;
-            if !observer.may_read(&e.visibility) {
+            if !event_readable(e, observer) {
                 continue;
             }
             if filter.min_tick.map_or(false, |t| e.tick < t) || filter.max_tick.map_or(false, |t| e.tick > t) {

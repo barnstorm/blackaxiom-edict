@@ -48,6 +48,12 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:accept_external_task",
     "core:cancel_external_task",
     "core:resolve_external_task",
+    "core:place_hold",
+    "core:release_hold",
+    "core:offer_work",
+    "core:set_offer",
+    "core:take_offer",
+    "core:leave_offer",
 ];
 
 pub const EMIT: &str = "core:emit";
@@ -236,6 +242,12 @@ pub fn apply_with_defs(
     op: &Op,
 ) -> Result<Vec<Pending>> {
     let tick = s.tick;
+    match op {
+        Op::SetAttr { entity, .. } => crate::domain::refuse_if_held(s, "core:set_attr", [entity.as_str()])?,
+        Op::ArchiveEntity { entity, .. } => crate::domain::refuse_if_held(s, "core:archive_entity", [entity.as_str()])?,
+        Op::Relate { from, to, .. } => crate::domain::refuse_if_held(s, "core:relate", [from.as_str(), to.as_str()])?,
+        _ => {}
+    }
     match op {
         Op::CreateEntity { id, etype, attrs } => {
             let id = fresh_id(s, "entity", id, |s, i| s.entities.contains_key(i))?;
