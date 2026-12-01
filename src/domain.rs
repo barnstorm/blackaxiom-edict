@@ -1109,8 +1109,15 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             );
             Ok(vec![ev(
                 "information.transmitted",
-                vec![did.clone(), sender, recipient],
-                Value::map([("id", did.as_str().into()), ("delivery_tick", delivery_tick.into())]),
+                vec![did.clone(), sender.clone(), recipient.clone()],
+                Value::map([
+                    ("id", did.as_str().into()),
+                    ("delivery_tick", delivery_tick.into()),
+                    ("channel", ch_id.as_str().into()),
+                    ("sender", sender.as_str().into()),
+                    ("recipient", recipient.as_str().into()),
+                    ("fact", fact.as_str().into()),
+                ]),
             )])
         }
         "core:set_belief" => {
@@ -1447,6 +1454,11 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
         // What arrived, so a host can say it without reading the delivery record: who learned it, the fact, what the
         // fact is about, and how strongly the message carried it.
         let subject = s.rec("facts", &fact).map(|f| field_str(f, "subject").to_string()).unwrap_or_default();
+        // And what it says: the fact's predicate and value, with who sent it and whose word it is, so that whoever
+        // is told can come to believe it without reading the world's fact records.
+        let predicate = s.rec("facts", &fact).map(|f| field_str(f, "predicate").to_string()).unwrap_or_default();
+        let value = s.rec("facts", &fact).and_then(|f| f.get("value")).cloned().unwrap_or(Value::Unknown);
+        let sender = field_str(&d, "sender").to_string();
         out.push(ev(
             "information.delivered",
             vec![id.clone(), recipient.clone(), fact.clone()],
@@ -1456,6 +1468,10 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
                 ("recipient", recipient.as_str().into()),
                 ("fact", fact.as_str().into()),
                 ("subject", subject.as_str().into()),
+                ("predicate", predicate.as_str().into()),
+                ("value", value),
+                ("sender", sender.as_str().into()),
+                ("source", source.as_str().into()),
                 ("confidence", conf.into()),
             ]),
         ));

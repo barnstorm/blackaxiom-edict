@@ -107,3 +107,7 @@ it at once.
   read. An unrestricted observer gets all of them. An individual gets only the reports of events it witnessed or
   was otherwise permitted to read, so the same call says what one person could tell of.
 - Each report names its `sources`: the event's witnesses.
+
+**What was said.** `information.transmitted` carries the channel, sender, recipient and fact. `information.delivered`
+carries the recipient, the fact with its subject, predicate and value, the sender, whose word it is (`source`) and
+the confidence the channel carried. A host or an actor can act on what arrived without reading the fact records.

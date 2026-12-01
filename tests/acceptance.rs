@@ -250,6 +250,13 @@ fn at13_and_at14_unobserved_facts_and_information_channels() {
     assert_eq!(d.get("fact"), Some(&s("fact:harvest")));
     assert_eq!(d.get("subject"), Some(&s("place:s1")));
     assert_eq!(d.get("confidence"), Some(&Value::Int(600)));
+    // And what it says and whose word it is, so the one told can believe it without reading the fact records.
+    let fact = w.state().rec("facts", "fact:harvest").unwrap().clone();
+    assert_eq!(d.get("predicate"), fact.get("predicate"));
+    assert_eq!(d.get("value"), fact.get("value"));
+    assert_eq!((d.get("sender"), d.get("source")), (Some(&s("person:1")), Some(&s("person:1"))));
+    let t = &w.events().iter().find(|e| e.event_type == "information.transmitted").unwrap().payload;
+    assert_eq!((t.get("sender"), t.get("recipient"), t.get("fact")), (Some(&s("person:1")), Some(&s("person:2")), Some(&s("fact:harvest"))));
 
     // AT-14: Duplicate transmission from same source does not corroborate
     run(&mut w, "tx2", "core:transmit_information", Value::map([("channel", s("channel:courier")), ("sender", s("person:1")), ("recipient", s("person:2")), ("fact", s("fact:harvest")), ("confidence", 600.into())]));
