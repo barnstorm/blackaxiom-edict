@@ -11,6 +11,7 @@ pub mod ops;
 pub mod package;
 pub mod rules;
 pub mod state;
+pub mod vocabulary;
 pub mod world;
 
 pub use diagnostics::{DecisionTrace, Report, RuleTrace};
@@ -22,4 +23,5 @@ pub use ext::{
 pub use package::WorldPackage;
 pub use rules::{ActionDef, Content, ReportDef, Expr, ResourceDef, Rule, RuleTrigger};
 pub use state::Phase;
+pub use vocabulary::builtin_vocabulary;
 pub use world::{event_readable, WITNESSED, AdvanceResult, AutonomousIntent, DecisionHook, EventFilter, TickResult, World, WorldConfig};

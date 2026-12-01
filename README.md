@@ -111,3 +111,40 @@ it at once.
 **What was said.** `information.transmitted` carries the channel, sender, recipient and fact. `information.delivered`
 carries the recipient, the fact with its subject, predicate and value, the sender, whose word it is (`source`) and
 the confidence the channel carried. A host or an actor can act on what arrived without reading the fact records.
+
+## The shared vocabulary
+
+The world, the actors, the narrative and the game use one name for one thing (NEXUS specification 15; authoring
+guidance 6). EDICT's part of that is three functions. None of them changes what a world does, and a package still
+loads with no vocabulary at all.
+
+- `edict::builtin_vocabulary()` returns the names the engine itself defines as a `nexus::Vocabulary`, owned by
+  `edict:core`: an `action` for each command with its parameters, an `event` for each event type the engine
+  commits by itself with its fields, the `entity_type` `individual`, the `observer_policy` names `public` and
+  `witnessed`, and the default `unit`. It is built from `schema::CORE_COMMANDS`, `schema::SOCIETY_COMMANDS`,
+  `schema::CORE_EVENTS` and `schema::SOCIETY_EVENTS`. `to_file` on it gives a plain JSON symbol file.
+- `WorldPackage::references()` lists every use of a shared name in a package as `(kind, name, at)`, where `at` is
+  `<section>/<definition id>`: `rules/example:reorder`, `setup/setup:004`. `Content::references()` does the same
+  for the content alone.
+- `WorldPackage::from_value_with_vocabulary(value, &vocabulary)` loads a package only if every name it uses is in
+  the vocabulary. `WorldPackage::check_vocabulary(&vocabulary)` checks one already loaded. Both fail with
+  `UNKNOWN_REFERENCE`; the error's details hold `unresolved`, a list of `{kind, id, at}`. The vocabulary is taken
+  as given, so add the built-ins to it.
+
+| Kind | Where a package names it |
+|---|---|
+| `entity_type` | `type` of `core:create_entity` |
+| `attribute` | `key` of an `attr` expression and of `core:set_attr`; keys of `attrs` (`core:create_entity`) and of `attributes` (`core:create_individual`) |
+| `resource` | `resources`, `resource_defs`, a `balance` expression, a `resource` parameter, `reservations` of a task, `where: {resource}` on `commitments` |
+| `unit` | `unit` of a resource definition |
+| `relationship` | `kind` of `core:relate`; a `dimension` expression; `core:define_dimension`, `core:set_dimension`; `where` on `dimensions` and `relationship_dimensions` |
+| `predicate` | `core:define_fact`, `core:assert_fact`; `where: {predicate}` on `facts` and `fact_definitions` |
+| `action` | a command type in a rule or action effect, an action's `command`, a setup command; a content action's own id; `action` of `core:grant_authority` and `core:offer_work`; `refuses` of `core:place_hold` |
+| `event` | a rule's trigger; `event_type` of `core:emit`; `witnessed_events`; a report template's `event_type`; the id of an action that only emits |
+| `capability` | `required_capabilities` of an action and of an office; `capabilities` of an individual |
+| `authority_scope` | `scope` of `core:grant_authority` |
+| `observer_policy` | `visibility` of `core:emit` |
+
+A name is collected where it is written out. An argument that is computed (`{"event_field": "resource"}`) names
+nothing that can be read from the package. Identifiers of single records and names private to the engine (rules,
+projections, end-of-tick conditions, report templates, goals) are not shared names.
