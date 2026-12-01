@@ -47,6 +47,17 @@ pub const DOMAIN_COMMANDS: &[&str] = &[
     "core:leave_offer",
 ];
 
+/// The entity type of the entity behind every individual.
+pub const INDIVIDUAL_TYPE: &str = "individual";
+
+/// Observer policies that let one holder read its own beliefs begin with this; the rest is the holder.
+pub const BELIEF_POLICY_PREFIX: &str = "belief:";
+
+/// The observer policy under which only `holder` reads an event about its own belief.
+pub fn belief_policy(holder: &str) -> String {
+    format!("{BELIEF_POLICY_PREFIX}{holder}")
+}
+
 /// Commands that mutate in several steps and so need rollback support on failure.
 pub const MULTI_STEP: &[&str] = &[
     "core:deactivate_individual",
@@ -649,7 +660,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             if let Some(pl) = &place {
                 check_capacity(s, pl, None)?;
             }
-            let mut out = apply_op(s, resources, &Op::CreateEntity { id: Some(id.clone()), etype: "individual".into(), attrs: BTreeMap::new() })?;
+            let mut out = apply_op(s, resources, &Op::CreateEntity { id: Some(id.clone()), etype: INDIVIDUAL_TYPE.into(), attrs: BTreeMap::new() })?;
             s.put_new(
                 "individuals",
                 &id,
@@ -1146,7 +1157,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             } else {
                 s.put_new("beliefs", &id, "belief", vec![("holder", holder.as_str().into()), ("fact", fact.as_str().into()), ("confidence", conf.into()), ("sources", Value::List(vec![source.as_str().into()])), ("last_channel", channel.as_str().into())]);
             }
-            Ok(vec![Pending { event_type: "belief.updated".into(), subjects: vec![holder.clone(), fact.clone()], payload: Value::map([("id", id.as_str().into())]), visibility: format!("belief:{holder}") }])
+            Ok(vec![Pending { event_type: "belief.updated".into(), subjects: vec![holder.clone(), fact.clone()], payload: Value::map([("id", id.as_str().into())]), visibility: belief_policy(&holder) }])
         }
         "core:define_dimension" => {
             let name = s_of(p, "name")?;
@@ -1449,7 +1460,7 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
             event_type: "belief.updated".into(),
             subjects: vec![recipient.clone(), fact.clone()],
             payload: Value::map([("id", bid.as_str().into())]),
-            visibility: format!("belief:{recipient}"),
+            visibility: belief_policy(&recipient),
         });
         // What arrived, so a host can say it without reading the delivery record: who learned it, the fact, what the
         // fact is about, and how strongly the message carried it.

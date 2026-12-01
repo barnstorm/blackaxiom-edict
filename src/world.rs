@@ -135,6 +135,8 @@ impl Clone for World {
 /// Visibility of an event only those present saw. Its payload lists them in `witnesses` (world individual ids)
 /// and says where in `witnessed_at`.
 pub const WITNESSED: &str = "witnessed";
+/// The observer policy every observer may read. It is the visibility of an event that names no other.
+pub const PUBLIC: &str = "public";
 
 /// Whether `observer` may read `event`: by its visibility policy, or, for a witnessed event, by having been there.
 pub fn event_readable(event: &Event, observer: &Observer) -> bool {

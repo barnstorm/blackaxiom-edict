@@ -521,6 +521,9 @@ impl Rule {
     }
 }
 
+/// The unit of a resource whose definition names none.
+pub const DEFAULT_UNIT: &str = "unit";
+
 /// Rich resource definition (spec 12.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceDef {
@@ -537,7 +540,7 @@ impl ResourceDef {
         QualifiedId::parse(id)?;
         Ok(ResourceDef {
             id: id.to_string(),
-            unit: "unit".into(),
+            unit: DEFAULT_UNIT.into(),
             precision: 1,
             allow_debt: false,
             max_per_account: None,

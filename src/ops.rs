@@ -85,7 +85,7 @@ pub struct Pending {
 }
 
 fn pending(t: &str, subjects: &[&str], payload: Value) -> Pending {
-    Pending { event_type: t.into(), subjects: subjects.iter().map(|s| s.to_string()).collect(), payload, visibility: "public".into() }
+    Pending { event_type: t.into(), subjects: subjects.iter().map(|s| s.to_string()).collect(), payload, visibility: crate::world::PUBLIC.into() }
 }
 
 pub(crate) fn p_str(p: &Value, k: &str) -> Result<String> {
@@ -162,7 +162,7 @@ impl Op {
                         .collect::<Result<_>>()?,
                     _ => return Err(bad("subjects must be a list")),
                 },
-                visibility: p_opt_str(p, "visibility")?.unwrap_or_else(|| "public".into()),
+                visibility: p_opt_str(p, "visibility")?.unwrap_or_else(|| crate::world::PUBLIC.into()),
             },
             other if crate::domain::is_command(other) => {
                 crate::domain::check(other, p)?;

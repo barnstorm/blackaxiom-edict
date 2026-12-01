@@ -6,11 +6,18 @@
 
 use crate::ext::DomainProfile;
 use crate::ops::{COMMAND_TYPES, EMIT};
-use nexus::Value;
+use nexus::{SymbolKind, Value};
 
 /// Parameter kinds: `entity`, `account`, `resource`, `relationship` (existing identifiers), `new_id`
 /// (optional identifier for the record being created), `entity_type`, `relationship_kind`, `event_type`,
 /// `quantity` (positive integer), `string`, `value` (any typed value), `map`, `string_list`.
+///
+/// The society commands add: `individual` and `record` (the identifier of an existing individual, or of another
+/// domain record such as a place, an office or a fact), `integer`, `bool`, `predicate` (the predicate of a
+/// fact), `dimension` (a relationship dimension), `capability_list`, `action` and `action_list` (a command
+/// type or a content action; `*` is every operation), `authority_scope`, `attribute_map` (an object keyed by
+/// attribute name), `expression` (a typed expression tree) and `reservation_list` (objects with `account`,
+/// `resource` and `quantity`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParamSpec {
     pub name: &'static str,
@@ -142,14 +149,303 @@ pub const CORE_EVENTS: &[EventSpec] = &[
         summary: "A rule's condition or effects failed; nothing it attempted was committed",
         fields: &[("rule", "string"), ("code", "string"), ("message", "string"), ("event", "string")],
     },
+    EventSpec {
+        event_type: "module.effect_failed",
+        summary: "An effect a module asked for failed; nothing it attempted was committed",
+        fields: &[("module", "string"), ("command", "string"), ("code", "string"), ("message", "string")],
+    },
+    EventSpec {
+        event_type: "diagnostic.reactions_deferred",
+        summary: "The reaction limit was reached; the remaining reactions run on a later tick",
+        fields: &[("deferred", "integer"), ("reason", "string")],
+    },
 ];
 
 /// Event metadata readable through `event_field` on every event.
 pub const EVENT_METADATA: &[(&str, &str)] =
     &[("$type", "event_type"), ("$tick", "integer"), ("$event_id", "string"), ("$actor_id", "entity"), ("$subjects", "string_list")];
 
+/// The signature of a core or society command.
 pub fn command(command: &str) -> Option<&'static CommandSpec> {
-    CORE_COMMANDS.iter().find(|c| c.command == command)
+    CORE_COMMANDS.iter().chain(SOCIETY_COMMANDS.iter()).find(|c| c.command == command)
+}
+
+const INDIVIDUAL: &[ParamSpec] = &[req("individual", "individual")];
+const TASK: &[ParamSpec] = &[req("task", "record")];
+
+/// Signatures of the commands of the society domain (spec 8 to 15, 19), in the order of `domain::DOMAIN_COMMANDS`.
+/// `tests/catalog.rs` checks the required parameters against `domain::check`.
+pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        command: "core:create_individual",
+        summary: "Create an individual, optionally at a place",
+        params: &[
+            opt("id", "new_id"),
+            req("display_name", "string"),
+            opt("place", "record"),
+            opt("capabilities", "capability_list"),
+            opt("attributes", "attribute_map"),
+            opt("dispositions", "map"),
+            opt("needs", "map"),
+            opt("tags", "string_list"),
+        ],
+        emits: &["entity.created", "individual.created"],
+    },
+    CommandSpec {
+        command: "core:set_availability",
+        summary: "Make an individual active or unavailable",
+        params: &[req("individual", "individual"), req("status", "string")],
+        emits: &["individual.availability_changed"],
+    },
+    CommandSpec {
+        command: "core:relocate_individual",
+        summary: "Move an individual to an adjacent place",
+        params: &[req("individual", "individual"), req("place", "record"), opt("force", "bool")],
+        emits: &["offer.left", "individual.departed", "individual.arrived"],
+    },
+    CommandSpec {
+        command: "core:deactivate_individual",
+        summary: "Deactivate an individual and end what depends on it",
+        params: INDIVIDUAL,
+        emits: &["commitment.cancelled", "task.cancelled", "office.vacated", "membership.ended", "offer.left", "individual.departed", "individual.deactivated"],
+    },
+    CommandSpec {
+        command: "core:archive_individual",
+        summary: "Archive an inactive individual; its holdings move to another account",
+        params: &[req("individual", "individual"), opt("deactivate", "bool"), opt("transfer_to", "account")],
+        emits: &[
+            "commitment.cancelled",
+            "task.cancelled",
+            "office.vacated",
+            "membership.ended",
+            "offer.left",
+            "individual.departed",
+            "individual.deactivated",
+            "resource.transferred",
+            "relationship.removed",
+            "entity.archived",
+            "individual.archived",
+        ],
+    },
+    CommandSpec {
+        command: "core:create_place",
+        summary: "Create a place, optionally inside another",
+        params: &[opt("id", "new_id"), req("name", "string"), opt("parent", "record"), opt("capacity", "integer"), opt("policies", "map")],
+        emits: &["place.created"],
+    },
+    CommandSpec {
+        command: "core:link_places",
+        summary: "Link two places with a travel cost",
+        params: &[req("from", "record"), req("to", "record"), opt("cost", "integer"), opt("bidirectional", "bool")],
+        emits: &["place.linked"],
+    },
+    CommandSpec {
+        command: "core:create_institution",
+        summary: "Create an institution with a charter",
+        params: &[opt("id", "new_id"), req("name", "string"), opt("charter", "map")],
+        emits: &["institution.created"],
+    },
+    CommandSpec {
+        command: "core:add_member",
+        summary: "Make an individual a member of an institution",
+        params: &[req("institution", "record"), req("individual", "individual"), opt("weight", "integer")],
+        emits: &["membership.started"],
+    },
+    CommandSpec {
+        command: "core:remove_member",
+        summary: "End a membership and vacate the offices it held",
+        params: &[req("institution", "record"), req("individual", "individual")],
+        emits: &["office.vacated", "membership.ended"],
+    },
+    CommandSpec {
+        command: "core:create_office",
+        summary: "Create an office of an institution",
+        params: &[opt("id", "new_id"), req("institution", "record"), req("title", "string"), opt("required_capabilities", "capability_list"), opt("auto_appoint", "bool")],
+        emits: &["office.created"],
+    },
+    CommandSpec {
+        command: "core:appoint",
+        summary: "Appoint a member to a vacant office",
+        params: &[req("office", "record"), req("individual", "individual")],
+        emits: &["office.filled"],
+    },
+    CommandSpec { command: "core:vacate_office", summary: "Vacate an office", params: &[req("office", "record")], emits: &["office.vacated"] },
+    CommandSpec {
+        command: "core:grant_authority",
+        summary: "Allow or deny an operation to an individual, an institution or an office",
+        params: &[
+            opt("id", "new_id"),
+            req("subject", "record"),
+            req("action", "action"),
+            req("effect", "string"),
+            opt("scope", "authority_scope"),
+            opt("valid_from", "integer"),
+            opt("valid_until", "integer"),
+        ],
+        emits: &["authority.granted"],
+    },
+    CommandSpec { command: "core:revoke_authority", summary: "Revoke a grant of authority", params: &[req("grant", "record")], emits: &["authority.revoked"] },
+    CommandSpec {
+        command: "core:institution_decide",
+        summary: "Decide a proposal by the procedure of the institution",
+        params: &[req("institution", "record"), req("proposal", "string"), opt("procedure", "string"), opt("votes", "map")],
+        emits: &["institution.decided", "task.created"],
+    },
+    CommandSpec {
+        command: "core:create_commitment",
+        summary: "Propose that one individual owes another a quantity of a resource",
+        params: &[opt("id", "new_id"), req("debtor", "individual"), req("creditor", "individual"), req("resource", "resource"), req("quantity", "quantity"), opt("due_tick", "integer")],
+        emits: &["commitment.proposed"],
+    },
+    CommandSpec {
+        command: "core:transition_commitment",
+        summary: "Move a commitment to accepted, breached, cancelled or expired",
+        params: &[req("commitment", "record"), req("to", "string")],
+        emits: &["commitment.accepted", "commitment.breached", "commitment.cancelled", "commitment.expired"],
+    },
+    CommandSpec {
+        command: "core:settle_commitment",
+        summary: "Fulfil an accepted commitment by transferring what is owed",
+        params: &[req("commitment", "record"), req("from_account", "account"), req("to_account", "account")],
+        emits: &["resource.transferred", "commitment.fulfilled"],
+    },
+    CommandSpec {
+        command: "core:define_fact",
+        summary: "Define a predicate: its cardinality and whether its facts are current or historical",
+        params: &[req("predicate", "predicate"), opt("cardinality", "string"), opt("kind", "string")],
+        emits: &["fact.defined"],
+    },
+    CommandSpec {
+        command: "core:assert_fact",
+        summary: "Assert a fact about a subject, or a correction of an earlier fact",
+        params: &[
+            opt("id", "new_id"),
+            req("subject", "string"),
+            req("predicate", "predicate"),
+            opt("value", "value"),
+            opt("kind", "string"),
+            opt("valid_from", "integer"),
+            opt("valid_until", "integer"),
+            opt("source_event", "string"),
+            opt("corrects", "record"),
+        ],
+        emits: &["fact.asserted", "fact.corrected"],
+    },
+    CommandSpec { command: "core:update_fact", summary: "Change the value of a current fact", params: &[req("fact", "record"), opt("value", "value")], emits: &["fact.updated"] },
+    CommandSpec {
+        command: "core:set_belief",
+        summary: "Record how strongly an individual believes a fact",
+        params: &[req("holder", "individual"), req("fact", "record"), req("confidence", "integer"), opt("mode", "string"), opt("source", "string"), opt("channel", "string")],
+        emits: &["belief.updated"],
+    },
+    CommandSpec {
+        command: "core:create_channel",
+        summary: "Create an information channel with a delay and a reliability",
+        params: &[req("id", "new_id"), opt("delay", "integer"), opt("reliability", "integer"), opt("senders", "string_list"), opt("recipients", "string_list")],
+        emits: &["channel.created"],
+    },
+    CommandSpec {
+        command: "core:transmit_information",
+        summary: "Send a fact to an individual over a channel",
+        params: &[req("channel", "record"), req("sender", "individual"), req("recipient", "individual"), req("fact", "record"), opt("confidence", "integer"), opt("source", "string")],
+        emits: &["information.transmitted"],
+    },
+    CommandSpec {
+        command: "core:set_dimension",
+        summary: "Set one dimension of the relationship from one individual to another",
+        params: &[req("from", "individual"), req("to", "individual"), req("dimension", "dimension"), req("value", "integer")],
+        emits: &["relationship.dimension_changed"],
+    },
+    CommandSpec {
+        command: "core:define_dimension",
+        summary: "Define a relationship dimension: its bounds, initial value and decay",
+        params: &[req("name", "dimension"), opt("min", "integer"), opt("max", "integer"), opt("initial", "integer"), opt("decay", "integer")],
+        emits: &["dimension.defined"],
+    },
+    CommandSpec {
+        command: "core:set_goal",
+        summary: "Give an individual a goal, with an optional completion condition",
+        params: &[req("individual", "individual"), req("name", "string"), opt("weight", "integer"), opt("priority", "integer"), opt("deadline_tick", "integer"), opt("condition", "expression")],
+        emits: &["goal.set"],
+    },
+    CommandSpec {
+        command: "core:create_external_task",
+        summary: "Ask the host to carry something out, holding the resources it needs",
+        params: &[opt("id", "new_id"), req("kind", "string"), opt("subject", "string"), opt("request", "value"), opt("reservations", "reservation_list"), opt("expires_tick", "integer")],
+        emits: &["resource.reserved", "task.created"],
+    },
+    CommandSpec { command: "core:accept_external_task", summary: "Acknowledge a pending task", params: TASK, emits: &["task.accepted"] },
+    CommandSpec { command: "core:cancel_external_task", summary: "Cancel a task and release what it held", params: TASK, emits: &["resource.released", "task.cancelled"] },
+    CommandSpec {
+        command: "core:resolve_external_task",
+        summary: "Report the result of a task",
+        params: &[req("task", "record"), req("idempotency_key", "string"), opt("result", "value")],
+        emits: &["resource.released", "task.resolved"],
+    },
+    CommandSpec {
+        command: "core:place_hold",
+        summary: "Put an entity under a hold that refuses named operations",
+        params: &[opt("id", "new_id"), req("entity", "entity"), req("holder", "string"), req("refuses", "action_list"), opt("until", "integer"), opt("reason", "string")],
+        emits: &["hold.placed"],
+    },
+    CommandSpec { command: "core:release_hold", summary: "Release a hold; only its holder may", params: &[req("hold", "record"), req("holder", "string")], emits: &["hold.released"] },
+    CommandSpec {
+        command: "core:offer_work",
+        summary: "Have a place offer an action to a limited number of takers",
+        params: &[opt("id", "new_id"), req("place", "record"), req("action", "action"), opt("capacity", "integer"), opt("open", "bool"), opt("tags", "string_list")],
+        emits: &["offer.opened", "offer.closed"],
+    },
+    CommandSpec {
+        command: "core:set_offer",
+        summary: "Open or close an offer, or change its capacity",
+        params: &[req("offer", "record"), opt("open", "bool"), opt("capacity", "integer")],
+        emits: &["offer.opened", "offer.closed"],
+    },
+    CommandSpec { command: "core:take_offer", summary: "Take a slot in an offer", params: &[req("offer", "record"), req("individual", "individual")], emits: &["offer.taken"] },
+    CommandSpec {
+        command: "core:leave_offer",
+        summary: "Give up or finish a slot in an offer",
+        params: &[req("offer", "record"), req("individual", "individual"), opt("reason", "string")],
+        emits: &["offer.left"],
+    },
+];
+
+/// How a parameter holds the names it gives: one name, a list of names, the keys of an object, or one field of
+/// each object in a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameShape {
+    One,
+    List,
+    Keys,
+    ListField(&'static str),
+}
+
+/// Core parameters whose catalog kind is general (`string`, `map`) and which hold shared names all the same.
+/// Their catalog kinds are left as they are, because tools build their controls from them.
+const NAMING_CORE_PARAMS: &[(&str, &str, &str)] =
+    &[("core:set_attr", "key", "attribute"), ("core:create_entity", "attrs", "attribute_map"), (EMIT, "visibility", "observer_policy")];
+
+/// The kind of shared symbol a command parameter names, and how it holds the names. `None` for a parameter that
+/// names no shared symbol: the identifier of one record, a number, free text.
+pub fn param_symbol(command: &str, param: &str) -> Option<(SymbolKind, NameShape)> {
+    let spec = self::command(command)?.params.iter().find(|p| p.name == param)?;
+    let kind = NAMING_CORE_PARAMS.iter().find(|(c, p, _)| *c == command && *p == param).map_or(spec.kind, |(_, _, k)| *k);
+    Some(match kind {
+        "entity_type" => (SymbolKind::EntityType, NameShape::One),
+        "attribute" => (SymbolKind::Attribute, NameShape::One),
+        "attribute_map" => (SymbolKind::Attribute, NameShape::Keys),
+        "resource" => (SymbolKind::Resource, NameShape::One),
+        "reservation_list" => (SymbolKind::Resource, NameShape::ListField("resource")),
+        "relationship_kind" | "dimension" => (SymbolKind::Relationship, NameShape::One),
+        "predicate" => (SymbolKind::Predicate, NameShape::One),
+        "action" => (SymbolKind::Action, NameShape::One),
+        "action_list" => (SymbolKind::Action, NameShape::List),
+        "event_type" => (SymbolKind::Event, NameShape::One),
+        "capability_list" => (SymbolKind::Capability, NameShape::List),
+        "authority_scope" => (SymbolKind::AuthorityScope, NameShape::One),
+        "observer_policy" => (SymbolKind::ObserverPolicy, NameShape::One),
+        _ => return None,
+    })
 }
 
 /// Events the society domain and the end-of-tick phase emit (spec 10-15, 9). Field kinds are `value` where the
@@ -159,6 +455,8 @@ pub const SOCIETY_EVENTS: &[EventSpec] = &[
     EventSpec { event_type: "authority.revoked", summary: "Authority revoked", fields: &[("id", "value")] },
     EventSpec { event_type: "belief.updated", summary: "Belief updated", fields: &[("id", "value")] },
     EventSpec { event_type: "channel.created", summary: "Channel created", fields: &[("id", "value")] },
+    EventSpec { event_type: "commitment.accepted", summary: "Commitment accepted", fields: &[("id", "value"), ("from", "value")] },
+    EventSpec { event_type: "commitment.breached", summary: "Commitment breached", fields: &[("id", "value"), ("from", "value")] },
     EventSpec { event_type: "commitment.cancelled", summary: "Commitment cancelled", fields: &[("id", "value"), ("reason", "value")] },
     EventSpec { event_type: "commitment.expired", summary: "Commitment expired", fields: &[("id", "value")] },
     EventSpec { event_type: "commitment.fulfilled", summary: "Commitment fulfilled", fields: &[("id", "value")] },
