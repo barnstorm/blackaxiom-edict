@@ -35,6 +35,7 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:create_commitment",
     "core:transition_commitment",
     "core:settle_commitment",
+    "core:define_fact",
     "core:assert_fact",
     "core:update_fact",
     "core:set_belief",

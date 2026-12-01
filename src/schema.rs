@@ -152,8 +152,55 @@ pub fn command(command: &str) -> Option<&'static CommandSpec> {
     CORE_COMMANDS.iter().find(|c| c.command == command)
 }
 
+/// Events the society domain and the end-of-tick phase emit (spec 10-15, 9). Field kinds are `value` where the
+/// payload carries record ids or mixed values.
+pub const SOCIETY_EVENTS: &[EventSpec] = &[
+    EventSpec { event_type: "authority.granted", summary: "Authority granted", fields: &[("id", "value"), ("effect", "value")] },
+    EventSpec { event_type: "authority.revoked", summary: "Authority revoked", fields: &[("id", "value")] },
+    EventSpec { event_type: "belief.updated", summary: "Belief updated", fields: &[("id", "value")] },
+    EventSpec { event_type: "channel.created", summary: "Channel created", fields: &[("id", "value")] },
+    EventSpec { event_type: "commitment.cancelled", summary: "Commitment cancelled", fields: &[("id", "value"), ("reason", "value")] },
+    EventSpec { event_type: "commitment.expired", summary: "Commitment expired", fields: &[("id", "value")] },
+    EventSpec { event_type: "commitment.fulfilled", summary: "Commitment fulfilled", fields: &[("id", "value")] },
+    EventSpec { event_type: "commitment.proposed", summary: "Commitment proposed", fields: &[("id", "value")] },
+    EventSpec { event_type: "dimension.defined", summary: "Dimension defined", fields: &[("id", "value")] },
+    EventSpec { event_type: "fact.asserted", summary: "Fact asserted", fields: &[("id", "value"), ("kind", "value")] },
+    EventSpec { event_type: "fact.corrected", summary: "Fact corrected", fields: &[("fact", "value"), ("correction", "value")] },
+    EventSpec { event_type: "fact.defined", summary: "Fact defined", fields: &[("id", "value"), ("predicate", "value")] },
+    EventSpec { event_type: "fact.updated", summary: "Fact updated", fields: &[("id", "value"), ("value", "value")] },
+    EventSpec { event_type: "goal.completed", summary: "Goal completed", fields: &[("id", "value")] },
+    EventSpec { event_type: "goal.expired", summary: "Goal expired", fields: &[("id", "value")] },
+    EventSpec { event_type: "goal.set", summary: "Goal set", fields: &[("id", "value")] },
+    EventSpec { event_type: "individual.archived", summary: "Individual archived", fields: &[("id", "value")] },
+    EventSpec { event_type: "individual.arrived", summary: "Individual arrived", fields: &[("individual", "value"), ("place", "value")] },
+    EventSpec { event_type: "individual.availability_changed", summary: "Individual availability changed", fields: &[("id", "value"), ("status", "value")] },
+    EventSpec { event_type: "individual.created", summary: "Individual created", fields: &[("id", "value")] },
+    EventSpec { event_type: "individual.deactivated", summary: "Individual deactivated", fields: &[("id", "value")] },
+    EventSpec { event_type: "individual.departed", summary: "Individual departed", fields: &[("individual", "value"), ("place", "value")] },
+    EventSpec { event_type: "information.delivered", summary: "Information delivered", fields: &[("id", "value"), ("channel", "value")] },
+    EventSpec { event_type: "information.failed", summary: "Information failed", fields: &[("id", "value"), ("channel", "value")] },
+    EventSpec { event_type: "information.transmitted", summary: "Information transmitted", fields: &[("id", "value"), ("delivery_tick", "value")] },
+    EventSpec { event_type: "institution.created", summary: "Institution created", fields: &[("id", "value")] },
+    EventSpec { event_type: "institution.decided", summary: "Institution decided", fields: &[("institution", "value"), ("proposal", "value"), ("procedure", "value"), ("outcome", "value")] },
+    EventSpec { event_type: "membership.ended", summary: "Membership ended", fields: &[("id", "value"), ("reason", "value")] },
+    EventSpec { event_type: "membership.started", summary: "Membership started", fields: &[("id", "value")] },
+    EventSpec { event_type: "office.created", summary: "Office created", fields: &[("id", "value")] },
+    EventSpec { event_type: "office.filled", summary: "Office filled", fields: &[("office", "value"), ("individual", "value"), ("automatic", "value")] },
+    EventSpec { event_type: "office.vacated", summary: "Office vacated", fields: &[("office", "value"), ("former_holder", "value"), ("reason", "value")] },
+    EventSpec { event_type: "place.created", summary: "Place created", fields: &[("id", "value")] },
+    EventSpec { event_type: "place.linked", summary: "Place linked", fields: &[("from", "value"), ("to", "value"), ("cost", "value")] },
+    EventSpec { event_type: "relationship.dimension_changed", summary: "Relationship dimension changed", fields: &[("dimension", "value"), ("value", "value")] },
+    EventSpec { event_type: "task.accepted", summary: "Task accepted", fields: &[("id", "value")] },
+    EventSpec { event_type: "task.cancelled", summary: "Task cancelled", fields: &[("id", "value")] },
+    EventSpec { event_type: "task.created", summary: "Task created", fields: &[("id", "value")] },
+    EventSpec { event_type: "task.expired", summary: "Task expired", fields: &[("id", "value")] },
+    EventSpec { event_type: "task.resolved", summary: "Task resolved", fields: &[("id", "value"), ("result", "value")] },
+    EventSpec { event_type: "world.condition_met", summary: "An end-of-tick content condition started holding", fields: &[("condition", "string"), ("terminal", "bool")] },
+    EventSpec { event_type: "world.condition_cleared", summary: "An end-of-tick content condition stopped holding", fields: &[("condition", "string"), ("terminal", "bool")] },
+];
+
 pub fn event(event_type: &str) -> Option<&'static EventSpec> {
-    CORE_EVENTS.iter().find(|e| e.event_type == event_type)
+    CORE_EVENTS.iter().chain(SOCIETY_EVENTS.iter()).find(|e| e.event_type == event_type)
 }
 
 /// The whole catalog as a value: core command and event signatures, expression operators, the commands

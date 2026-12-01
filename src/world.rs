@@ -449,6 +449,73 @@ impl World {
         &self.content
     }
 
+    /// A content projection's value as of the last completed tick (Unknown before the first).
+    pub fn projection(&self, id: &str) -> Value {
+        self.state.rec("projections", id).and_then(|p| p.get("value")).cloned().unwrap_or(Value::Unknown)
+    }
+
+    /// The terminal conditions that hold at the end of the last completed tick, in definition order.
+    pub fn terminal_conditions(&self) -> Vec<String> {
+        self.content
+            .conditions
+            .iter()
+            .filter(|c| c.terminal && self.state.rec("conditions", &c.id).and_then(|r| r.get("met")) == Some(&Value::Bool(true)))
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// Phase 9 (spec 9, 25): evaluates content projections in order, then content conditions. A projection that
+    /// cannot be evaluated (an unknown input, a type mismatch) is stored as Unknown; a condition that is not true
+    /// counts as not met.
+    fn update_projections(&mut self) -> Result<()> {
+        if self.content.projections.is_empty() && self.content.conditions.is_empty() {
+            return Ok(());
+        }
+        let tick = self.state.tick;
+        let mut changed = false;
+        for p in self.content.projections.clone() {
+            let v = p.expr.eval(&mut self.state, None).unwrap_or(Value::Unknown);
+            match self.state.rec("projections", &p.id) {
+                Some(old) if old.get("value") == Some(&v) => {}
+                Some(_) => {
+                    self.state.update("projections", &p.id, vec![("value", v), ("tick", tick.into())]);
+                    changed = true;
+                }
+                None => {
+                    self.state.put_new("projections", &p.id, "projection", vec![("value", v), ("tick", tick.into())]);
+                    changed = true;
+                }
+            }
+        }
+        let mut pending = Vec::new();
+        for c in self.content.conditions.clone() {
+            let met = c.when.eval(&mut self.state, None).map_or(false, |v| v == Value::Bool(true));
+            let was = self.state.rec("conditions", &c.id).and_then(|r| r.get("met")) == Some(&Value::Bool(true));
+            if met == was {
+                continue;
+            }
+            if self.state.rec("conditions", &c.id).is_some() {
+                self.state.update("conditions", &c.id, vec![("met", met.into()), ("since", tick.into())]);
+            } else {
+                self.state.put_new("conditions", &c.id, "condition", vec![("met", met.into()), ("since", tick.into()), ("terminal", c.terminal.into())]);
+            }
+            changed = true;
+            pending.push(ops::Pending {
+                event_type: if met { "world.condition_met" } else { "world.condition_cleared" }.into(),
+                subjects: vec![c.id.clone()],
+                payload: Value::map([("condition", c.id.as_str().into()), ("terminal", c.terminal.into())]),
+                visibility: "public".into(),
+            });
+        }
+        if changed {
+            self.state.revision += 1;
+        }
+        if !pending.is_empty() {
+            self.commit(pending, &[], None, None)?;
+        }
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- commands
 
     pub fn submit_command(&mut self, intent: &Intent) -> Result<Receipt> {
@@ -505,10 +572,15 @@ impl World {
                 self.decision_leases.validate(actor, &intent.issuer_id, epoch)?;
             }
         }
-        if !COMMAND_TYPES.contains(&intent.action_type.as_str()) && intent.action_type != EMIT {
-            return Err(bad(&format!("unknown command type {:?}", intent.action_type)));
+        // A host command names a core command, or a content action (spec 14.2): the host reporting what happened
+        // in its own simulation (a raid's outcome) through a game-defined action, checked and applied atomically.
+        let is_action = self.content.actions.iter().any(|a| a.id == intent.action_type);
+        if !is_action {
+            if !COMMAND_TYPES.contains(&intent.action_type.as_str()) && intent.action_type != EMIT {
+                return Err(bad(&format!("unknown command type {:?}", intent.action_type)));
+            }
+            Op::parse(&intent.action_type, &intent.parameters)?;
         }
-        Op::parse(&intent.action_type, &intent.parameters)?;
         let tick = intent.effective_tick.unwrap_or(self.state.tick + 1);
         if tick <= self.state.tick {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("effective tick {tick} has passed (world at {})", self.state.tick)));
@@ -711,17 +783,51 @@ impl World {
 
         // Phase 7: resolve autonomous intents in stable order (spec 15.3, AT-07).
         self.current_phase = Phase::Resolution as u8;
-        auto_intents.sort_by(|a, b| {
-            (Reverse(a.priority), a.due_tick, &a.actor_id, &a.intent_id)
-                .cmp(&(Reverse(b.priority), b.due_tick, &b.actor_id, &b.intent_id))
-        });
+        // Ties (equal priority and due tick) go by actor id, or, with a rotating order, by a seeded hash of the tick
+        // and the actor first, so no actor is always resolved first.
+        let rotation = |actor: &str| -> String {
+            if self.content.rotating_intent_order {
+                json::sha256_hex(format!("{}:{}:{}", self.state.seed, tick, actor).as_bytes())
+            } else {
+                String::new()
+            }
+        };
+        auto_intents.sort_by_cached_key(|a| (Reverse(a.priority), a.due_tick, rotation(&a.actor_id), a.actor_id.clone(), a.intent_id.clone()));
         for ai in auto_intents {
-            let outcome = if domain::explicitly_denied(&self.state, &ai.actor_id, &ai.action_id) {
+            // Spec 15.2: every resolved intent leaves a receipt, success or rejection, so its decision provider
+            // can learn the outcome (`command_status(intent_id)`). An intent id is used once.
+            let payload_hash = json::hash(&Value::map([
+                ("actor_id", ai.actor_id.as_str().into()),
+                ("action_id", ai.action_id.as_str().into()),
+                ("parameters", ai.parameters.clone()),
+            ]));
+            let outcome = if self.state.receipts.contains_key(&ai.intent_id) {
+                Err(NexusError::new(ErrorCode::DuplicateConflict, format!("intent id {} was already used", ai.intent_id)))
+            } else if domain::explicitly_denied(&self.state, &ai.actor_id, &ai.action_id) {
                 Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is denied {}", ai.actor_id, ai.action_id)))
+            } else if let Some(act) = self.content.actions.iter().find(|a| a.id == ai.action_id).cloned() {
+                // Spec 14.2-14.3: an intent may name a content action definition. Its eligibility and precondition
+                // are checked against authoritative state now, after every earlier intent this tick, so an intent
+                // whose conditions an earlier one removed is rejected.
+                self.content_action_ops(&act, &ai)
+                    .and_then(|ops| self.transact(&ops, &[], Some(ai.intent_id.clone()), Some(ai.actor_id.clone())))
             } else {
                 Op::parse(&ai.action_id, &ai.parameters)
                     .and_then(|op| self.transact(&[op], &[], Some(ai.intent_id.clone()), Some(ai.actor_id.clone())))
             };
+            if !matches!(&outcome, Err(e) if e.code == ErrorCode::Internal || e.code == ErrorCode::DuplicateConflict) {
+                let mut receipt = Receipt::new(&ai.intent_id, Status::Completed);
+                match &outcome {
+                    Ok(events) => receipt.event_refs = events.iter().map(|e| e.event_id.clone()).collect(),
+                    Err(e) => {
+                        receipt.status = Status::Failed;
+                        receipt.code = Some(e.code);
+                        receipt.message = e.message.clone();
+                    }
+                }
+                receipt.authority_revision = Some(self.revision());
+                self.state.receipts.insert(ai.intent_id.clone(), state::StoredReceipt { payload_hash, receipt });
+            }
             match outcome {
                 Ok(events) => {
                     for e in events {
@@ -764,6 +870,7 @@ impl World {
         // Phase 9: terminal conditions and projections.
         self.current_phase = Phase::Projections as u8;
         executed += self.run_phase_work(tick, Phase::Projections, &mut VecDeque::new())?;
+        self.update_projections()?;
 
         // Phase 10: commit.
         self.current_phase = 0;
@@ -784,9 +891,30 @@ impl World {
         } else {
             Ok(())
         };
-        let outcome = auth_check
-            .and_then(|_| Op::parse(&intent.action_type, &intent.parameters))
-            .and_then(|op| self.transact(&[op], &[], Some(intent.operation_id.clone()), intent.actor_ref.clone()));
+        let action = self.content.actions.iter().find(|a| a.id == intent.action_type).cloned();
+        let outcome = match action {
+            // A content action from the host: resolved like an actor's intent (precondition against the state as it
+            // stands, then the command and the action's effects in one transaction), acting as `actor_ref` or the
+            // issuer. Capabilities are not checked: the host is the authority for its own reports.
+            Some(act) => {
+                let ai = AutonomousIntent {
+                    intent_id: intent.operation_id.clone(),
+                    actor_id: intent.actor_ref.clone().unwrap_or_else(|| intent.issuer_id.clone()),
+                    action_id: act.id.clone(),
+                    parameters: intent.parameters.clone(),
+                    priority: 0,
+                    due_tick: self.state.tick,
+                };
+                let mut act = act;
+                act.required_capabilities.clear();
+                auth_check
+                    .and_then(|_| self.content_action_ops(&act, &ai))
+                    .and_then(|ops| self.transact(&ops, &[], Some(intent.operation_id.clone()), Some(ai.actor_id.clone())))
+            }
+            None => auth_check
+                .and_then(|_| Op::parse(&intent.action_type, &intent.parameters))
+                .and_then(|op| self.transact(&[op], &[], Some(intent.operation_id.clone()), intent.actor_ref.clone())),
+        };
         let mut receipt = Receipt::new(&intent.operation_id, Status::Completed);
         let events = match outcome {
             Ok(events) => {
@@ -976,6 +1104,64 @@ impl World {
             }
         }
         Ok(out)
+    }
+
+    /// The operations a content action performs for an intent, once the actor is eligible and the precondition
+    /// holds: its command, then its effects, all evaluated from the same state and committed together. The intent's parameters and `actor_id` are the event fields the precondition and parameter
+    /// expressions read. A `core:emit` action with no `event_type` emits one named after the action, and with no
+    /// `payload` carries the intent's parameters and actor, so content rules can react to it.
+    fn content_action_ops(&mut self, act: &crate::ActionDef, ai: &AutonomousIntent) -> Result<Vec<Op>> {
+        let caps: Vec<String> = self
+            .state
+            .rec("individuals", &ai.actor_id)
+            .and_then(|r| r.get("capabilities"))
+            .and_then(Value::as_list)
+            .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        if let Some(missing) = act.required_capabilities.iter().find(|c| !caps.contains(c)) {
+            return Err(NexusError::new(ErrorCode::MissingCapability, format!("{} lacks {missing} for {}", ai.actor_id, act.id)));
+        }
+        let mut fields = ai.parameters.as_map().cloned().unwrap_or_default();
+        fields.insert("actor_id".into(), ai.actor_id.as_str().into());
+        let ctx = Event {
+            event_id: format!("intent:{}", ai.intent_id),
+            source: self.instance_id(),
+            sequence: 0,
+            tick: self.state.tick,
+            event_type: act.id.clone(),
+            actor_id: Some(ai.actor_id.clone()),
+            subject_ids: vec![ai.actor_id.clone()],
+            payload: Value::Map(fields.clone()),
+            cause_event_ids: vec![],
+            correlation_id: Some(ai.intent_id.clone()),
+            visibility: "public".into(),
+            schema_version: 1,
+        };
+        if let Some(pre) = &act.precondition {
+            match pre.eval(&mut self.state, Some(&ctx))? {
+                Value::Bool(true) => {}
+                other => {
+                    return Err(NexusError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!("the precondition of {} does not hold (it is {})", act.id, if other == Value::Unknown { "unknown".to_string() } else { format!("{other:?}") }),
+                    ))
+                }
+            }
+        }
+        let mut params = fields.clone();
+        params.remove("actor_id");
+        for (k, e) in &act.parameters {
+            params.insert(k.clone(), e.eval(&mut self.state, Some(&ctx))?);
+        }
+        if act.command == crate::ops::EMIT {
+            params.entry("event_type".into()).or_insert_with(|| act.id.as_str().into());
+            params.entry("payload".into()).or_insert_with(|| Value::Map(fields));
+        }
+        let mut ops = vec![Op::parse(&act.command, &Value::Map(params))?];
+        for e in &act.effects {
+            ops.push(e.instantiate(&mut self.state, &ctx)?);
+        }
+        Ok(ops)
     }
 
     /// Evaluates declarative `Content::actions` for active individuals with active goals (spec 14.2-14.4).

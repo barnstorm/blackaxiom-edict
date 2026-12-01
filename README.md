@@ -12,7 +12,9 @@ cargo run --release --bin edict -- batch --from 1 --to 5
 cargo run --release --bin edict -- bench 1000
 ```
 
-Rule expressions read event payload keys via `event_field`; metadata uses `$type`, `$tick`, `$event_id`, `$actor_id`, `$subjects`.
+Rule expressions read event payload keys via `event_field`; metadata uses `$type`, `$tick`, `$event_id`, `$actor_id`, `$subjects`. They read generic entities (`attr`), balances (`balance`) and domain records: `record` (one field of an individual, office, fact, commitment and so on), `dimension` (a directional relationship dimension; an absent edge reads as its initial value), `belief` (a holder's confidence; no belief reads as unknown) and the bounded queries `count` and `first` (records whose fields match, with a required `limit`). A rule can therefore adjust a relationship by an amount rather than only overwrite it.
+
+Facts follow spec 13.1: `core:define_fact` gives a predicate its cardinality (`one` or `many`) and kind (`current` or `historical`); `core:assert_fact` records a validity interval (`valid_from`, `valid_until`) and a `source_event`. A historical fact never changes: `core:update_fact` refuses it, and a correction is a new fact that names the old one in `corrects` (the old one keeps its value and gains `superseded_by`).
 
 ## Implemented (full specification coverage)
 
@@ -33,3 +35,19 @@ Rule expressions read event payload keys via `event_field`; metadata uses `$type
 | 10000 | 515 ms | 265 ms | 50001 | 30 MB |
 
 Tick cost is linear in world size because each tick snapshots state for rollback.
+
+## Autonomous intents that name content actions
+
+An autonomous intent's `action_id` may name a content action definition (`Content::add_action`), not only a core
+command. This is spec 14.2-14.3 and 15.2-15.3. At phase 7, intents resolve in stable order. For each one:
+
+- The actor's `required_capabilities` are checked.
+- The action's `precondition` is evaluated against the latest committed state. The precondition reads the
+  intent's parameters and `actor_id` as event fields. If an earlier intent this tick removed the condition, this
+  one fails with `PRECONDITION_FAILED`.
+- The action's `command` and its optional `effects` (rule-style templates) are built from that same state. They
+  are committed as one transaction.
+- A `core:emit` command with no `event_type` emits an event named after the action. With no `payload`, that event
+  carries the intent's parameters and actor. Phase-8 rules can react to it.
+
+Every outcome leaves a receipt.

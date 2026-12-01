@@ -1,0 +1,128 @@
+//! Facts as base spec 13.1 defines them: a definition with cardinality and current-or-historical kind, a
+//! validity interval and a source event. Historical facts never change; a correction is a new fact (spec 20).
+
+use edict::*;
+use nexus::{Intent, Observer, Status, Value};
+
+fn cmd(id: &str, ty: &str, p: Value) -> Intent {
+    Intent { operation_id: id.into(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: p }
+}
+
+fn s(x: &str) -> Value {
+    x.into()
+}
+
+struct T {
+    w: World,
+    n: usize,
+}
+
+impl T {
+    fn new() -> T {
+        T { w: World::create(WorldConfig::new("facts", 3), Content::new()).unwrap(), n: 0 }
+    }
+    fn run(&mut self, ty: &str, p: &[(&'static str, Value)]) -> Status {
+        self.n += 1;
+        let id = format!("op{}", self.n);
+        let r = self.w.submit_command(&cmd(&id, ty, Value::map(p.iter().cloned()))).unwrap();
+        if r.status == Status::Rejected {
+            return Status::Rejected;
+        }
+        self.w.step().unwrap();
+        self.w.command_status(&id).unwrap().status
+    }
+    fn fact(&self, id: &str) -> Value {
+        let page = self.w.query(&Value::map([("kind", s("records")), ("collection", s("facts")), ("id", s(id))]), &Observer::unrestricted("t")).unwrap();
+        page.items.into_iter().find(|f| f.get("id") == Some(&s(id))).unwrap_or_else(|| panic!("no fact {id}"))
+    }
+}
+
+#[test]
+fn a_historical_fact_cannot_be_overwritten_only_corrected() {
+    let mut t = T::new();
+    assert_eq!(t.run("core:define_fact", &[("predicate", s("example:opened_by")), ("cardinality", s("one")), ("kind", s("historical"))]), Status::Completed);
+    assert_eq!(
+        t.run("core:assert_fact", &[("id", s("fact:gate")), ("subject", s("gate:north")), ("predicate", s("example:opened_by")), ("value", s("person:a")), ("valid_from", 0.into()), ("source_event", s("event:origin"))]),
+        Status::Completed
+    );
+    let f = t.fact("fact:gate");
+    assert_eq!(f.get("kind"), Some(&s("historical")), "the definition's kind applies");
+    assert_eq!(f.get("source_event"), Some(&s("event:origin")));
+    assert_eq!(t.run("core:update_fact", &[("fact", s("fact:gate")), ("value", s("person:b"))]), Status::Failed, "history does not change");
+    assert_eq!(t.fact("fact:gate").get("value"), Some(&s("person:a")));
+    // A correction is a new fact; the old one keeps its value and gains a link.
+    assert_eq!(
+        t.run("core:assert_fact", &[("id", s("fact:gate2")), ("subject", s("gate:north")), ("predicate", s("example:opened_by")), ("value", s("person:c")), ("corrects", s("fact:gate"))]),
+        Status::Completed
+    );
+    let old = t.fact("fact:gate");
+    assert_eq!(old.get("value"), Some(&s("person:a")));
+    assert_eq!(old.get("superseded_by"), Some(&s("fact:gate2")));
+    assert!(t.w.events().iter().any(|e| e.event_type == "fact.corrected"));
+    // A correction must be about the same subject and predicate.
+    assert_eq!(t.run("core:assert_fact", &[("subject", s("gate:south")), ("predicate", s("example:opened_by")), ("corrects", s("fact:gate2"))]), Status::Failed);
+}
+
+#[test]
+fn a_kind_that_contradicts_the_definition_is_refused() {
+    let mut t = T::new();
+    t.run("core:define_fact", &[("predicate", s("example:opened_by")), ("kind", s("historical"))]);
+    assert_eq!(t.run("core:assert_fact", &[("subject", s("gate:north")), ("predicate", s("example:opened_by")), ("kind", s("current"))]), Status::Failed);
+}
+
+#[test]
+fn cardinality_one_keeps_one_live_current_fact_per_subject() {
+    let mut t = T::new();
+    t.run("core:define_fact", &[("predicate", s("example:status")), ("cardinality", s("one"))]);
+    assert_eq!(t.run("core:assert_fact", &[("id", s("fact:s1")), ("subject", s("door:1")), ("predicate", s("example:status")), ("value", s("open"))]), Status::Completed);
+    assert_eq!(t.run("core:assert_fact", &[("subject", s("door:1")), ("predicate", s("example:status")), ("value", s("shut"))]), Status::Failed, "a second live value is refused");
+    assert_eq!(t.run("core:assert_fact", &[("subject", s("door:2")), ("predicate", s("example:status")), ("value", s("shut"))]), Status::Completed, "another subject is fine");
+    assert_eq!(t.run("core:update_fact", &[("fact", s("fact:s1")), ("value", s("shut"))]), Status::Completed, "a current fact changes by update");
+    // Undefined predicates keep the old behaviour: current, many.
+    assert_eq!(t.run("core:assert_fact", &[("subject", s("x")), ("predicate", s("example:free"))]), Status::Completed);
+    assert_eq!(t.run("core:assert_fact", &[("subject", s("x")), ("predicate", s("example:free"))]), Status::Completed);
+}
+
+#[test]
+fn malformed_fact_commands_are_rejected() {
+    let mut t = T::new();
+    assert_eq!(t.run("core:define_fact", &[("predicate", s("p")), ("cardinality", s("several"))]), Status::Rejected);
+    assert_eq!(t.run("core:assert_fact", &[("subject", s("x")), ("predicate", s("p")), ("valid_from", 5.into()), ("valid_until", 2.into())]), Status::Rejected);
+    assert_eq!(t.run("core:define_fact", &[("predicate", s("q"))]), Status::Completed);
+    assert_eq!(t.run("core:define_fact", &[("predicate", s("q"))]), Status::Failed, "a predicate is defined once");
+}
+
+#[test]
+fn a_channel_s_reliability_grades_what_arrives() {
+    let mut t = T::new();
+    for (id, name) in [("individual:a", "A"), ("individual:b", "B")] {
+        assert_eq!(t.run("core:create_individual", &[("id", s(id)), ("display_name", s(name))]), Status::Completed);
+    }
+    assert_eq!(t.run("core:assert_fact", &[("id", s("fact:r")), ("subject", s("thing:1")), ("predicate", s("seen"))]), Status::Completed);
+    assert_eq!(t.run("core:create_channel", &[("id", s("channel:rumour")), ("delay", 0.into()), ("reliability", 400.into())]), Status::Completed);
+    assert_eq!(
+        t.run("core:transmit_information", &[("channel", s("channel:rumour")), ("sender", s("individual:a")), ("recipient", s("individual:b")), ("fact", s("fact:r")), ("confidence", 800.into())]),
+        Status::Completed
+    );
+    t.w.step().unwrap();
+    let page = t.w.query(&Value::map([("kind", s("records")), ("collection", s("beliefs")), ("id", s("belief:individual:b:fact:r"))]), &Observer::unrestricted("t")).unwrap();
+    let b = page.items.into_iter().find(|x| x.get("id") == Some(&s("belief:individual:b:fact:r"))).expect("delivered");
+    assert_eq!(b.get("confidence"), Some(&Value::Int(320)), "800 sent through a 400 channel");
+}
+
+#[test]
+fn a_belief_can_be_revised_down_but_corroboration_never_lowers_it() {
+    let mut t = T::new();
+    assert_eq!(t.run("core:create_individual", &[("id", s("individual:a")), ("display_name", s("A"))]), Status::Completed);
+    assert_eq!(t.run("core:assert_fact", &[("id", s("fact:r")), ("subject", s("thing:1")), ("predicate", s("seen"))]), Status::Completed);
+    let conf = |t: &mut T| {
+        let page = t.w.query(&Value::map([("kind", s("records")), ("collection", s("beliefs"))]), &Observer::unrestricted("t")).unwrap();
+        page.items.into_iter().find(|x| x.get("id") == Some(&s("belief:individual:a:fact:r"))).and_then(|b| b.get("confidence").cloned())
+    };
+    assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("fact", s("fact:r")), ("confidence", 600.into())]), Status::Completed);
+    assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("fact", s("fact:r")), ("confidence", 200.into())]), Status::Completed);
+    assert_eq!(conf(&mut t), Some(Value::Int(600)), "the same source corroborating lower changes nothing");
+    assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("fact", s("fact:r")), ("confidence", 200.into()), ("mode", s("revise"))]), Status::Completed);
+    assert_eq!(conf(&mut t), Some(Value::Int(200)), "a revision sets it");
+    assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("fact", s("fact:r")), ("confidence", 200.into()), ("mode", s("guess"))]), Status::Rejected);
+}

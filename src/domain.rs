@@ -26,6 +26,7 @@ pub const DOMAIN_COMMANDS: &[&str] = &[
     "core:create_commitment",
     "core:transition_commitment",
     "core:settle_commitment",
+    "core:define_fact",
     "core:assert_fact",
     "core:update_fact",
     "core:set_belief",
@@ -139,6 +140,7 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
         "core:create_commitment" => &["debtor", "creditor", "resource"],
         "core:transition_commitment" => &["commitment", "to"],
         "core:settle_commitment" => &["commitment", "from_account", "to_account"],
+        "core:define_fact" => &["predicate"],
         "core:assert_fact" => &["subject", "predicate"],
         "core:update_fact" => &["fact"],
         "core:set_belief" => &["holder", "fact"],
@@ -166,9 +168,30 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
             if !(0..=1000).contains(&c) {
                 return Err(bad("confidence must be within 0..1000"));
             }
+            if !matches!(s_opt(p, "mode")?.as_deref(), None | Some("corroborate") | Some("revise")) {
+                return Err(bad("mode must be corroborate or revise"));
+            }
         }
         "core:set_dimension" => {
             i_req(p, "value")?;
+        }
+        "core:define_fact" => {
+            if !matches!(s_opt(p, "cardinality")?.as_deref(), None | Some("one") | Some("many")) {
+                return Err(bad("cardinality must be one or many"));
+            }
+            if !matches!(s_opt(p, "kind")?.as_deref(), None | Some("current") | Some("historical")) {
+                return Err(bad("kind must be current or historical"));
+            }
+        }
+        "core:assert_fact" => {
+            if !matches!(s_opt(p, "kind")?.as_deref(), None | Some("current") | Some("historical")) {
+                return Err(bad("kind must be current or historical"));
+            }
+            if let (Some(a), Some(b)) = (i_opt(p, "valid_from")?, i_opt(p, "valid_until")?) {
+                if b < a {
+                    return Err(bad("valid_until must not be before valid_from"));
+                }
+            }
         }
         _ => {}
     }
@@ -679,14 +702,81 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             out.push(ev("commitment.fulfilled", vec![id.clone()], Value::map([("id", id.as_str().into())])));
             Ok(out)
         }
+        "core:define_fact" => {
+            // Spec 13.1: a fact definition states its cardinality and whether it records current or historical state.
+            let predicate = s_of(p, "predicate")?;
+            let id = format!("fact_definition:{predicate}");
+            if s.rec("fact_definitions", &id).is_some() {
+                return Err(duplicate(format!("{id} already exists")));
+            }
+            let cardinality = s_opt(p, "cardinality")?.unwrap_or_else(|| "many".into());
+            let kind = s_opt(p, "kind")?.unwrap_or_else(|| "current".into());
+            s.put_new("fact_definitions", &id, "fact_definition", vec![("predicate", predicate.as_str().into()), ("cardinality", cardinality.as_str().into()), ("kind", kind.as_str().into())]);
+            Ok(vec![ev("fact.defined", vec![id.clone()], Value::map([("id", id.as_str().into()), ("predicate", predicate.as_str().into())]))])
+        }
         "core:assert_fact" => {
+            let (subject, predicate) = (s_of(p, "subject")?, s_of(p, "predicate")?);
+            let def = s.rec("fact_definitions", &format!("fact_definition:{predicate}")).cloned();
+            let def_kind = def.as_ref().map(|d| field_str(d, "kind").to_string());
+            let kind = match (s_opt(p, "kind")?, def_kind) {
+                (Some(k), Some(d)) if k != d => return Err(precondition(format!("{predicate} facts are {d}, not {k}"))),
+                (Some(k), _) => k,
+                (None, Some(d)) => d,
+                (None, None) => "current".into(),
+            };
+            let corrects = s_opt(p, "corrects")?;
+            if let Some(c) = &corrects {
+                let old = need(s, "facts", c)?;
+                if field_str(old, "subject") != subject || field_str(old, "predicate") != predicate {
+                    return Err(precondition(format!("{c} is not a fact about {subject} {predicate}")));
+                }
+            }
+            // A current fact with cardinality one has one live value per subject; a correction replaces it.
+            if kind == "current" && def.as_ref().map(|d| field_str(d, "cardinality")) == Some("one") {
+                let live = s.recs("facts").find(|(fid, f)| {
+                    field_str(f, "subject") == subject
+                        && field_str(f, "predicate") == predicate
+                        && field_str(f, "kind") != "historical"
+                        && f.get("superseded_by").map_or(true, |x| matches!(x, Value::Null))
+                        && corrects.as_deref() != Some(fid.as_str())
+                });
+                if let Some((fid, _)) = live {
+                    return Err(duplicate(format!("{subject} already has a current {predicate} fact ({fid}); update it instead")));
+                }
+            }
             let id = new_id(s, "fact", "facts", s_opt(p, "id")?)?;
-            s.put_new("facts", &id, "fact", vec![("subject", s_of(p, "subject")?.into()), ("predicate", s_of(p, "predicate")?.into()), ("value", p.get("value").cloned().unwrap_or(Value::Unknown))]);
-            Ok(vec![ev("fact.asserted", vec![id.clone()], Value::map([("id", id.as_str().into())]))])
+            let opt_int = |k: &str| -> Result<Value> { Ok(i_opt(p, k)?.map_or(Value::Null, Value::from)) };
+            s.put_new(
+                "facts",
+                &id,
+                "fact",
+                vec![
+                    ("subject", subject.as_str().into()),
+                    ("predicate", predicate.as_str().into()),
+                    ("value", p.get("value").cloned().unwrap_or(Value::Unknown)),
+                    ("kind", kind.as_str().into()),
+                    ("valid_from", opt_int("valid_from")?),
+                    ("valid_until", opt_int("valid_until")?),
+                    ("source_event", s_opt(p, "source_event")?.map_or(Value::Null, Value::from)),
+                    ("corrects", corrects.as_deref().map_or(Value::Null, Value::from)),
+                    ("superseded_by", Value::Null),
+                    ("asserted_tick", tick.into()),
+                ],
+            );
+            let mut out = Vec::new();
+            if let Some(c) = &corrects {
+                // The corrected record stays as it was; only the link to its correction is added (spec 20).
+                s.update("facts", c, vec![("superseded_by", id.as_str().into())]);
+                out.push(ev("fact.corrected", vec![c.clone(), id.clone()], Value::map([("fact", c.as_str().into()), ("correction", id.as_str().into())])));
+            }
+            out.insert(0, ev("fact.asserted", vec![id.clone()], Value::map([("id", id.as_str().into()), ("kind", kind.as_str().into())])));
+            Ok(out)
         }
         "core:update_fact" => {
             let id = s_of(p, "fact")?;
-            need(s, "facts", &id)?;
+            if field_str(need(s, "facts", &id)?, "kind") == "historical" {
+                return Err(transition_err(format!("{id} records historical state and cannot change; assert a correction that names it in corrects")));
+            }
             let val = p.get("value").cloned().unwrap_or(Value::Unknown);
             s.update("facts", &id, vec![("value", val.clone())]);
             Ok(vec![ev("fact.updated", vec![id.clone()], Value::map([("id", id.as_str().into()), ("value", val)]))])
@@ -729,6 +819,10 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             if !(0..=1000).contains(&conf) {
                 return Err(bad("confidence must be within 0..1000"));
             }
+            // Spec 13.3: a channel's reliability grades what arrives. Deterministic: the confidence delivered is the
+            // confidence sent, scaled by the channel's reliability (0..=1000).
+            let reliability = ch.get("reliability").and_then(Value::as_int).unwrap_or(1000).clamp(0, 1000);
+            let conf = conf * reliability / 1000;
             let delay = ch.get("delay").and_then(Value::as_int).unwrap_or(1);
             let source = s_opt(p, "source")?.unwrap_or_else(|| sender.clone());
             let delivery_tick = tick + delay;
@@ -764,8 +858,13 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             if let Some(b) = s.rec("beliefs", &id) {
                 let mut sources: Vec<Value> = b.get("sources").and_then(Value::as_list).unwrap_or(&[]).to_vec();
                 let old = b.get("confidence").and_then(Value::as_int).unwrap_or(0);
-                // repeated delivery from one source is not corroboration
-                let new = if sources.iter().any(|x| x.as_str() == Some(&source)) {
+                // `mode: revise` sets the holder's confidence outright (decay, a correction, a reconciliation rule:
+                // spec 13, 271); the default `corroborate` combines it with what the holder already believes.
+                // Repeated delivery from one source is not corroboration.
+                let known_source = sources.iter().any(|x| x.as_str() == Some(&source));
+                let new = if s_opt(p, "mode")?.as_deref() == Some("revise") {
+                    conf
+                } else if known_source {
                     old.max(conf)
                 } else {
                     sources.push(source.as_str().into());
