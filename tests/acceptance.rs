@@ -244,6 +244,12 @@ fn at13_and_at14_unobserved_facts_and_information_channels() {
     assert!(w.state().rec("beliefs", "belief:person:2:fact:harvest").is_none());
     w.advance_to(w.tick() + 2, None).unwrap();
     assert_eq!(w.state().rec("beliefs", "belief:person:2:fact:harvest").unwrap().get("confidence"), Some(&Value::Int(600)));
+    // The delivery says what arrived: who learned it, the fact, what it is about and how strongly it was carried.
+    let d = &w.events().iter().find(|e| e.event_type == "information.delivered").unwrap().payload;
+    assert_eq!(d.get("recipient"), Some(&s("person:2")));
+    assert_eq!(d.get("fact"), Some(&s("fact:harvest")));
+    assert_eq!(d.get("subject"), Some(&s("place:s1")));
+    assert_eq!(d.get("confidence"), Some(&Value::Int(600)));
 
     // AT-14: Duplicate transmission from same source does not corroborate
     run(&mut w, "tx2", "core:transmit_information", Value::map([("channel", s("channel:courier")), ("sender", s("person:1")), ("recipient", s("person:2")), ("fact", s("fact:harvest")), ("confidence", 600.into())]));

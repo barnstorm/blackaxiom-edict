@@ -177,7 +177,7 @@ pub const SOCIETY_EVENTS: &[EventSpec] = &[
     EventSpec { event_type: "individual.created", summary: "Individual created", fields: &[("id", "value")] },
     EventSpec { event_type: "individual.deactivated", summary: "Individual deactivated", fields: &[("id", "value")] },
     EventSpec { event_type: "individual.departed", summary: "Individual departed", fields: &[("individual", "value"), ("place", "value")] },
-    EventSpec { event_type: "information.delivered", summary: "Information delivered", fields: &[("id", "value"), ("channel", "value")] },
+    EventSpec { event_type: "information.delivered", summary: "Information delivered", fields: &[("id", "value"), ("channel", "value"), ("recipient", "value"), ("fact", "value"), ("subject", "value"), ("confidence", "value")] },
     EventSpec { event_type: "information.failed", summary: "Information failed", fields: &[("id", "value"), ("channel", "value")] },
     EventSpec { event_type: "information.transmitted", summary: "Information transmitted", fields: &[("id", "value"), ("delivery_tick", "value")] },
     EventSpec { event_type: "institution.created", summary: "Institution created", fields: &[("id", "value")] },

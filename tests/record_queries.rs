@@ -155,3 +155,25 @@ fn conditionals_extremes_and_identifiers_compose() {
     assert!(Expr::parse(&json::parse(r#"{"op":"if","args":[true,1]}"#).unwrap()).is_err(), "if takes three arguments");
     let _ = &mut st;
 }
+
+#[test]
+fn lists_maps_and_missing_values_can_be_read() {
+    let mut w = World::create(WorldConfig::new("lists", 1), Content::new()).unwrap();
+    w.step().unwrap();
+    let mut st = w.state().clone();
+    let ev = nexus::Event {
+        event_id: "e".into(), source: "t".into(), sequence: 1, tick: 1, event_type: "example:x".into(), actor_id: None,
+        subject_ids: vec![], cause_event_ids: vec![], correlation_id: None, visibility: "public".into(), schema_version: 1,
+        payload: json::parse(r#"{"hanged": ["individual:a", "individual:b"], "hold": {"district:q": 0}, "armed": ["district:q"]}"#).unwrap(),
+    };
+    let mut e = |j: &str| Expr::parse(&json::parse(j).unwrap()).unwrap().eval(&mut st, Some(&ev)).unwrap();
+    assert_eq!(e(r#"{"op": "len", "args": [{"event_field": "hanged"}]}"#), Value::Int(2));
+    assert_eq!(e(r#"{"event_field": "hanged.1"}"#), Value::from("individual:b"));
+    assert_eq!(e(r#"{"event_field": "hanged.2"}"#), Value::Unknown, "past the end is unknown");
+    assert_eq!(e(r#"{"op": "contains", "args": [{"event_field": "armed"}, "district:q"]}"#), Value::Bool(true));
+    assert_eq!(e(r#"{"op": "contains", "args": [{"event_field": "hold"}, "district:x"]}"#), Value::Bool(false));
+    assert_eq!(e(r#"{"op": "coalesce", "args": [{"event_field": "hold.district:x"}, 3]}"#), Value::Int(3), "a missing key falls back");
+    assert_eq!(e(r#"{"op": "coalesce", "args": [{"event_field": "hold.district:q"}, 3]}"#), Value::Int(0), "a present 0 is kept");
+    assert_eq!(e(r#"{"op": "mod", "args": [-1, 24]}"#), Value::Int(23), "Euclidean remainder");
+}
+

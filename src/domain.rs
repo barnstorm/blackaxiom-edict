@@ -1179,10 +1179,20 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
             payload: Value::map([("id", bid.as_str().into())]),
             visibility: format!("belief:{recipient}"),
         });
+        // What arrived, so a host can say it without reading the delivery record: who learned it, the fact, what the
+        // fact is about, and how strongly the message carried it.
+        let subject = s.rec("facts", &fact).map(|f| field_str(f, "subject").to_string()).unwrap_or_default();
         out.push(ev(
             "information.delivered",
-            vec![id.clone(), recipient, fact],
-            Value::map([("id", id.as_str().into()), ("channel", channel.as_str().into())]),
+            vec![id.clone(), recipient.clone(), fact.clone()],
+            Value::map([
+                ("id", id.as_str().into()),
+                ("channel", channel.as_str().into()),
+                ("recipient", recipient.as_str().into()),
+                ("fact", fact.as_str().into()),
+                ("subject", subject.as_str().into()),
+                ("confidence", conf.into()),
+            ]),
         ));
     }
     out

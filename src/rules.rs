@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `{"attr": {"entity": e, "key": "k"}}`; `{"balance": {"account": e, "resource": "r"}}`;
 /// `{"rand": {"stream": "s", "bound": 10}}`; `{"map": {"k": e}}`;
 /// `{"op": "lt", "args": [e, ...]}`.
-/// `event_field` reads payload keys; event metadata uses `$type`, `$tick`, `$event_id`, `$actor_id`, `$subjects`.
+/// `event_field` reads payload keys (a dotted path; a numeric segment indexes a list); event metadata uses `$type`, `$tick`, `$event_id`, `$actor_id`, `$subjects`.
 ///
 /// Record references and bounded collection queries over domain records (spec 16.1):
 /// - `{"record": {"collection": "offices", "id": e, "field": "holder"}}` reads one field (a dotted path);
@@ -96,7 +96,10 @@ fn field_at<'a>(rec: &'a Value, path: &[String]) -> Option<&'a Value> {
 
 /// Operators. Besides Boolean, comparison and arithmetic: `if` (condition, then, else; an unknown condition gives
 /// unknown), `min` and `max` over integers, and `concat`, which joins text and integers into one identifier.
-pub const OPS: [&str; 17] = ["and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge", "add", "sub", "mul", "div", "if", "min", "max", "concat"];
+/// Operators. Besides logic, comparison and arithmetic: `if` (3 args); `min`, `max`, `concat` (1 or more);
+/// `len` (the size of a list, map or text); `contains` (a list holds a value, a map has a key, text has a piece);
+/// `coalesce` (the first argument that is neither unknown nor null, else null); `mod` (Euclidean remainder).
+pub const OPS: [&str; 21] = ["and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge", "add", "sub", "mul", "div", "if", "min", "max", "concat", "len", "contains", "coalesce", "mod"];
 
 impl Expr {
     pub fn parse(v: &Value) -> Result<Expr> {
@@ -115,9 +118,9 @@ impl Expr {
             let args = m.get("args").and_then(Value::as_list).ok_or_else(|| bad("args must be a list"))?;
             let args = args.iter().map(Expr::parse).collect::<Result<Vec<_>>>()?;
             let arity_ok = match op {
-                "not" => args.len() == 1,
+                "not" | "len" => args.len() == 1,
                 "if" => args.len() == 3,
-                "and" | "or" | "min" | "max" | "concat" => !args.is_empty(),
+                "and" | "or" | "min" | "max" | "concat" | "coalesce" => !args.is_empty(),
                 _ => args.len() == 2,
             };
             if !arity_ok {
@@ -194,7 +197,11 @@ impl Expr {
                 };
                 let mut cur = head;
                 for seg in &path[1..] {
-                    cur = cur.get(seg).cloned().unwrap_or(Value::Unknown);
+                    cur = match &cur {
+                        // A list is indexed by position (`hanged.0`); past the end reads as unknown.
+                        Value::List(l) => seg.parse::<usize>().ok().and_then(|i| l.get(i)).cloned().unwrap_or(Value::Unknown),
+                        _ => cur.get(seg).cloned().unwrap_or(Value::Unknown),
+                    };
                 }
                 Ok(cur)
             }
@@ -315,6 +322,33 @@ fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<V
             }
             Ok(best.expect("at least one argument").into())
         }
+        "len" => match args[0].eval(st, ev)? {
+            Value::List(l) => Ok(Value::Int(l.len() as i64)),
+            Value::Map(m) => Ok(Value::Int(m.len() as i64)),
+            Value::Str(x) => Ok(Value::Int(x.chars().count() as i64)),
+            Value::Unknown => Ok(Value::Unknown),
+            _ => Err(precondition("len takes a list, a map or text")),
+        },
+        "contains" => {
+            let (a, b) = (args[0].eval(st, ev)?, args[1].eval(st, ev)?);
+            match (&a, &b) {
+                (Value::Unknown, _) | (_, Value::Unknown) => Ok(Value::Unknown),
+                (Value::List(l), x) => Ok(l.contains(x).into()),
+                (Value::Map(m), Value::Str(k)) => Ok(m.contains_key(k).into()),
+                (Value::Str(t), Value::Str(x)) => Ok(t.contains(x.as_str()).into()),
+                (Value::Null, _) => Ok(false.into()),
+                _ => Err(precondition("contains takes a list and a value, a map and a key, or two texts")),
+            }
+        }
+        "coalesce" => {
+            for a in args {
+                match a.eval(st, ev)? {
+                    Value::Unknown | Value::Null => continue,
+                    v => return Ok(v),
+                }
+            }
+            Ok(Value::Null)
+        }
         "concat" => {
             let mut out = String::new();
             for a in args {
@@ -348,6 +382,12 @@ fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<V
                                 return Err(precondition("division by zero"));
                             }
                             x.checked_div(y).ok_or_else(overflow)?.into()
+                        }
+                        "mod" => {
+                            if y == 0 {
+                                return Err(precondition("division by zero"));
+                            }
+                            x.checked_rem_euclid(y).ok_or_else(overflow)?.into()
                         }
                         _ => unreachable!("operator validated at parse"),
                     })
