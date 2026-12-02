@@ -5,21 +5,21 @@
 Deterministic, headless authoritative world simulation engine. Depends only on `blackaxiom-nexus` (`../blackaxiom-nexus`).
 
 ```
-cargo test                                   # 44 tests (base AT-01..AT-28 + Addendum 01 ED-AT-01..ED-AT-34)
+cargo test                                   # 105 tests (base AT-01..AT-28, Addendum 01 ED-AT-01..ED-AT-34, contract, vocabulary, causes, appointments)
 cargo build --release                        # builds rlib + cdylib (include/edict_sdk.h)
 cargo run --release --bin edict -- scenario --ticks 30
 cargo run --release --bin edict -- batch --from 1 --to 5
 cargo run --release --bin edict -- bench 1000
 ```
 
-Rule expressions read event payload keys via `event_field`; metadata uses `$type`, `$tick`, `$event_id`, `$actor_id`, `$subjects`. They read generic entities (`attr`), balances (`balance`) and domain records: `record` (one field of an individual, office, fact, commitment and so on), `dimension` (a directional relationship dimension; an absent edge reads as its initial value), `belief` (a holder's confidence; no belief reads as unknown) and the bounded queries `count` and `first` (records whose fields match, with a required `limit`). A rule can therefore adjust a relationship by an amount rather than only overwrite it.
+Rule expressions read event payload keys via `event_field`; metadata uses `$type`, `$tick`, `$event_id`, `$actor_id`, `$subjects`. They read generic entities (`attr`), balances (`balance`) and domain records: `record` (one field of an individual, office, fact, commitment and so on), `dimension` (a directional relationship dimension; an absent edge reads as its initial value), `belief` (a holder's confidence; no belief reads as unknown) and the bounded queries `count` and `first` (records whose fields match, with a required `limit`). A rule can therefore adjust a relationship by an amount rather than only overwrite it, and mirror a change onto the reverse edge (below).
 
 Facts follow spec 13.1: `core:define_fact` gives a predicate its cardinality (`one` or `many`) and kind (`current` or `historical`); `core:assert_fact` records a validity interval (`valid_from`, `valid_until`) and a `source_event`. A historical fact never changes: `core:update_fact` refuses it, and a correction is a new fact that names the old one in `corrects` (the old one keeps its value and gains `superseded_by`).
 
 ## Implemented (full specification coverage)
 
 - **Core, Time, Determinism, Persistence (§6–7, §17–18, §20, §23)**: 10-phase tick pipeline (`Phase` 1–10), phase-aware scheduled work (`schedule_work`), seeded SplitMix64 RNG streams, causal event journal with filtered queries (`EventFilter`, `query_events`), checkpoints with SHA-256 checksums, v1→v2 migration (`tests/fixtures/checkpoint_v1.json`), deterministic replay, full state/RNG/module rollback on tick failure, and `branch_clone`.
-- **Social, Geographic, Economic & Knowledge Model (§8–13, §19)**: Individuals (create, availability, relocate, deactivate, archive), places with capacity and least-cost routing, institutions, memberships, offices with automatic appointment policies (`fill_vacancies`), scoped authority grants with revocation and validity windows (deny overrides), institutional decisions (majority, weighted, consensus, delegated, external), rich resource definitions (`ResourceDef` with account capacity & debt rules), commitments with settlement/expiry, facts (`assert_fact`, `update_fact`), delayed information channels (`create_channel`, `transmit_information`, Phase 5 delivery) and holder-scoped beliefs without duplicate-source corroboration, external tasks with atomic reservations, idempotent resolution, cancellation, and expiry (`read_pending_tasks`), and directional relationship dimensions with decay.
+- **Social, Geographic, Economic & Knowledge Model (§8–13, §19)**: Individuals (create, availability, relocate, deactivate, archive), places with capacity and least-cost routing, institutions, memberships, offices with an appointment procedure applied at the decision phase (`fill_vacancies`: a fixed-order default, or a question the host or a decision provider answers), appointments that record the event that authorised them, scoped authority grants with revocation and validity windows (deny overrides), institutional decisions (majority, weighted, consensus, delegated, external), rich resource definitions (`ResourceDef` with account capacity & debt rules), commitments with settlement/expiry, facts (`assert_fact`, `update_fact`), delayed information channels (`create_channel`, `transmit_information`, Phase 5 delivery) and holder-scoped beliefs without duplicate-source corroboration, external tasks with atomic reservations, idempotent resolution, cancellation, and expiry (`read_pending_tasks`), and directional relationship dimensions whose every change (command, intent, rule, decay) is committed with its earlier value, the change applied and its cause.
 - **Goals, Actions, Decision Hook & Rules (§14–16)**: Declarative goal evaluation (completion & deadline expiry), declarative action catalog (`ActionDef`) with candidate scoring/budgets, Phase-6 `DecisionHook` + Phase-7 stable-order concurrent intent arbitration, and rules supporting event, scheduled, state-transition, and host triggers with per-tick limits, deduplication, and cooldowns.
 - **Extension Modules (§5.1, §24.2)**: Executable modules (`edict::module`), dependency-ordered loader rejecting missing dependencies, cycles, and duplicates; manifest-restricted effects; module state persisted in checkpoints (`module_state`).
 - **Projections, Reports, Invariants & CLI (§21, §25, §27–29)**: Revision-bound paginated queries (`query_paged`, `StaleCursor`), observer-scoped projections (`entity_status`, `institution_structure`, `local_resources`, `commitments`, `active_goals`, `scheduled_work`, `pending_tasks`, `changes_since`), read-only reports (`generate_reports`), non-authoritative decision traces (`DecisionTrace`), full invariant verification (`check_invariants`), headless `edict` CLI (`validate|scenario|batch|inspect|history|compare|invariants|reports|bench`), and the `exchange_network` reference scenario.
@@ -111,6 +111,51 @@ it at once.
 **What was said.** `information.transmitted` carries the channel, sender, recipient and fact. `information.delivered`
 carries the recipient, the fact with its subject, predicate and value, the sender, whose word it is (`source`) and
 the confidence the channel carried. A host or an actor can act on what arrived without reading the fact records.
+
+## Causes, and who made a change
+
+Spec 11.2 step 6 ("Record the cause and actual applied change") and spec 20, for every change and not only relationships:
+
+- Any command or intent may name the committed event that caused it in a `cause_event_id` parameter (the intent
+  field of spec 15.1; `nexus::Intent` has no field of its own, so it travels in the parameters, like
+  `require_authority`). Every event the command commits then carries it in `cause_event_ids`. A cause that is
+  not an event of this world, or not committed yet, is refused at submission (`UNKNOWN_REFERENCE`); nothing is
+  guessed. A rule's events name the event that triggered them, as before.
+- `relationship.dimension_changed` carries `from`, `to`, `dimension`, `previous` (the initial value
+  for an edge that did not exist), `value`, `change` (what was applied after clamping to the bounds) and
+  `reason`: `command`, `intent`, `rule`, `module` or `decay`.
+- Decay is applied in the periodic phase with one event per edge it changes.
+- A reciprocal change happens only through an explicit rule (spec 11.2, AT-09). One is written with the operators that
+  exist: on `relationship.dimension_changed`, where `dimension` is the one to mirror and `reason` is not `rule`,
+  set the reverse edge to its value plus `change`. It does not mirror its own work. No operator was added.
+
+## Filling an office by its institution's procedure
+
+Spec 10.3 and 10.5, built as a message with a fixed-order default (AGENTS.md rule 3; decision D5). The vote procedures of
+`core:institution_decide` are frozen (D4) and are not extended.
+
+- `core:create_office` takes an optional `appointment_procedure`. Without it the institution's charter
+  `appointment_procedure` applies (spec 10.1); without that, `auto_appoint` means `automatic`; without
+  that the office has no procedure and only a command fills it, as before. (The office's own `appointment` field is
+  unchanged: the id of its current appointment record.)
+- At the next decision phase each vacant office's procedure is applied, caused by the event that made it vacant
+  (`office.created` or `office.vacated`). `automatic` is the default: the first eligible candidate in identifier
+  order (an active member with the required capabilities), exactly as before.
+- Any other procedure is a question put to the host or a decision provider: an external task of kind
+  `office_appointment` whose `request` holds the office, the institution, the procedure and the `candidates` in
+  that fixed order. It is put once per vacancy, is read with the `pending_tasks` query (filter: `task_kind`), and
+  is answered with the existing `core:resolve_external_task`: the result's `individual` is appointed if a
+  candidate now (else `PRECONDITION_FAILED` and the question stays open); a result naming nobody declines and the
+  office stays vacant; `core:cancel_external_task` closes it; `core:appoint` by hand closes it too. A decision
+  provider at phase 6 reads it through the contract and answers with a `core:resolve_external_task` intent, resolved
+  in the same tick (`tests/appointments.rs`).
+- A vote is one way the host answers: record it with `core:institution_decide`, then resolve the question naming the
+  `institution.decided` event in `cause_event_id`. Likewise `core:vacate_office` on the strength of a decision.
+- An appointment record carries `appointment_procedure` and `authorised_by` (the event that authorised it: the
+  answer's or command's cause, or the vacation for the default); `office.filled` carries `appointment_procedure` and
+  its `cause_event_ids`. With no candidate the office stays vacant and nothing is asked (AT-11).
+- Not built here, by the owner's ruling: quorum, tie resolution, abstention, decision expiry and unavailable-member
+  handling inside the vote procedures (D4); consent, term and maximum occupants of an office (not in the row).
 
 ## The shared vocabulary
 

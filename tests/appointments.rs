@@ -151,7 +151,16 @@ fn a_vacancy_is_put_to_the_institutions_procedure_as_a_question_with_candidates_
     assert_eq!(t.last("task.created").cause_event_ids, vec![created.event_id.clone()], "the question is caused by the event that made the office vacant");
     let listed = t.w.query(&Value::map([("kind", s("pending_tasks"))]), &Observer::unrestricted("host")).unwrap().items;
     assert!(listed.iter().any(|x| x.get("id") == q.get("id")), "the host reads it with the other pending tasks");
-    // Asked once per vacancy.
+    // Asked once per vacancy, across a checkpoint too: the question and the vacancy are committed state.
+    let cfg = WorldConfig::new("appointments", 3);
+    let restored = World::restore(cfg, t.w.content().clone(), &t.w.export_checkpoint()).unwrap();
+    let mut w = restored;
+    for _ in 0..3 {
+        w.step().unwrap();
+    }
+    assert_eq!(w.state().recs("external_tasks").filter(|(_, x)| x.get("kind") == Some(&s("office_appointment"))).count(), 1);
+    assert_eq!(w.state().rec("offices", &office).unwrap().get("holder"), Some(&Value::Null));
+    w.check_invariants().unwrap();
     t.w.step().unwrap();
     t.w.step().unwrap();
     assert_eq!(t.questions(&office).len(), 1);
