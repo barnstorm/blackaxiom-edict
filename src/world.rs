@@ -69,6 +69,9 @@ pub struct AutonomousIntent {
     pub due_tick: Tick,
 }
 
+/// The holder of an actor's decision scope when nobody else is registered: EDICT's reference module (spec 14.3).
+pub const REFERENCE_DECISION_MODULE: &str = "edict:reference";
+
 /// Phase-6 decision-module hook (NEXUS §11 B1/B2, EDICT §14.3).
 ///
 /// 'view' is the committed state at this phase as a read-only nexus::Provider (PhaseView), seen through
@@ -1349,6 +1352,13 @@ impl World {
         }
         let mut intents = Vec::new();
         for actor in actors_with_goals {
+            // ED-A020 (addendum 01): when another decision authority holds the actor's scope, the reference module
+            // stands down for that actor only; the registered authority decides through the hook.
+            if let Some(lease) = self.decision_leases.current(&actor) {
+                if lease.active && lease.holder != REFERENCE_DECISION_MODULE {
+                    continue;
+                }
+            }
             let caps: Vec<String> = self
                 .state
                 .rec("individuals", &actor)
