@@ -5,7 +5,7 @@
 Deterministic, headless authoritative world simulation engine. Depends only on `blackaxiom-nexus` (`../blackaxiom-nexus`).
 
 ```
-cargo test                                   # 105 tests (base AT-01..AT-28, Addendum 01 ED-AT-01..ED-AT-34, contract, vocabulary, causes, appointments)
+cargo test                                   # 113 tests (base AT-01..AT-28, Addendum 01 ED-AT-01..ED-AT-34, contract, vocabulary, causes, appointments, initial records)
 cargo build --release                        # builds rlib + cdylib (include/edict_sdk.h)
 cargo run --release --bin edict -- scenario --ticks 30
 cargo run --release --bin edict -- batch --from 1 --to 5
@@ -157,6 +157,55 @@ Spec 10.3 and 10.5, built as a message with a fixed-order default (AGENTS.md rul
 - Not built here, by the owner's ruling: quorum, tie resolution, abstention, decision expiry and unavailable-member
   handling inside the vote procedures (D4); consent, term and maximum occupants of an office (not in the row).
 
+## The initial state as data
+
+A world package says what exists and what is true at the start one of two ways, and both come to the same world
+(spec 21: `create_world` takes "configuration, seed, initial records"; AGENTS.md rule 1: the package is not a list
+of commands for one engine). `tests/initial_records.rs`; `edict::initial`.
+
+- `setup`: the ordered commands the engine runs at tick 1, which every package had before. Still accepted, unchanged.
+- `initial_records`: the records themselves by collection, each saying what it is. No command is named and nothing
+  is ordered across the collections, so a host that fills the world slot with its own code reads the same records:
+
+```json
+"initial_records": {
+  "entities":     [{"id": "store:a", "type": "example:store", "attrs": {"example:open": true}}],
+  "individuals":  [{"id": "person:keeper", "display_name": "Keeper", "place": "place:yard", "capabilities": ["example:carry"]}],
+  "accounts":     [{"id": "account:store:a", "owner": "store:a", "balances": {"example:grain": 12}}],
+  "facts":        [{"id": "fact:1", "subject": "store:a", "predicate": "example:inspected", "value": true}],
+  "commitments":  [{"id": "commitment:1", "debtor": "person:keeper", "creditor": "person:hand",
+                    "resource": "example:grain", "quantity": 1, "status": "accepted"}]
+}
+```
+
+- The collections are spec 7's where it has them (`entities`, `places`, `place_links`, `institutions`, `offices`,
+  `appointments`, `memberships`, `relationships`, `accounts`, `facts`, `beliefs`, `goals`, `commitments`,
+  `external_tasks`), spec 8's `individuals`, and the engine's own for the rest: `dimensions` and
+  `relationship_dimensions` (11.1), `fact_definitions` (13.1), `channels` (13.3), `authority_grants` (10.4),
+  `offers`, `holds`. `edict::INITIAL_COLLECTIONS` lists them with the command each lowers to.
+- An entry's fields are its command's parameters (`edict::schema`), so a record names a shared symbol exactly
+  where the command does. Two fields say more than a command does: an account's `balances` (one `core:produce`
+  per resource; 0 is left out) and a commitment's `status` (a transition after it is proposed; `fulfilled` is
+  history and is refused).
+- EDICT lowers the section to the commands a setup list would hold (`WorldPackage::commands()`: the records,
+  then `setup`): one collection at a time, in an order that keeps what depends on something after it (an account
+  after its owner, an appointment after its membership, a belief after its fact), each record as
+  `initial:<collection>:<key>` under the issuer `host:initial_records`. They run at tick 1 through the same
+  validation as any command, so the state hash and the events are those of the setup list an author would write
+  (`the_same_world_declared_as_data_and_as_commands_has_the_same_hash_and_events`). With ids of its own, a setup
+  list makes the same records and the same history, but for the ids the receipts and the correlations name.
+- Either section may be left out when it holds nothing. An empty `initial_records` is left out of the document
+  and of the hashed body, so a package written before it existed keeps its `package_hash` and loads as before
+  (`a_setup_only_package_keeps_its_package_hash` pins two).
+- At load (`WorldPackage::from_value`) an unknown collection, a field the record does not have, a missing
+  identifying field, a malformed parameter, a duplicate id, a command id that `setup` reuses, or a society record
+  in a world whose profile does not activate it (`MISSING_CAPABILITY`) is refused with the entry's place,
+  `initial_records/<collection>/<key>`. A record that names something that does not exist (a place, an owner)
+  is well shaped and loads; the world refuses it when it is brought about, naming the command, as for `setup`.
+- What the data form does not say stays in `setup`: a content action done at the start (it has an actor), an
+  event emitted before the first tick, a change made to a record after it was created, work scheduled for a later
+  tick. A goal's `condition` is kept as written and not parsed at load, as for `setup`.
+
 ## The shared vocabulary
 
 The world, the actors, the narrative and the game use one name for one thing (NEXUS specification 15; authoring
@@ -169,8 +218,8 @@ loads with no vocabulary at all.
   `witnessed`, and the default `unit`. It is built from `schema::CORE_COMMANDS`, `schema::SOCIETY_COMMANDS`,
   `schema::CORE_EVENTS` and `schema::SOCIETY_EVENTS`. `to_file` on it gives a plain JSON symbol file.
 - `WorldPackage::references()` lists every use of a shared name in a package as `(kind, name, at)`, where `at` is
-  `<section>/<definition id>`: `rules/example:reorder`, `setup/setup:004`. `Content::references()` does the same
-  for the content alone.
+  `<section>/<definition id>`: `rules/example:reorder`, `initial_records/accounts/account:store:a`,
+  `setup/setup:004`. `Content::references()` does the same for the content alone.
 - `WorldPackage::from_value_with_vocabulary(value, &vocabulary)` loads a package only if every name it uses is in
   the vocabulary. `WorldPackage::check_vocabulary(&vocabulary)` checks one already loaded. Both fail with
   `UNKNOWN_REFERENCE`; the error's details hold `unresolved`, a list of `{kind, id, at}`. The vocabulary is taken
@@ -190,6 +239,7 @@ loads with no vocabulary at all.
 | `authority_scope` | `scope` of `core:grant_authority` |
 | `observer_policy` | `visibility` of `core:emit` |
 
-A name is collected where it is written out. An argument that is computed (`{"event_field": "resource"}`) names
-nothing that can be read from the package. Identifiers of single records and names private to the engine (rules,
+The same parameter in an initial record names the same kind, at `initial_records/<collection>/<key>`, and an
+account's `balances` name resources (`tests/initial_records.rs`). A name is collected where it is written out. An
+argument that is computed (`{"event_field": "resource"}`) names nothing that can be read from the package. Identifiers of single records and names private to the engine (rules,
 projections, end-of-tick conditions, report templates, goals) are not shared names.
