@@ -2204,6 +2204,55 @@ impl nexus::Advance for World {
     }
 }
 
+
+/// Reservations at the authoritative owner (NEXUS §13, `reservation.acquire`). `owner` names the account; the
+/// receipt's operation id is the reservation id; the hold is recorded under that id so release can find it, and a
+/// release must come from the lease epoch that acquired it (fencing).
+impl nexus::ReservationProvider for World {
+    fn acquire_reservation(&mut self, req: nexus::Reservation) -> Result<Receipt> {
+        let intent = Intent {
+            operation_id: req.reservation_id.clone(),
+            issuer_id: "reservation".into(),
+            actor_ref: Some(req.owner.clone()),
+            action_type: "core:reserve".into(),
+            schema_version: 1,
+            effective_tick: None,
+            expected_revision: None,
+            execution_epoch: Some(req.lease_epoch),
+            parameters: Value::map([("account", req.owner.as_str().into()), ("resource", req.resource.as_str().into()), ("quantity", req.quantity.into())]),
+        };
+        let r = self.submit_command(&intent)?;
+        if r.status != Status::Rejected {
+            self.state.records.entry("reservations".to_string()).or_default().insert(req.reservation_id.clone(), req.to_value());
+        }
+        Ok(r)
+    }
+
+    fn release_reservation(&mut self, reservation_id: &str, lease_epoch: u64) -> Result<Receipt> {
+        let rec = self.state.rec("reservations", reservation_id).cloned().ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown reservation {reservation_id}")))?;
+        let req = nexus::Reservation::from_value(&rec)?;
+        if req.lease_epoch != lease_epoch {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("reservation {reservation_id} was acquired under lease epoch {}; a release under epoch {} is refused", req.lease_epoch, lease_epoch)));
+        }
+        let intent = Intent {
+            operation_id: format!("{reservation_id}:release"),
+            issuer_id: "reservation".into(),
+            actor_ref: Some(req.owner.clone()),
+            action_type: "core:release".into(),
+            schema_version: 1,
+            effective_tick: None,
+            expected_revision: None,
+            execution_epoch: Some(lease_epoch),
+            parameters: Value::map([("account", req.owner.as_str().into()), ("resource", req.resource.as_str().into()), ("quantity", req.quantity.into())]),
+        };
+        let r = self.submit_command(&intent)?;
+        if let Some(recs) = self.state.records.get_mut("reservations") {
+            recs.remove(reservation_id);
+        }
+        Ok(r)
+    }
+}
+
 impl nexus::Checkpoint for World {
     fn state_hash(&self) -> String {
         World::state_hash(self)

@@ -202,3 +202,21 @@ fn ed_a020_the_reference_module_stands_down_for_an_actor_whose_scope_another_aut
     assert_eq!(w.validate_decision_epoch("person:1", "animus:1", lease.epoch).unwrap_err().code, nexus::ErrorCode::NotAuthorised);
 }
 
+#[test]
+fn reservations_go_to_the_authoritative_owner_and_release_is_fenced() {
+    use nexus::ReservationProvider;
+    let mut w = world();
+    let available = |w: &World| w.query_at(None, &q(&[("kind", "balance"), ("account", "acct:1"), ("resource", "example:food")]), &Observer::unrestricted("t")).unwrap().items[0].get("available").and_then(Value::as_int).unwrap();
+    let req = nexus::Reservation { reservation_id: "resv:1".into(), intent_id: "intent.x".into(), owner: "acct:1".into(), resource: "example:food".into(), quantity: 2, expiry_tick: None, lease_epoch: 3 };
+    let r = w.acquire_reservation(req).unwrap();
+    assert_eq!(r.status, nexus::Status::Queued);
+    w.step().unwrap();
+    assert_eq!(available(&w), 3, "two of five held");
+    assert_eq!(w.release_reservation("resv:1", 2).unwrap_err().code, ErrorCode::NotAuthorised, "a release from another lease epoch is refused");
+    assert_eq!(available(&w), 3, "and the hold stands");
+    assert_eq!(w.release_reservation("resv:1", 3).unwrap().status, nexus::Status::Queued);
+    w.step().unwrap();
+    assert_eq!(available(&w), 5, "released by the epoch that acquired it");
+    assert_eq!(w.release_reservation("resv:1", 3).unwrap_err().code, ErrorCode::UnknownReference, "a reservation is released once");
+}
+
