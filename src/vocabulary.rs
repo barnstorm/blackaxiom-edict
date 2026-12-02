@@ -16,6 +16,7 @@
 //! collections and their fields) are not shared names and are not listed.
 
 use crate::domain::{BELIEF_POLICY_PREFIX, INDIVIDUAL_TYPE};
+use crate::initial::{key_of, InitialRecords, INITIAL_COLLECTIONS};
 use crate::ops::EMIT;
 use crate::package::WorldPackage;
 use crate::rules::{Content, Effect, Expr, RuleTrigger, DEFAULT_UNIT};
@@ -251,21 +252,43 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// The names in the parameters of `command` at `at`: a literal in a parameter that holds names, and the
+    /// names inside an expression parameter (a goal's condition is kept as written and evaluated later).
+    fn command_parameters(&mut self, command: &str, params: &Value, at: &str) {
+        let Some(spec) = schema::command(command) else { return };
+        for (param, v) in params.as_map().into_iter().flatten() {
+            if let Some(symbol) = schema::param_symbol(command, param) {
+                self.literal(symbol, v, at);
+            }
+            if spec.params.iter().any(|p| p.name == param && p.kind == "expression") {
+                if let Ok(e) = Expr::parse(v) {
+                    self.expr(&e, at);
+                }
+            }
+        }
+    }
+
     fn setup(&mut self, commands: &[Intent]) {
         for i in commands {
             let at = format!("setup/{}", i.operation_id);
             self.name(SymbolKind::Action, &i.action_type, &at);
             // A setup command may name a content action; its parameters are then those of the action's command.
             let command = self.content.actions.iter().find(|a| a.id == i.action_type).map_or(i.action_type.as_str(), |a| a.command.as_str());
-            let Some(spec) = schema::command(command) else { continue };
-            for (param, v) in i.parameters.as_map().into_iter().flatten() {
-                if let Some(symbol) = schema::param_symbol(command, param) {
-                    self.literal(symbol, v, &at);
-                }
-                // A goal's condition is kept as written and evaluated later as an expression.
-                if spec.params.iter().any(|p| p.name == param && p.kind == "expression") {
-                    if let Ok(e) = Expr::parse(v) {
-                        self.expr(&e, &at);
+            self.command_parameters(command, &i.parameters, &at);
+        }
+    }
+
+    /// The names in the initial records, at `initial_records/<collection>/<key>`. A record uses its command's
+    /// parameter names, so it names what the command names; an account's `balances` name their resources.
+    fn initial(&mut self, initial: &InitialRecords) {
+        for c in INITIAL_COLLECTIONS {
+            for entry in initial.entries(c.collection) {
+                let key = key_of(c, entry).expect("an entry is checked when it is added");
+                let at = format!("initial_records/{}/{}", c.collection, key);
+                self.command_parameters(c.command, entry, &at);
+                if let Some(b) = entry.get("balances").and_then(Value::as_map) {
+                    for resource in b.keys() {
+                        self.name(SymbolKind::Resource, resource, &at);
                     }
                 }
             }
@@ -286,11 +309,13 @@ impl Content {
 
 impl WorldPackage {
     /// Every use of a shared name in the package: those of its content ([`Content::references`]), then those of
-    /// its setup commands, at `setup/<operation id>`. A name used several times in one definition is listed once
-    /// for it. See the module documentation for what is and is not a shared name.
+    /// its initial records, at `initial_records/<collection>/<key>`, then those of its setup commands, at
+    /// `setup/<operation id>`. A name used several times in one definition or record is listed once for it.
+    /// See the module documentation for what is and is not a shared name.
     pub fn references(&self) -> Vec<Reference> {
         let mut c = Collector::new(&self.content);
         c.content();
+        c.initial(&self.initial);
         c.setup(&self.setup);
         c.out
     }

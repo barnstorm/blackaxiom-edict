@@ -1,10 +1,14 @@
-//! Portable world package: world configuration, content, and setup commands in one loadable document.
+//! Portable world package: world configuration, content, the initial records and setup commands in one loadable
+//! document.
 //!
-//! A package is everything a host needs to bring a world to its initial state without an authoring
-//! application: `World::create` configuration, the `Content` manifest, and the ordered setup commands that
-//! are executed at tick 1. Loading goes through the same validation as the incremental engine interfaces.
+//! A package is everything a host needs to bring a world to its initial state without an authoring application:
+//! `World::create` configuration, the `Content` manifest, and the initial state in either or both of two forms:
+//! `initial_records`, which say what exists and what is true (see [`crate::initial`]), and the ordered `setup`
+//! commands, which are executed at tick 1 after the records. Both come to the same world. Loading goes through
+//! the same validation as the incremental engine interfaces.
 
 use crate::ext::DomainProfile;
+use crate::initial::InitialRecords;
 use crate::rules::Content;
 use crate::state::bad;
 use crate::world::{World, WorldConfig};
@@ -23,7 +27,10 @@ pub struct WorldPackage {
     pub seed: u64,
     pub profile: DomainProfile,
     pub content: Content,
-    /// Commands submitted before the first tick and executed at tick 1, in order.
+    /// What exists and what is true at the start, by record collection. Lowered to commands at tick 1, before
+    /// `setup` ([`WorldPackage::commands`]). Empty in every package written before it existed.
+    pub initial: InitialRecords,
+    /// Commands submitted before the first tick and executed at tick 1, after the initial records, in order.
     pub setup: Vec<Intent>,
 }
 
@@ -41,6 +48,7 @@ impl WorldPackage {
             seed,
             profile,
             content: Content::new(),
+            initial: InitialRecords::new(),
             setup: Vec::new(),
         })
     }
@@ -68,6 +76,10 @@ impl WorldPackage {
         );
         m.insert("content".into(), self.content.manifest());
         m.insert("content_hash".into(), self.content.manifest_hash().into());
+        // Left out when empty, so a package written before the section existed keeps its hash.
+        if !self.initial.is_empty() {
+            m.insert("initial_records".into(), self.initial.to_value());
+        }
         m.insert("setup".into(), Value::List(self.setup.iter().map(Intent::to_value).collect()));
         m
     }
@@ -96,8 +108,17 @@ impl WorldPackage {
         let seed = u64::try_from(req_int(world, "seed")?).map_err(|_| bad("seed must be non-negative"))?;
         let mut p = WorldPackage::new(&req_str(v, "package_id")?, &req_str(v, "version")?, &req_str(world, "world_id")?, seed, profile)?;
         p.content = Content::from_manifest(req(v, "content")?)?;
-        for i in req(v, "setup")?.as_list().ok_or_else(|| bad("setup must be a list of commands"))? {
+        p.initial = InitialRecords::from_value(v.get("initial_records").unwrap_or(&Value::Map(BTreeMap::new())))?;
+        p.initial.check_profile(&profile)?;
+        // Either section may be left out when it holds nothing.
+        let empty = Value::List(Vec::new());
+        let setup = v.get("setup").unwrap_or(&empty);
+        for i in setup.as_list().ok_or_else(|| bad("setup must be a list of commands"))? {
             p.setup.push(Intent::from_value(i)?);
+        }
+        let record_ids = p.initial.operation_ids();
+        if let Some(c) = p.setup.iter().find(|c| record_ids.contains(&c.operation_id)) {
+            return Err(bad(&format!("setup command {} reuses the id of an initial record", c.operation_id)));
         }
         if let Some(h) = v.get("content_hash") {
             if h.as_str() != Some(p.content.manifest_hash().as_str()) {
@@ -112,20 +133,29 @@ impl WorldPackage {
         Ok(p)
     }
 
-    /// Creates the world and executes the setup commands at tick 1. Any rejected or failed setup command is
-    /// an error that names the command, so a package either reaches its declared initial state or does not load.
+    /// The commands that bring a world to its initial state, in the order they run: those the initial records
+    /// lower to ([`InitialRecords::commands`]), then `setup`. A host that fills the world slot itself reads the
+    /// records; one that uses EDICT runs these.
+    pub fn commands(&self) -> Vec<Intent> {
+        self.initial.commands().into_iter().chain(self.setup.iter().cloned()).collect()
+    }
+
+    /// Creates the world and executes the initial records and the setup commands at tick 1
+    /// ([`WorldPackage::commands`]). Any rejected or failed command is an error that names the command, so a
+    /// package either reaches its declared initial state or does not load.
     pub fn instantiate(&self, diagnostics: bool) -> Result<World> {
         let mut cfg = self.config();
         cfg.diagnostics_enabled = diagnostics;
         let mut w = World::create(cfg, self.content.clone())?;
-        for c in &self.setup {
+        let commands = self.commands();
+        for c in &commands {
             let r = w.submit_command(c)?;
             if r.status == Status::Rejected {
                 return Err(setup_error(c, r.code, &r.message));
             }
         }
         w.step()?;
-        for c in &self.setup {
+        for c in &commands {
             let r = w.command_status(&c.operation_id)?;
             if r.status != Status::Completed {
                 return Err(setup_error(c, r.code, &r.message));

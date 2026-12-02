@@ -4,6 +4,7 @@ pub mod abi;
 pub mod diagnostics;
 pub mod domain;
 pub mod ext;
+pub mod initial;
 pub mod scenario;
 pub mod schema;
 pub mod module;
@@ -20,6 +21,7 @@ pub use ext::{
     DomainProfile, LightweightModel, PendingOp, PendingOrder, PrecedenceGroup, ProcedureWindow,
     ProposedEvent,
 };
+pub use initial::{InitialCollection, InitialRecords, INITIAL_COLLECTIONS, INITIAL_ISSUER};
 pub use package::WorldPackage;
 pub use rules::{ActionDef, Content, ReportDef, Expr, ResourceDef, Rule, RuleTrigger};
 pub use state::Phase;
