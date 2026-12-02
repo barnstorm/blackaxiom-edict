@@ -352,7 +352,7 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         command: "core:set_dimension",
-        summary: "Set one dimension of the relationship from one individual to another",
+        summary: "Set one dimension of the relationship from one individual to another (clamped to its bounds; the event records the earlier value and the change applied)",
         params: &[req("from", "individual"), req("to", "individual"), req("dimension", "dimension"), req("value", "integer")],
         emits: &["relationship.dimension_changed"],
     },
@@ -489,7 +489,11 @@ pub const SOCIETY_EVENTS: &[EventSpec] = &[
     EventSpec { event_type: "office.vacated", summary: "Office vacated", fields: &[("office", "value"), ("former_holder", "value"), ("reason", "value")] },
     EventSpec { event_type: "place.created", summary: "Place created", fields: &[("id", "value")] },
     EventSpec { event_type: "place.linked", summary: "Place linked", fields: &[("from", "value"), ("to", "value"), ("cost", "value")] },
-    EventSpec { event_type: "relationship.dimension_changed", summary: "Relationship dimension changed", fields: &[("dimension", "value"), ("value", "value")] },
+    EventSpec {
+        event_type: "relationship.dimension_changed",
+        summary: "A directional relationship dimension changed: by whom (reason), from what (previous) to what (value), and the change applied after clamping",
+        fields: &[("from", "individual"), ("to", "individual"), ("dimension", "dimension"), ("previous", "integer"), ("value", "integer"), ("change", "integer"), ("reason", "string")],
+    },
     EventSpec { event_type: "task.accepted", summary: "Task accepted", fields: &[("id", "value")] },
     EventSpec { event_type: "task.cancelled", summary: "Task cancelled", fields: &[("id", "value")] },
     EventSpec { event_type: "offer.opened", summary: "A place offers work (or offers it again)", fields: &[("offer", "value"), ("place", "value"), ("action", "value"), ("capacity", "integer"), ("remaining", "integer"), ("available", "bool")] },

@@ -11,6 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The entity type of the entity behind every individual.
 pub const INDIVIDUAL_TYPE: &str = "individual";
 
+/// Who made a change, as a change's event records in its `reason` (spec 11.2 step 6, 12.2): a host command,
+/// an actor's intent, a rule reacting to an event, a module, or periodic decay.
+pub const REASON_COMMAND: &str = "command";
+pub const REASON_INTENT: &str = "intent";
+pub const REASON_RULE: &str = "rule";
+pub const REASON_MODULE: &str = "module";
+pub const REASON_DECAY: &str = "decay";
+
 /// Observer policies that let one holder read its own beliefs begin with this; the rest is the holder.
 pub const BELIEF_POLICY_PREFIX: &str = "belief:";
 
@@ -489,8 +497,9 @@ fn clamp(v: i64, lo: i64, hi: i64) -> i64 {
     v.max(lo).min(hi)
 }
 
-/// Applies a domain command.
-pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) -> Result<Vec<Pending>> {
+/// Applies a domain command on behalf of `reason` (see the `REASON_*` constants): the events of the
+/// changes it makes say who made them.
+pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, reason: &str) -> Result<Vec<Pending>> {
     check(cmd, p)?;
     let tick = s.tick;
     if cmd != "core:place_hold" && cmd != "core:release_hold" {
@@ -713,7 +722,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             let mut out = Vec::new();
             if field_str(&r, "status") != "inactive" {
                 if p.get("deactivate").and_then(Value::as_bool) == Some(true) {
-                    out.extend(apply(s, resources, "core:deactivate_individual", &Value::map([("individual", id.as_str().into())]))?);
+                    out.extend(apply(s, resources, "core:deactivate_individual", &Value::map([("individual", id.as_str().into())]), reason)?);
                 } else {
                     return Err(transition_err(format!("{id} must be inactive before it is archived")));
                 }
@@ -1138,16 +1147,19 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value) 
             let (from, to, dim) = (s_of(p, "from")?, s_of(p, "to")?, s_of(p, "dimension")?);
             let d = need(s, "dimensions", &format!("dimension:{dim}"))?;
             let (lo, hi) = (d.get("min").and_then(Value::as_int).unwrap_or(-1000), d.get("max").and_then(Value::as_int).unwrap_or(1000));
-            let value = clamp(i_req(p, "value")?, lo, hi);
             active_individual(s, &from)?;
             active_individual(s, &to)?;
-            let id = format!("dim:{dim}:{from}>{to}");
+            // Spec 11.2 steps 5-6: clamp, then record the cause and the change actually applied. An absent edge
+            // reads as the dimension's initial value; the edge is created only now that an input requires one.
+            let previous = s.rec("relationship_dimensions", &id_of(&from, &to, &dim)).and_then(|r| r.get("value")).and_then(Value::as_int).unwrap_or_else(|| d.get("initial").and_then(Value::as_int).unwrap_or(0));
+            let value = clamp(i_req(p, "value")?, lo, hi);
+            let id = id_of(&from, &to, &dim);
             if s.rec("relationship_dimensions", &id).is_some() {
                 s.update("relationship_dimensions", &id, vec![("value", value.into())]);
             } else {
                 s.put_new("relationship_dimensions", &id, "relationship_dimension", vec![("from", from.as_str().into()), ("to", to.as_str().into()), ("dimension", dim.as_str().into()), ("value", value.into())]);
             }
-            Ok(vec![ev("relationship.dimension_changed", vec![from.clone(), to.clone()], Value::map([("dimension", dim.as_str().into()), ("value", value.into())]))])
+            Ok(vec![dimension_changed(&from, &to, &dim, previous, value, reason)])
         }
         "core:set_goal" => {
             let (ind, name) = (s_of(p, "individual")?, s_of(p, "name")?);
@@ -1511,23 +1523,50 @@ pub fn fill_vacancies(s: &mut State) -> Vec<Pending> {
     out
 }
 
-/// Applies relationship-dimension decay toward the initial value; run in the maintenance phase.
+/// The record id of one directional dimension edge.
+fn id_of(from: &str, to: &str, dim: &str) -> String {
+    format!("dim:{dim}:{from}>{to}")
+}
+
+/// The event of one change to a directional dimension (spec 11.2 step 6): the direction, the dimension, the value
+/// before and after, the change actually applied after clamping, and who made it.
+fn dimension_changed(from: &str, to: &str, dim: &str, previous: i64, value: i64, reason: &str) -> Pending {
+    ev(
+        "relationship.dimension_changed",
+        vec![from.to_string(), to.to_string()],
+        Value::map([
+            ("from", from.into()),
+            ("to", to.into()),
+            ("dimension", dim.into()),
+            ("previous", previous.into()),
+            ("value", value.into()),
+            ("change", (value - previous).into()),
+            ("reason", reason.into()),
+        ]),
+    )
+}
+
+/// Applies relationship-dimension decay toward the initial value, each change with its event; run in the
+/// maintenance phase (spec 11.2: "Apply decay at configured intervals", step 6).
 pub fn decay(s: &mut State) -> Vec<Pending> {
-    let mut changes: Vec<(String, i64)> = Vec::new();
+    let mut changes: Vec<(String, String, String, String, i64, i64)> = Vec::new();
     for (id, r) in s.recs("relationship_dimensions") {
-        let Some(d) = s.rec("dimensions", &format!("dimension:{}", field_str(r, "dimension"))) else { continue };
+        let dim = field_str(r, "dimension").to_string();
+        let Some(d) = s.rec("dimensions", &format!("dimension:{dim}")) else { continue };
         let rate = d.get("decay").and_then(Value::as_int).unwrap_or(0);
         let initial = d.get("initial").and_then(Value::as_int).unwrap_or(0);
         let v = r.get("value").and_then(Value::as_int).unwrap_or(initial);
         if rate > 0 && v != initial {
             let step = rate.min((v - initial).abs());
-            changes.push((id.clone(), if v > initial { v - step } else { v + step }));
+            changes.push((id.clone(), field_str(r, "from").to_string(), field_str(r, "to").to_string(), dim, v, if v > initial { v - step } else { v + step }));
         }
     }
-    for (id, v) in changes {
+    let mut out = Vec::new();
+    for (id, from, to, dim, previous, v) in changes {
         s.update("relationship_dimensions", &id, vec![("value", v.into())]);
+        out.push(dimension_changed(&from, &to, &dim, previous, v, REASON_DECAY));
     }
-    Vec::new()
+    out
 }
 
 /// Phase 6: evaluates active goals for deadline expiry and condition completion (spec 14.1).

@@ -234,12 +234,26 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, op: &Op) -> Result<Vec
     apply_with_defs(s, resources, &BTreeMap::new(), op)
 }
 
-/// Applies one operation with optional rich resource definitions (capacity, debt rules; spec 12.1).
+/// Applies one operation with optional rich resource definitions (capacity, debt rules; spec 12.1). The change
+/// is recorded as made by a command; [`apply_from`] says who else makes it.
 pub fn apply_with_defs(
     s: &mut State,
     resources: &BTreeSet<String>,
     defs: &BTreeMap<String, crate::rules::ResourceDef>,
     op: &Op,
+) -> Result<Vec<Pending>> {
+    apply_from(s, resources, defs, op, crate::domain::REASON_COMMAND)
+}
+
+/// Applies one operation on behalf of `reason`, the change's cause as its events record it (spec 11.2 step 6,
+/// 12.2): a command, an actor's intent, a rule or a module ([`crate::domain::REASON_COMMAND`] and its siblings).
+/// Each operation validates fully before mutating, so a failure leaves the state untouched.
+pub fn apply_from(
+    s: &mut State,
+    resources: &BTreeSet<String>,
+    defs: &BTreeMap<String, crate::rules::ResourceDef>,
+    op: &Op,
+    reason: &str,
 ) -> Result<Vec<Pending>> {
     let tick = s.tick;
     match op {
@@ -476,7 +490,7 @@ pub fn apply_with_defs(
                 Value::map([("id", id.as_str().into()), ("kind", r.kind.as_str().into()), ("reason", "unrelate".into())]),
             )])
         }
-        Op::Domain { command, params } => crate::domain::apply(s, resources, command, params),
+        Op::Domain { command, params } => crate::domain::apply(s, resources, command, params, reason),
         Op::Emit { event_type, payload, subjects, visibility } => Ok(vec![Pending {
             event_type: event_type.clone(),
             subjects: subjects.clone(),

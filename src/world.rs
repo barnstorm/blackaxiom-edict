@@ -722,6 +722,7 @@ impl World {
             }
             Op::parse(&intent.action_type, &intent.parameters)?;
         }
+        self.causes_of(&intent.parameters)?;
         let tick = intent.effective_tick.unwrap_or(self.state.tick + 1);
         if tick <= self.state.tick {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("effective tick {tick} has passed (world at {})", self.state.tick)));
@@ -953,19 +954,24 @@ impl World {
                 ("action_id", ai.action_id.as_str().into()),
                 ("parameters", ai.parameters.clone()),
             ]));
+            // The intent's cause (spec 15.1): an intent naming an event that is not committed is rejected like any
+            // other invalid intent, with a receipt.
+            let causes = self.causes_of(&ai.parameters);
             let outcome = if self.state.receipts.contains_key(&ai.intent_id) {
                 Err(NexusError::new(ErrorCode::DuplicateConflict, format!("intent id {} was already used", ai.intent_id)))
             } else if domain::explicitly_denied(&self.state, &ai.actor_id, &ai.action_id) {
                 Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is denied {}", ai.actor_id, ai.action_id)))
+            } else if let Err(e) = &causes {
+                Err(e.clone())
             } else if let Some(act) = self.content.actions.iter().find(|a| a.id == ai.action_id).cloned() {
                 // Spec 14.2-14.3: an intent may name a content action definition. Its eligibility and precondition
                 // are checked against authoritative state now, after every earlier intent this tick, so an intent
                 // whose conditions an earlier one removed is rejected.
                 self.content_action_ops(&act, &ai)
-                    .and_then(|ops| self.transact(&ops, &[], Some(ai.intent_id.clone()), Some(ai.actor_id.clone())))
+                    .and_then(|ops| self.transact(&ops, causes.as_deref().unwrap(), Some(ai.intent_id.clone()), Some(ai.actor_id.clone()), domain::REASON_INTENT))
             } else {
                 Op::parse(&ai.action_id, &ai.parameters)
-                    .and_then(|op| self.transact(&[op], &[], Some(ai.intent_id.clone()), Some(ai.actor_id.clone())))
+                    .and_then(|op| self.transact(&[op], causes.as_deref().unwrap(), Some(ai.intent_id.clone()), Some(ai.actor_id.clone()), domain::REASON_INTENT))
             };
             if !matches!(&outcome, Err(e) if e.code == ErrorCode::Internal || e.code == ErrorCode::DuplicateConflict) {
                 let mut receipt = Receipt::new(&ai.intent_id, Status::Completed);
@@ -1044,7 +1050,7 @@ impl World {
             Ok(())
         };
         let action = self.content.actions.iter().find(|a| a.id == intent.action_type).cloned();
-        let outcome = match action {
+        let outcome = self.causes_of(&intent.parameters).and_then(|causes| match action {
             // A content action from the host: resolved like an actor's intent (precondition against the state as it
             // stands, then the command and the action's effects in one transaction), acting as `actor_ref` or the
             // issuer. Capabilities are not checked: the host is the authority for its own reports.
@@ -1061,12 +1067,12 @@ impl World {
                 act.required_capabilities.clear();
                 auth_check
                     .and_then(|_| self.content_action_ops(&act, &ai))
-                    .and_then(|ops| self.transact(&ops, &[], Some(intent.operation_id.clone()), Some(ai.actor_id.clone())))
+                    .and_then(|ops| self.transact(&ops, &causes, Some(intent.operation_id.clone()), Some(ai.actor_id.clone()), domain::REASON_COMMAND))
             }
             None => auth_check
                 .and_then(|_| Op::parse(&intent.action_type, &intent.parameters))
-                .and_then(|op| self.transact(&[op], &[], Some(intent.operation_id.clone()), intent.actor_ref.clone())),
-        };
+                .and_then(|op| self.transact(&[op], &causes, Some(intent.operation_id.clone()), intent.actor_ref.clone(), domain::REASON_COMMAND)),
+        });
         let mut receipt = Receipt::new(&intent.operation_id, Status::Completed);
         let events = match outcome {
             Ok(events) => {
@@ -1086,14 +1092,38 @@ impl World {
         Ok(events)
     }
 
-    fn transact(&mut self, ops: &[Op], causes: &[String], corr: Option<String>, actor: Option<String>) -> Result<Vec<Event>> {
+    /// The events a command or an intent names as its cause, from its `cause_event_id` parameter (the intent
+    /// field of spec 15.1, carried in the parameters because `nexus::Intent` has no field of its own). It must
+    /// name an event this world has already committed (spec 20: no forward cause references), so a command admitted
+    /// now cannot be invalidated by a later tick. A command that names none has no cause.
+    fn causes_of(&self, params: &Value) -> Result<Vec<String>> {
+        match params.get("cause_event_id") {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Str(c)) => {
+                let n = c.strip_prefix("event:").and_then(|x| x.parse::<u64>().ok());
+                match n {
+                    Some(n) if n >= 1 && n < self.state.next_event_seq => Ok(vec![c.clone()]),
+                    Some(_) => Err(NexusError::new(
+                        ErrorCode::UnknownReference,
+                        format!("cause {c} is not committed yet; the world is at event:{}", self.state.next_event_seq - 1),
+                    )),
+                    None => Err(bad(&format!("cause_event_id must be an event id such as event:12, not {c:?}"))),
+                }
+            }
+            Some(_) => Err(bad("cause_event_id must be an event id string")),
+        }
+    }
+
+    /// Applies `ops` as one transaction on behalf of `reason` (who makes the change; see
+    /// `domain::REASON_*`), every event they commit caused by `causes`, grouped by `corr` and made by `actor`.
+    fn transact(&mut self, ops: &[Op], causes: &[String], corr: Option<String>, actor: Option<String>, reason: &str) -> Result<Vec<Event>> {
         // Only multi-step commands can fail after mutating, so only they pay for a state backup.
         let needs_backup = ops.len() > 1
             || ops.iter().any(|o| matches!(o, Op::Domain { command, .. } if domain::MULTI_STEP.contains(&command.as_str())));
         let backup = needs_backup.then(|| self.state.clone());
         let mut pend = Vec::new();
         for op in ops {
-            match ops::apply_with_defs(&mut self.state, &self.content.resources, &self.content.resource_defs, op) {
+            match ops::apply_from(&mut self.state, &self.content.resources, &self.content.resource_defs, op, reason) {
                 Ok(p) => pend.extend(p),
                 Err(e) => {
                     if let Some(b) = backup {
@@ -1205,7 +1235,7 @@ impl World {
             .iter()
             .map(|f| f.instantiate(&mut self.state, ev))
             .collect::<Result<Vec<Op>>>()
-            .and_then(|ops| self.transact(&ops, causes, ev.correlation_id.clone(), None));
+            .and_then(|ops| self.transact(&ops, causes, ev.correlation_id.clone(), None, domain::REASON_RULE));
         match applied {
             Ok(events) => {
                 self.trace_rule(&rule.id, ev, "fired", "", &events);
@@ -2047,7 +2077,7 @@ impl World {
                 if !man.operations.is_empty() && !man.operations.contains(&fx.command) {
                     failed = Some(NexusError::new(ErrorCode::NotAuthorised, format!("module {} may not run {}", man.id, fx.command)));
                 } else {
-                    let r = Op::parse(&fx.command, &fx.params).and_then(|op| self.transact(&[op], causes, corr.clone(), None));
+                    let r = Op::parse(&fx.command, &fx.params).and_then(|op| self.transact(&[op], causes, corr.clone(), None, domain::REASON_MODULE));
                     match r {
                         Ok(ev) => out.extend(ev),
                         Err(e) if e.code == ErrorCode::Internal => {
