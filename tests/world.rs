@@ -245,10 +245,10 @@ fn works_as_a_nexus_provider() {
 
     let mut bus = LocalBus::new();
     bus.attach(Box::new(World::create(WorldConfig::new("a", 1), content()).unwrap())).unwrap();
-    bus.attach(Box::new(World::create(WorldConfig::new("b", 1), content()).unwrap())).unwrap();
+    // Two unpartitioned worlds claim the same shared state families, so attaching a second is refused (I-05).
+    assert_eq!(bus.attach(Box::new(World::create(WorldConfig::new("b", 1), content()).unwrap())).unwrap_err().code, ErrorCode::DuplicateConflict);
     assert_eq!(bus.submit("edict:a", &agent(1)).unwrap().status, Status::Queued);
-    assert!(bus.registry.owner_of("edict:a.ledger").is_some());
-    assert_eq!(bus.provider("edict:b").unwrap().get_frontier("w").unwrap().cursor, 0);
+    assert_eq!(bus.registry.owner_of(nexus::ownership::family::RESOURCES), Some("edict:a"));
 }
 
 #[test]

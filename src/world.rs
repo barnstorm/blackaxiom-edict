@@ -1386,6 +1386,9 @@ impl World {
     /// `accounts` (`owner`), `balance` (`account`, `resource`), `relationships` (`from`, `to`, `relation`).
     /// Results are copies. Attributes prefixed `private.` are hidden from non-privileged observers.
     pub fn query(&self, query: &Value, observer: &Observer) -> Result<ProjectionPage> {
+        if let Some(shared) = nexus::SharedQuery::try_from_value(query)? {
+            return self.query_shared(shared, observer);
+        }
         let kind = req_str(query, "kind")?;
         let opt = |k: &str| query.get(k).and_then(Value::as_str);
         let privileged = observer.unrestricted;
@@ -1942,11 +1945,153 @@ fn internal(m: &str) -> NexusError {
     NexusError::new(ErrorCode::Internal, m)
 }
 
+impl World {
+    fn query_shared(&self, sq: nexus::SharedQuery, observer: &Observer) -> Result<ProjectionPage> {
+        const RECORD_COLLECTIONS: &[&str] = &["individuals", "places", "institutions", "offices", "facts", "commitments", "goals"];
+        let rev = self.revision();
+        let authority = self.instance_id();
+        let items = match sq {
+            nexus::SharedQuery::Facts { subject, predicate } => self
+                .state
+                .recs("facts")
+                .filter(|(_, f)| {
+                    f.get("kind").and_then(Value::as_str) != Some("historical")
+                        && f.get("superseded_by").map_or(true, |x| *x == Value::Null)
+                        && subject.as_deref().map_or(true, |s| f.get("subject").and_then(Value::as_str) == Some(s))
+                        && predicate.as_deref().map_or(true, |p| f.get("predicate").and_then(Value::as_str) == Some(p))
+                })
+                .filter_map(|(_, f)| {
+                    let s = f.get("subject").and_then(Value::as_str)?;
+                    let p = f.get("predicate").and_then(Value::as_str)?;
+                    let v = f.get("value").cloned().unwrap_or(Value::Null);
+                    Some(nexus::Fact::new(s, p, v, self.state.tick, &rev, &authority).to_value())
+                })
+                .collect(),
+            nexus::SharedQuery::EntitiesOfType { entity_type } => self
+                .state
+                .entities
+                .values()
+                .filter(|e| e.etype == entity_type)
+                .map(|e| {
+                    let avail = self
+                        .state
+                        .rec("individuals", &e.id)
+                        .and_then(|ind| ind.get("status").and_then(Value::as_str))
+                        .map_or(e.active, |s| s == "active");
+                    Value::map([("id", e.id.as_str().into()), ("entity_type", e.etype.as_str().into()), ("available", avail.into())])
+                })
+                .collect(),
+            nexus::SharedQuery::EntityAvailable { entity_id } => {
+                let avail = if let Some(ind) = self.state.rec("individuals", &entity_id) {
+                    ind.get("status").and_then(Value::as_str) == Some("active")
+                } else {
+                    self.state.entities.get(&entity_id).map_or(false, |e| e.active)
+                };
+                vec![Value::map([("available", avail.into())])]
+            }
+            nexus::SharedQuery::EntityAttr { entity_id, key } => {
+                if key.starts_with("private.") && !observer.unrestricted {
+                    Vec::new()
+                } else if let Some(v) = self.state.entities.get(&entity_id).and_then(|e| e.attrs.get(&key)) {
+                    vec![Value::map([("value", v.clone())])]
+                } else if let Some(v) = RECORD_COLLECTIONS.iter().find_map(|c| self.state.rec(c, &entity_id).and_then(|r| r.get(&key)).cloned()) {
+                    vec![Value::map([("value", v)])]
+                } else {
+                    Vec::new()
+                }
+            }
+            nexus::SharedQuery::Relationship { from, to, dimension } => {
+                let val = self
+                    .state
+                    .rec("relationship_dimensions", &format!("dim:{dimension}:{from}>{to}"))
+                    .and_then(|r| r.get("value"))
+                    .and_then(Value::as_int)
+                    .or_else(|| self.state.rec("dimensions", &format!("dimension:{dimension}")).and_then(|d| d.get("initial")).and_then(Value::as_int));
+                val.map(|v| vec![Value::map([("value", v.into())])]).unwrap_or_default()
+            }
+            nexus::SharedQuery::ObserverKnows { observer_id, predicate } => {
+                if !observer.may_read(&crate::domain::belief_policy(&observer_id)) {
+                    Vec::new()
+                } else {
+                    let knows = self.state.rec("beliefs", &format!("belief:{observer_id}:{predicate}")).is_some();
+                    vec![Value::map([("knows", knows.into())])]
+                }
+            }
+            nexus::SharedQuery::WorldFact { predicate, subject } => {
+                let found = if let Some(subj) = subject.as_deref() {
+                    self.state
+                        .recs("facts")
+                        .find(|(_, f)| {
+                            f.get("subject").and_then(Value::as_str) == Some(subj)
+                                && f.get("predicate").and_then(Value::as_str) == Some(predicate.as_str())
+                                && f.get("kind").and_then(Value::as_str) != Some("historical")
+                                && f.get("superseded_by").map_or(true, |x| *x == Value::Null)
+                        })
+                        .and_then(|(_, f)| f.get("value").cloned())
+                } else if let Some(f) = self.state.rec("facts", &predicate) {
+                    f.get("value").cloned()
+                } else if let Some((subj, pred)) = predicate.rsplit_once('.') {
+                    self.state
+                        .recs("facts")
+                        .find(|(_, f)| {
+                            f.get("subject").and_then(Value::as_str) == Some(subj)
+                                && f.get("predicate").and_then(Value::as_str) == Some(pred)
+                                && f.get("kind").and_then(Value::as_str) != Some("historical")
+                                && f.get("superseded_by").map_or(true, |x| *x == Value::Null)
+                        })
+                        .and_then(|(_, f)| f.get("value").cloned())
+                } else {
+                    None
+                };
+                found.map(|v| vec![Value::map([("value", v)])]).unwrap_or_default()
+            }
+        };
+        Ok(ProjectionPage { frontier: self.frontier(), items })
+    }
+}
+
+impl nexus::Advance for World {
+    fn advance_to(&mut self, target: Tick, budget: usize) -> Result<Frontier> {
+        World::advance_to(self, target, Some(budget as u64))?;
+        Ok(self.frontier())
+    }
+}
+
+impl nexus::Checkpoint for World {
+    fn state_hash(&self) -> String {
+        World::state_hash(self)
+    }
+
+    fn export_checkpoint(&self) -> Result<Value> {
+        Ok(World::export_checkpoint(self))
+    }
+
+    fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
+        let restored = World::restore(self.cfg.clone(), self.content.clone(), checkpoint)?;
+        *self = restored;
+        Ok(())
+    }
+}
+
 impl Provider for World {
     fn describe(&self) -> ServiceDescriptor {
+        use nexus::ownership::family;
         let id = self.instance_id();
         let mut d = ServiceDescriptor::new(&id, "edict", state::ENGINE_VERSION);
-        d.authority_scopes = ["entities", "relationships", "ledger"].iter().map(|s| format!("{id}.{s}")).collect();
+        d.authority_scopes = [
+            family::ENTITIES,
+            family::RESOURCES,
+            family::INSTITUTIONS,
+            family::MEMBERSHIPS,
+            family::OFFICES,
+            family::FACTS,
+            family::HISTORY,
+            family::RELATIONSHIPS,
+            family::CAPABILITIES,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         d.schemas = COMMAND_TYPES.iter().map(|s| s.to_string()).chain([EMIT.to_string()]).collect();
         d.capabilities = [
             cap::STATE_QUERY,
