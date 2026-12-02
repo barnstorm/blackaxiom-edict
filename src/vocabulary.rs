@@ -20,7 +20,7 @@ use crate::ops::EMIT;
 use crate::package::WorldPackage;
 use crate::rules::{Content, Effect, Expr, RuleTrigger, DEFAULT_UNIT};
 use crate::schema::{self, CommandSpec, EventSpec, NameShape};
-use crate::world::{PUBLIC, WITNESSED};
+use crate::world::WITNESSED;
 use nexus::{ErrorCode, Intent, NexusError, Reference, Result, Symbol, SymbolKind, Value, Vocabulary};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,12 +44,26 @@ fn object(pairs: Vec<(&str, Value)>) -> Value {
     Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
+fn field_type(kind: &str) -> nexus::FieldType {
+    match kind {
+        "bool" => nexus::FieldType::Bool,
+        "integer" | "quantity" => nexus::FieldType::Int,
+        "string" | "new_id" => nexus::FieldType::String,
+        "entity" | "individual" | "account" | "relationship" | "record" => nexus::FieldType::Entity,
+        "entity_type" | "resource" | "relationship_kind" | "dimension" | "event_type" | "predicate" | "action" | "authority_scope" => nexus::FieldType::Symbol,
+        "string_list" | "capability_list" | "action_list" | "reservation_list" => nexus::FieldType::List,
+        "map" | "attribute_map" => nexus::FieldType::Map,
+        "value" | "expression" => nexus::FieldType::Any,
+        other => panic!("unmapped EDICT schema kind {other:?}"),
+    }
+}
+
 fn action_symbol(c: &CommandSpec) -> Symbol {
     let parameters = c
         .params
         .iter()
         .map(|p| {
-            let mut entry = vec![("name", p.name.into()), ("type", p.kind.into()), ("required", p.required.into())];
+            let mut entry = vec![("name", p.name.into()), ("type", field_type(p.kind).as_str().into()), ("required", p.required.into())];
             if p.kind == "individual" {
                 entry.push(("entity_type", INDIVIDUAL_TYPE.into()));
             }
@@ -62,7 +76,7 @@ fn action_symbol(c: &CommandSpec) -> Symbol {
 }
 
 fn event_symbol(e: &EventSpec) -> Symbol {
-    let fields = e.fields.iter().map(|(name, kind)| object(vec![("name", (*name).into()), ("type", (*kind).into())])).collect();
+    let fields = e.fields.iter().map(|(name, kind)| object(vec![("name", (*name).into()), ("type", field_type(kind).as_str().into())])).collect();
     builtin(SymbolKind::Event, e.event_type, object(vec![("fields", Value::List(fields))])).with_label(e.summary)
 }
 
@@ -75,7 +89,7 @@ fn builtin(kind: SymbolKind, id: &str, definition: Value) -> Symbol {
 /// - an `action` for each core and society command, with its parameters and the events it can commit;
 /// - an `event` for each event type the engine commits by itself, with its payload fields;
 /// - the `entity_type` of the entity behind an individual;
-/// - the `observer_policy` names `public` and `witnessed`;
+/// - the `observer_policy` name `witnessed` (`public` is owned by NEXUS);
 /// - the `unit` of a resource whose definition names none.
 ///
 /// The engine defines no resource, attribute, relationship, predicate, capability, authority scope, result type,
@@ -90,7 +104,6 @@ pub fn builtin_vocabulary() -> Vocabulary {
         define(event_symbol(e));
     }
     define(builtin(SymbolKind::EntityType, INDIVIDUAL_TYPE, object(vec![])).with_label("An entity that can hold goals, beliefs, resources and relationships"));
-    define(builtin(SymbolKind::ObserverPolicy, PUBLIC, object(vec![])).with_label("Every observer may read it"));
     define(builtin(SymbolKind::ObserverPolicy, WITNESSED, object(vec![])).with_label("Only those present may read it"));
     define(builtin(SymbolKind::Unit, DEFAULT_UNIT, object(vec![])).with_label("The unit of a resource that names none"));
     v

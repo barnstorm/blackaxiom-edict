@@ -45,7 +45,7 @@ fn sorted(mut t: Vec<Triple>) -> Vec<Triple> {
 /// The built-ins and `own`, leaving one name out.
 fn vocabulary_of(own: &[(SymbolKind, &str, Value)], owner: &str, without: Option<(SymbolKind, &str)>) -> Vocabulary {
     let mut v = Vocabulary::new();
-    for sym in builtin_vocabulary().symbols() {
+    for sym in nexus::builtin_vocabulary().symbols().chain(builtin_vocabulary().symbols()) {
         if without != Some((sym.kind, sym.id.as_str())) {
             v.define(sym.clone()).unwrap();
         }
@@ -97,12 +97,12 @@ fn the_built_in_vocabulary_holds_the_catalog_and_nothing_invented() {
         let a = v.get(SymbolKind::Action, action).unwrap();
         a.definition.get("parameters").and_then(Value::as_list).unwrap().iter().find(|p| p.get("name").and_then(Value::as_str) == Some(name)).cloned().unwrap_or(Value::Null)
     };
-    assert_eq!(param("core:transfer", "resource"), def(&[("name", s("resource")), ("type", s("resource")), ("required", true.into())]));
+    assert_eq!(param("core:transfer", "resource"), def(&[("name", s("resource")), ("type", s("symbol")), ("required", true.into())]));
     assert_eq!(param("core:create_entity", "attrs"), def(&[("name", s("attrs")), ("type", s("map")), ("required", false.into())]));
-    assert_eq!(param("core:assert_fact", "predicate"), def(&[("name", s("predicate")), ("type", s("predicate")), ("required", true.into())]));
+    assert_eq!(param("core:assert_fact", "predicate"), def(&[("name", s("predicate")), ("type", s("symbol")), ("required", true.into())]));
     assert_eq!(
         param("core:add_member", "individual"),
-        def(&[("name", s("individual")), ("type", s("individual")), ("required", true.into()), ("entity_type", s("individual"))])
+        def(&[("name", s("individual")), ("type", s("entity")), ("required", true.into()), ("entity_type", s("individual"))])
     );
     let transfer = v.get(SymbolKind::Action, "core:transfer").unwrap();
     assert_eq!(transfer.definition.get("emits"), Some(&Value::List(vec![s("resource.transferred")])));
@@ -134,7 +134,7 @@ fn the_built_in_vocabulary_holds_the_catalog_and_nothing_invented() {
         created.definition.get("fields"),
         Some(&Value::List(vec![
             def(&[("name", s("id")), ("type", s("entity"))]),
-            def(&[("name", s("type")), ("type", s("entity_type"))]),
+            def(&[("name", s("type")), ("type", s("symbol"))]),
             def(&[("name", s("attrs")), ("type", s("map"))]),
         ]))
     );
@@ -142,7 +142,7 @@ fn the_built_in_vocabulary_holds_the_catalog_and_nothing_invented() {
     // The one entity type the engine creates by itself, its two observer policies and its default unit.
     let of = |k: SymbolKind| -> Vec<&str> { v.of_kind(k).map(|x| x.id.as_str()).collect() };
     assert_eq!(of(SymbolKind::EntityType), ["individual"]);
-    assert_eq!(of(SymbolKind::ObserverPolicy), ["public", "witnessed"]);
+    assert_eq!(of(SymbolKind::ObserverPolicy), ["witnessed"]);
     assert_eq!(of(SymbolKind::Unit), ["unit"]);
 
     // The engine defines no resource, predicate, capability or other name: those are content.
