@@ -79,6 +79,84 @@ pub struct AutonomousIntent {
 pub trait DecisionHook {
     fn collect(&mut self, view: &dyn Provider, observer: &Observer, tick: Tick, budget: usize) -> Result<Vec<AutonomousIntent>>;
     fn boxed_clone(&self) -> Box<dyn DecisionHook>;
+    /// Called by the world when the tick in which the hook collected has committed: the collector's provisional
+    /// decision state becomes permanent (NEXUS §11, I-07).
+    fn committed(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called by the world when that tick failed and was rolled back: the collector discards its provisional
+    /// decision state (I-08). Nothing collected in that tick happened.
+    fn failed(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A phase-6 hook driven by any NEXUS decision collector (ANIMUS through its contract, a host callback, an
+/// external decider): the collector reads the phase view through the contract, its intents are resolved in the
+/// same tick, and its provisional state is committed when the tick commits or discarded when it fails.
+pub struct CollectorHook<C: nexus::DecisionCollector> {
+    collector: std::sync::Arc<std::sync::Mutex<C>>,
+    tx: Option<String>,
+    instance: String,
+}
+
+impl<C: nexus::DecisionCollector + 'static> CollectorHook<C> {
+    pub fn new(collector: C, instance: &str) -> Self {
+        CollectorHook { collector: std::sync::Arc::new(std::sync::Mutex::new(collector)), tx: None, instance: instance.to_string() }
+    }
+
+    /// Reads or inspects the collector. A world cloned from this one shares it; a branch installs its own hook.
+    pub fn with_collector(&self, f: impl FnOnce(&mut C)) {
+        if let Ok(mut c) = self.collector.lock() {
+            f(&mut c);
+        }
+    }
+}
+
+impl<C: nexus::DecisionCollector + 'static> DecisionHook for CollectorHook<C> {
+    fn collect(&mut self, view: &dyn Provider, observer: &Observer, tick: Tick, budget: usize) -> Result<Vec<AutonomousIntent>> {
+        let tx = format!("{}:tx:{}", self.instance, tick);
+        self.tx = Some(tx.clone());
+        let mut c = self.collector.lock().map_err(|_| internal("decision collector lock poisoned"))?;
+        let intents = c.collect_decisions(&tx, tick, view, observer, budget)?;
+        drop(c);
+        Ok(intents
+            .into_iter()
+            .map(|i| AutonomousIntent {
+                intent_id: i.operation_id,
+                actor_id: i.actor_ref.unwrap_or_default(),
+                action_id: i.action_type,
+                parameters: i.parameters,
+                priority: 0,
+                due_tick: i.effective_tick.unwrap_or(tick),
+            })
+            .collect())
+    }
+
+    fn committed(&mut self) -> Result<()> {
+        match self.tx.take() {
+            Some(tx) => match self.collector.lock() {
+                Ok(mut c) => c.commit_decisions(&tx),
+                Err(_) => Err(internal("decision collector lock poisoned")),
+            },
+            None => Ok(()),
+        }
+    }
+
+    fn failed(&mut self) -> Result<()> {
+        match self.tx.take() {
+            Some(tx) => match self.collector.lock() {
+                Ok(mut c) => c.abort_decisions(&tx),
+                Err(_) => Err(internal("decision collector lock poisoned")),
+            },
+            None => Ok(()),
+        }
+    }
+
+    fn boxed_clone(&self) -> Box<dyn DecisionHook> {
+        Box::new(CollectorHook { collector: self.collector.clone(), tx: None, instance: self.instance.clone() })
+    }
 }
 
 /// The committed world at the decision phase, as a read-only nexus::Provider. Reads go through the same
@@ -708,8 +786,19 @@ impl World {
     pub fn step(&mut self) -> Result<TickResult> {
         let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len(), self.rule_traces.len());
         match self.step_inner() {
-            Ok(r) => Ok(r),
+            Ok(r) => {
+                if let Some(mut hook) = self.decision_hook.take() {
+                    let res = hook.committed();
+                    self.decision_hook = Some(hook);
+                    res?;
+                }
+                Ok(r)
+            }
             Err(e) => {
+                if let Some(mut hook) = self.decision_hook.take() {
+                    let _ = hook.failed();
+                    self.decision_hook = Some(hook);
+                }
                 self.state = backup.0;
                 self.journal.truncate(backup.1);
                 self.log.truncate(backup.2);
