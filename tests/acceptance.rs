@@ -44,7 +44,7 @@ struct CompetingHook {
 }
 
 impl DecisionHook for CompetingHook {
-    fn collect(&mut self, _view: &edict::state::State, tick: Tick, _budget: usize) -> nexus::Result<Vec<AutonomousIntent>> {
+    fn collect(&mut self, _view: &dyn nexus::Provider, _observer: &nexus::Observer, tick: Tick, _budget: usize) -> nexus::Result<Vec<AutonomousIntent>> {
         if tick == 2 {
             Ok(self.intents.clone())
         } else {

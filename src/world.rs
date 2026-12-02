@@ -69,11 +69,44 @@ pub struct AutonomousIntent {
     pub due_tick: Tick,
 }
 
-/// Phase-6 decision-module hook (NEXUS spec 11 B1/B2, EDICT spec 14.3).
-/// Receives an immutable phase view and returns autonomous intents without mutating committed state.
+/// Phase-6 decision-module hook (NEXUS §11 B1/B2, EDICT §14.3).
+///
+/// 'view' is the committed state at this phase as a read-only nexus::Provider (PhaseView), seen through
+/// 'observer': a decision module uses observer-scoped information (EDICT §14) and may be any host callback,
+/// decision library, ANIMUS agent or external decider (ED-A020), because it reads through the contract and never
+/// through EDICT's own state. It returns autonomous intents; the resolver validates them against authoritative
+/// state. A hook that tries to submit through the view is refused.
 pub trait DecisionHook {
-    fn collect(&mut self, view: &State, tick: Tick, budget: usize) -> Result<Vec<AutonomousIntent>>;
+    fn collect(&mut self, view: &dyn Provider, observer: &Observer, tick: Tick, budget: usize) -> Result<Vec<AutonomousIntent>>;
     fn boxed_clone(&self) -> Box<dyn DecisionHook>;
+}
+
+/// The committed world at the decision phase, as a read-only nexus::Provider. Reads go through the same
+/// observer-scoped queries as any provider; writes are refused.
+pub struct PhaseView<'a>(pub &'a World);
+
+impl Provider for PhaseView<'_> {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new(&self.0.instance_id(), "edict", "phase_view");
+        d.capabilities = [cap::STATE_QUERY, cap::HISTORY_READ].iter().map(|s| s.to_string()).collect();
+        d
+    }
+
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(self.0.frontier())
+    }
+
+    fn query_at(&self, frontier: Option<&Frontier>, query: &Value, observer: &Observer) -> Result<ProjectionPage> {
+        self.0.query_at(frontier, query, observer)
+    }
+
+    fn read_events(&self, after: nexus::Cursor, limit: usize, observer: &Observer) -> Result<EventPage> {
+        World::read_events(self.0, after, limit, observer)
+    }
+
+    fn validate(&self, _intent: &Intent) -> Result<ValidationResult> {
+        Err(NexusError::new(ErrorCode::Unsupported, "a phase view is read-only; return intents for the resolver"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +137,9 @@ pub struct World {
     /// Non-authoritative rule evaluation traces (diagnostics only; never part of the state hash).
     rule_traces: Vec<RuleTrace>,
     decision_hook: Option<Box<dyn DecisionHook>>,
+    /// What the decision module may see at phase 6 (EDICT §14: observer-scoped information). Unrestricted until a
+    /// composition sets the scope of the decision authority it registered (ED-A020).
+    decision_observer: Observer,
     current_phase: u8,
     /// Addendum 01: Active rule instances, decision authority leases, and pending op counter.
     active_rules: Vec<crate::ext::ActiveRule>,
@@ -124,6 +160,7 @@ impl Clone for World {
             traces: self.traces.clone(),
             rule_traces: self.rule_traces.clone(),
             decision_hook: self.decision_hook.as_ref().map(|h| h.boxed_clone()),
+            decision_observer: self.decision_observer.clone(),
             current_phase: self.current_phase,
             active_rules: self.active_rules.clone(),
             decision_leases: self.decision_leases.clone(),
@@ -164,6 +201,7 @@ impl World {
             traces: Vec::new(),
             rule_traces: Vec::new(),
             decision_hook: None,
+            decision_observer: Observer::unrestricted("edict:decision"),
             current_phase: 0,
             active_rules: Vec::new(),
             decision_leases: nexus::LeaseManager::new(),
@@ -383,6 +421,15 @@ impl World {
 
     pub fn set_decision_hook(&mut self, hook: Box<dyn DecisionHook>) {
         self.decision_hook = Some(hook);
+    }
+
+    /// Sets what the decision module may see at phase 6: an observer scoped to the authority registered for it.
+    pub fn set_decision_observer(&mut self, observer: Observer) {
+        self.decision_observer = observer;
+    }
+
+    pub fn decision_observer(&self) -> &Observer {
+        &self.decision_observer
     }
 
     pub fn decision_traces(&self) -> &[DecisionTrace] {
@@ -785,7 +832,7 @@ impl World {
         }
         let mut auto_intents = self.collect_declarative_intents(tick);
         if let Some(mut hook) = self.decision_hook.take() {
-            let res = hook.collect(&self.state, tick, self.cfg.max_candidates_per_decision);
+            let res = hook.collect(&PhaseView(self), &self.decision_observer.clone(), tick, self.cfg.max_candidates_per_decision);
             self.decision_hook = Some(hook);
             auto_intents.extend(res?);
         }
@@ -1809,6 +1856,7 @@ impl World {
             traces: Vec::new(),
             rule_traces: Vec::new(),
             decision_hook: None,
+            decision_observer: Observer::unrestricted("edict:decision"),
             current_phase: 0,
             active_rules: Vec::new(),
             decision_leases: nexus::LeaseManager::new(),
