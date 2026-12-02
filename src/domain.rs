@@ -6,46 +6,7 @@ use crate::state::{bad, unknown, State};
 use nexus::{ErrorCode, NexusError, QualifiedId, Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const DOMAIN_COMMANDS: &[&str] = &[
-    "core:create_individual",
-    "core:set_availability",
-    "core:relocate_individual",
-    "core:deactivate_individual",
-    "core:archive_individual",
-    "core:create_place",
-    "core:link_places",
-    "core:create_institution",
-    "core:add_member",
-    "core:remove_member",
-    "core:create_office",
-    "core:appoint",
-    "core:vacate_office",
-    "core:grant_authority",
-    "core:revoke_authority",
-    "core:institution_decide",
-    "core:create_commitment",
-    "core:transition_commitment",
-    "core:settle_commitment",
-    "core:define_fact",
-    "core:assert_fact",
-    "core:update_fact",
-    "core:set_belief",
-    "core:create_channel",
-    "core:transmit_information",
-    "core:set_dimension",
-    "core:define_dimension",
-    "core:set_goal",
-    "core:create_external_task",
-    "core:accept_external_task",
-    "core:cancel_external_task",
-    "core:resolve_external_task",
-    "core:place_hold",
-    "core:release_hold",
-    "core:offer_work",
-    "core:set_offer",
-    "core:take_offer",
-    "core:leave_offer",
-];
+
 
 /// The entity type of the entity behind every individual.
 pub const INDIVIDUAL_TYPE: &str = "individual";
@@ -72,7 +33,7 @@ pub const MULTI_STEP: &[&str] = &[
 ];
 
 pub fn is_command(t: &str) -> bool {
-    DOMAIN_COMMANDS.contains(&t)
+    crate::schema::SOCIETY_COMMANDS.iter().any(|c| c.command == t)
 }
 
 fn precondition(m: String) -> NexusError {

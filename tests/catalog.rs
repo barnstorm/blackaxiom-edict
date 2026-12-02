@@ -1,7 +1,7 @@
 //! The schema catalog beyond the core commands: signatures of the society commands, the events the engine
 //! commits by itself, and which parameters hold shared names. Each is checked against the engine's behaviour.
 
-use edict::domain::{self, DOMAIN_COMMANDS};
+use edict::domain;
 use edict::ops::{COMMAND_TYPES, EMIT};
 use edict::schema::{self, NameShape};
 use edict::{DomainProfile, World, WorldConfig};
@@ -15,8 +15,8 @@ fn s(x: &str) -> Value {
 #[test]
 fn society_command_signatures_match_the_engine() {
     let listed: BTreeSet<&str> = schema::SOCIETY_COMMANDS.iter().map(|c| c.command).collect();
-    assert_eq!(listed, DOMAIN_COMMANDS.iter().copied().collect::<BTreeSet<&str>>());
-    assert_eq!(schema::SOCIETY_COMMANDS.len(), DOMAIN_COMMANDS.len(), "one signature for each command");
+    assert_eq!(listed.len(), schema::SOCIETY_COMMANDS.len(), "one signature for each command");
+    assert!(listed.iter().all(|c| domain::is_command(c)));
     for c in schema::SOCIETY_COMMANDS {
         assert_eq!(schema::command(c.command), Some(c));
         for e in c.emits {
