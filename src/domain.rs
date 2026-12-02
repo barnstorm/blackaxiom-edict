@@ -11,6 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The entity type of the entity behind every individual.
 pub const INDIVIDUAL_TYPE: &str = "individual";
 
+/// The appointment procedure by which the engine itself fills a vacancy: the first eligible candidate in
+/// identifier order (the fixed-order default of AGENTS.md rule 3, decision D5). Any other procedure is put to the
+/// host or a decision provider as a question (see `fill_vacancies`).
+pub const PROCEDURE_AUTOMATIC: &str = "automatic";
+/// The kind of the external task that carries an appointment question (spec 10.5 External, spec 19).
+pub const APPOINTMENT_TASK_KIND: &str = "office_appointment";
+
 /// Who made a change, as a change's event records in its `reason` (spec 11.2 step 6, 12.2): a host command,
 /// an actor's intent, a rule reacting to an event, a module, or periodic decay.
 pub const REASON_COMMAND: &str = "command";
@@ -819,6 +826,13 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
             let id = new_id(s, "office", "offices", s_opt(p, "id")?)?;
             let req_caps = Value::List(str_list(p, "required_capabilities")?.into_iter().map(Value::from).collect());
             let auto_appoint = p.get("auto_appoint").and_then(Value::as_bool).unwrap_or(false);
+            // Spec 10.3: the office's appointment procedure; else the institution's (spec 10.1: a charter defines
+            // appointment rules); else `automatic` for the `auto_appoint` shorthand; else none, and only a
+            // command fills it.
+            let charter = need(s, "institutions", &inst)?.get("charter").cloned().unwrap_or(Value::Null);
+            let procedure = s_opt(p, "appointment_procedure")?
+                .or_else(|| charter.get("appointment_procedure").and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_string))
+                .or_else(|| auto_appoint.then(|| PROCEDURE_AUTOMATIC.to_string()));
             s.put_new(
                 "offices",
                 &id,
@@ -829,25 +843,18 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
                     ("holder", Value::Null),
                     ("required_capabilities", req_caps),
                     ("auto_appoint", auto_appoint.into()),
+                    ("appointment_procedure", procedure.map_or(Value::Null, Value::from)),
+                    ("vacant_since", tick.into()),
                 ],
             );
             Ok(vec![ev("office.created", vec![id.clone(), inst], Value::map([("id", id.as_str().into())]))])
         }
         "core:appoint" => {
             let (office, ind) = (s_of(p, "office")?, s_of(p, "individual")?);
-            let o = need(s, "offices", &office)?;
-            let inst = field_str(o, "institution").to_string();
-            if o.get("holder").map_or(false, |h| !matches!(h, Value::Null)) {
-                return Err(precondition(format!("{office} is already held")));
-            }
-            active_individual(s, &ind)?;
-            if s.rec("memberships", &format!("membership:{inst}:{ind}")).and_then(|m| m.get("active")).and_then(Value::as_bool) != Some(true) {
-                return Err(precondition(format!("{ind} is not a member of {inst}")));
-            }
-            let aid = s.alloc_id("appointment");
-            s.put_new("appointments", &aid, "appointment", vec![("office", office.as_str().into()), ("individual", ind.as_str().into()), ("start_tick", tick.into()), ("end_tick", Value::Null)]);
-            s.update("offices", &office, vec![("holder", ind.as_str().into()), ("appointment", aid.as_str().into())]);
-            Ok(vec![ev("office.filled", vec![office.clone(), ind.clone()], Value::map([("office", office.as_str().into()), ("individual", ind.as_str().into())]))])
+            // The event the command names as its cause (spec 10.3: the event that authorised the appointment).
+            let mut out = close_questions(s, &office);
+            out.extend(appoint(s, &office, &ind, s_opt(p, "cause_event_id")?.as_deref())?);
+            Ok(out)
         }
         "core:vacate_office" => {
             let office = s_of(p, "office")?;
@@ -1243,6 +1250,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
         "core:resolve_external_task" => {
             let (id, key) = (s_of(p, "task")?, s_of(p, "idempotency_key")?);
             let t = need(s, "external_tasks", &id)?;
+            let (kind, subject) = (field_str(t, "kind").to_string(), field_str(t, "subject").to_string());
             match field_str(t, "status") {
                 "resolved" => {
                     return if field_str(t, "resolution_key") == key && t.get("result") == p.get("result") {
@@ -1255,8 +1263,22 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
                 other => return Err(transition_err(format!("task {id} is {other}"))),
             }
             let mut out = release_task_reservations(s, resources, &id)?;
-            s.update("external_tasks", &id, vec![("status", "resolved".into()), ("resolution_key", key.as_str().into()), ("result", p.get("result").cloned().unwrap_or(Value::Null))]);
-            out.push(ev("task.resolved", vec![id.clone()], Value::map([("id", id.as_str().into()), ("result", p.get("result").cloned().unwrap_or(Value::Null))])));
+            let result = p.get("result").cloned().unwrap_or(Value::Null);
+            s.update("external_tasks", &id, vec![("status", "resolved".into()), ("resolution_key", key.as_str().into()), ("result", result.clone())]);
+            out.push(ev("task.resolved", vec![id.clone()], Value::map([("id", id.as_str().into()), ("result", result.clone())])));
+            // Spec 19.1 step 6: the engine validates the result and applies the configured outcome. For an
+            // appointment question (spec 10.3, 10.5) the outcome is the appointment of the individual named, who
+            // must be a candidate now; a result naming nobody declines, and the office stays vacant.
+            if kind == APPOINTMENT_TASK_KIND {
+                let office = subject;
+                if let Some(ind) = result.get("individual").and_then(Value::as_str).filter(|x| !x.is_empty()) {
+                    let cands = candidates(s, &office);
+                    if !cands.iter().any(|c| c == ind) {
+                        return Err(precondition(format!("{ind} is not a candidate for {office}")));
+                    }
+                    out.extend(appoint(s, &office, ind, s_opt(p, "cause_event_id")?.as_deref())?);
+                }
+            }
             Ok(out)
         }
         other => Err(bad(&format!("unknown command type {other:?}"))),
@@ -1299,8 +1321,153 @@ fn vacate(s: &mut State, office: &str, reason: &str) -> Result<Vec<Pending>> {
         let tick = s.tick;
         s.update("appointments", &a, vec![("end_tick", tick.into())]);
     }
-    s.update("offices", office, vec![("holder", Value::Null), ("appointment", Value::Null)]);
+    let tick = s.tick;
+    s.update("offices", office, vec![("holder", Value::Null), ("appointment", Value::Null), ("vacant_since", tick.into())]);
     Ok(vec![ev("office.vacated", vec![office.to_string(), holder.clone()], Value::map([("office", office.into()), ("former_holder", holder.as_str().into()), ("reason", reason.into())]))])
+}
+
+/// Appoints `ind` to a vacant `office` on account of `authorised_by` (an event id, or none), as
+/// `core:appoint`, the fixed-order default and the answer to a question all do (spec 10.3). The appointment
+/// records the office's `appointment_procedure` and the event that authorised it. (The office's own `appointment`
+/// field is, as before, the id of its current appointment record.)
+fn appoint(s: &mut State, office: &str, ind: &str, authorised_by: Option<&str>) -> Result<Vec<Pending>> {
+    let o = need(s, "offices", office)?.clone();
+    let inst = field_str(&o, "institution").to_string();
+    if o.get("holder").map_or(false, |h| !matches!(h, Value::Null)) {
+        return Err(precondition(format!("{office} is already held")));
+    }
+    active_individual(s, ind)?;
+    if s.rec("memberships", &format!("membership:{inst}:{ind}")).and_then(|m| m.get("active")).and_then(Value::as_bool) != Some(true) {
+        return Err(precondition(format!("{ind} is not a member of {inst}")));
+    }
+    let tick = s.tick;
+    let aid = s.alloc_id("appointment");
+    let procedure = o.get("appointment_procedure").cloned().unwrap_or(Value::Null);
+    s.put_new(
+        "appointments",
+        &aid,
+        "appointment",
+        vec![
+            ("office", office.into()),
+            ("individual", ind.into()),
+            ("start_tick", tick.into()),
+            ("end_tick", Value::Null),
+            ("appointment_procedure", procedure.clone()),
+            ("authorised_by", authorised_by.map_or(Value::Null, Value::from)),
+        ],
+    );
+    s.update("offices", office, vec![("holder", ind.into()), ("appointment", aid.as_str().into())]);
+    Ok(vec![ev("office.filled", vec![office.to_string(), ind.to_string()], Value::map([("office", office.into()), ("individual", ind.into()), ("appointment_procedure", procedure)]))])
+}
+
+/// Closes every appointment question still open for `office`: the office is being filled another way, in the
+/// same transaction, whose `office.filled` event says how. A question holds no reservations, so there is
+/// nothing to release.
+fn close_questions(s: &mut State, office: &str) -> Vec<Pending> {
+    let open: Vec<String> = s
+        .recs("external_tasks")
+        .filter(|(_, t)| field_str(t, "kind") == APPOINTMENT_TASK_KIND && field_str(t, "subject") == office && matches!(field_str(t, "status"), "pending" | "accepted"))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut out = Vec::new();
+    for id in open {
+        s.update("external_tasks", &id, vec![("status", "cancelled".into())]);
+        out.push(ev("task.cancelled", vec![id.clone()], Value::map([("id", id.as_str().into())])));
+    }
+    out
+}
+
+/// The individuals who may fill `office` now (spec 10.3: eligibility), in identifier order: active members of
+/// the institution who hold its required capabilities. The fixed order is the order of the default.
+pub fn candidates(s: &State, office: &str) -> Vec<String> {
+    let Some(o) = s.rec("offices", office) else { return Vec::new() };
+    let inst = field_str(o, "institution").to_string();
+    let req_caps: Vec<&str> = o.get("required_capabilities").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+    let mut out: Vec<String> = s
+        .recs("memberships")
+        .filter(|(_, m)| field_str(m, "institution") == inst && m.get("active").and_then(Value::as_bool).unwrap_or(false))
+        .map(|(_, m)| field_str(m, "individual").to_string())
+        .filter(|ind| {
+            let Some(rec) = s.rec("individuals", ind) else { return false };
+            if field_str(rec, "status") != "active" {
+                return false;
+            }
+            let caps: Vec<&str> = rec.get("capabilities").and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            req_caps.iter().all(|rc| caps.contains(rc))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether an appointment question has been put for `office` since its current vacancy began.
+fn asked_since(s: &State, office: &str) -> bool {
+    let since = s.rec("offices", office).and_then(|o| o.get("vacant_since")).and_then(Value::as_int).unwrap_or(0);
+    s.recs("external_tasks").any(|(_, t)| {
+        field_str(t, "kind") == APPOINTMENT_TASK_KIND && field_str(t, "subject") == office && t.get("created_tick").and_then(Value::as_int).map_or(true, |c| c >= since)
+    })
+}
+
+/// One vacancy's work at the decision phase: the events to commit and the events that caused them.
+pub struct AppointmentWork {
+    pub pend: Vec<Pending>,
+    pub causes: Vec<String>,
+}
+
+/// Phase 6 (spec 10.3, 10.5): applies each vacant office's appointment procedure at the next eligible decision
+/// phase. `cause_of` gives the event that made an office vacant, looked up only when an appointment or a
+/// question is to be made; it authorises what follows.
+/// The procedure `automatic` is the fixed-order default: the first candidate in identifier order. Any other
+/// procedure is a message the host or a decision provider answers (AGENTS.md rule 3, decision D5): an external
+/// task (spec 10.5 External) carrying the candidates in that order, put once per vacancy and answered with
+/// `core:resolve_external_task`. Never is an individual created to fill a vacancy, and an office with no
+/// candidate stays vacant (AT-11).
+pub fn fill_vacancies(s: &mut State, cause_of: &dyn Fn(&str) -> Option<String>) -> Result<Vec<AppointmentWork>> {
+    let vacant: Vec<String> = s
+        .recs("offices")
+        .filter(|(_, o)| o.get("holder").map_or(true, |h| matches!(h, Value::Null)) && o.get("appointment_procedure").and_then(Value::as_str).is_some())
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut out = Vec::new();
+    for office in vacant {
+        let procedure = field_str(s.rec("offices", &office).unwrap(), "appointment_procedure").to_string();
+        let cands = candidates(s, &office);
+        if procedure == PROCEDURE_AUTOMATIC {
+            if let Some(chosen) = cands.first() {
+                let cause = cause_of(&office);
+                let pend = appoint(s, &office, chosen, cause.as_deref())?;
+                out.push(AppointmentWork { pend, causes: cause.into_iter().collect() });
+            }
+        } else if !cands.is_empty() && !asked_since(s, &office) {
+            let causes = cause_of(&office).into_iter().collect();
+            // The question: who fills the office? The answer is one of the candidates, or nobody.
+            let inst = field_str(s.rec("offices", &office).unwrap(), "institution").to_string();
+            let tid = s.alloc_id("task");
+            let request = Value::map([
+                ("office", office.as_str().into()),
+                ("institution", inst.as_str().into()),
+                ("appointment_procedure", procedure.as_str().into()),
+                ("candidates", Value::List(cands.iter().map(|c| Value::from(c.as_str())).collect())),
+            ]);
+            s.put_new(
+                "external_tasks",
+                &tid,
+                "external_task",
+                vec![
+                    ("kind", APPOINTMENT_TASK_KIND.into()),
+                    ("subject", office.as_str().into()),
+                    ("request", request),
+                    ("reservations", Value::List(vec![])),
+                    ("status", "pending".into()),
+                    ("expires_tick", Value::Null),
+                    ("resolution_key", Value::Null),
+                ],
+            );
+            out.push(AppointmentWork { pend: vec![ev("task.created", vec![tid.clone()], Value::map([("id", tid.as_str().into())]))], causes });
+        }
+    }
+    Ok(out)
 }
 
 /// Institutional decision procedures: delegated, majority, weighted, consensus, external.
@@ -1459,66 +1626,6 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
                 ("confidence", conf.into()),
             ]),
         ));
-    }
-    out
-}
-
-/// Phase 6: applies configured appointment policies to vacant offices (spec 10.3, AT-10, AT-11).
-/// Leaves an office vacant if no valid candidate exists; never creates individuals to fill vacancies.
-pub fn fill_vacancies(s: &mut State) -> Vec<Pending> {
-    let vacant: Vec<(String, String, Vec<String>)> = s
-        .recs("offices")
-        .filter(|(_, o)| {
-            o.get("auto_appoint").and_then(Value::as_bool).unwrap_or(false)
-                && o.get("holder").map_or(true, |h| matches!(h, Value::Null))
-        })
-        .map(|(id, o)| {
-            let inst = field_str(o, "institution").to_string();
-            let req_caps = o
-                .get("required_capabilities")
-                .and_then(Value::as_list)
-                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
-            (id.clone(), inst, req_caps)
-        })
-        .collect();
-    let mut out = Vec::new();
-    let tick = s.tick;
-    for (office, inst, req_caps) in vacant {
-        let mut candidates: Vec<String> = s
-            .recs("memberships")
-            .filter(|(_, m)| field_str(m, "institution") == inst && m.get("active").and_then(Value::as_bool).unwrap_or(false))
-            .map(|(_, m)| field_str(m, "individual").to_string())
-            .filter(|ind| {
-                let Some(rec) = s.rec("individuals", ind) else { return false };
-                if field_str(rec, "status") != "active" {
-                    return false;
-                }
-                let caps: Vec<&str> = rec
-                    .get("capabilities")
-                    .and_then(Value::as_list)
-                    .map(|l| l.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                req_caps.iter().all(|rc| caps.contains(&rc.as_str()))
-            })
-            .collect();
-        candidates.sort();
-        candidates.dedup();
-        if let Some(chosen) = candidates.first() {
-            let aid = s.alloc_id("appointment");
-            s.put_new(
-                "appointments",
-                &aid,
-                "appointment",
-                vec![("office", office.as_str().into()), ("individual", chosen.as_str().into()), ("start_tick", tick.into()), ("end_tick", Value::Null)],
-            );
-            s.update("offices", &office, vec![("holder", chosen.as_str().into()), ("appointment", aid.as_str().into())]);
-            out.push(ev(
-                "office.filled",
-                vec![office.clone(), chosen.clone()],
-                Value::map([("office", office.as_str().into()), ("individual", chosen.as_str().into()), ("automatic", true.into())]),
-            ));
-        }
     }
     out
 }

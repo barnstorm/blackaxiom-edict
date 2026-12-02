@@ -916,11 +916,15 @@ impl World {
                 queue.push_back((e.event_id, 0));
             }
         }
-        let appts = domain::fill_vacancies(&mut self.state);
+        // Spec 10.3: each vacant office's appointment procedure, caused by the event that made it vacant.
+        let journal = &self.journal;
+        let appts = domain::fill_vacancies(&mut self.state, &|office| Self::vacancy_cause(journal, office))?;
         if !appts.is_empty() {
             self.state.revision += 1;
-            for e in self.commit(appts, &[], None, None)? {
-                queue.push_back((e.event_id, 0));
+            for work in appts {
+                for e in self.commit(work.pend, &work.causes, None, None)? {
+                    queue.push_back((e.event_id, 0));
+                }
             }
         }
         let mut auto_intents = self.collect_declarative_intents(tick);
@@ -1033,6 +1037,16 @@ impl World {
         // Phase 10: commit.
         self.current_phase = 0;
         Ok(TickResult { tick, commands_executed: executed, events_committed: self.tick_events, reactions_deferred: deferred })
+    }
+
+    /// The event that made `office` vacant: its last `office.vacated`, else its `office.created`. It
+    /// authorises what the appointment procedure does with the vacancy (spec 10.3: the event that authorised it).
+    fn vacancy_cause(journal: &[Event], office: &str) -> Option<String> {
+        journal
+            .iter()
+            .rev()
+            .find(|e| matches!(e.event_type.as_str(), "office.created" | "office.vacated") && e.subject_ids.first().map(String::as_str) == Some(office))
+            .map(|e| e.event_id.clone())
     }
 
     fn execute(&mut self, intent: &Intent) -> Result<Vec<Event>> {
@@ -1559,7 +1573,8 @@ impl World {
     }
 
     /// Supported queries (`kind`): `entity`/`account` (`id`), `entities` (`type`, `include_archived`),
-    /// `accounts` (`owner`), `balance` (`account`, `resource`), `relationships` (`from`, `to`, `relation`).
+    /// `accounts` (`owner`), `balance` (`account`, `resource`), `relationships` (`from`, `to`, `relation`),
+    /// `pending_tasks` (optional `task_kind`).
     /// Results are copies. Attributes prefixed `private.` are hidden from non-privileged observers.
     pub fn query(&self, query: &Value, observer: &Observer) -> Result<ProjectionPage> {
         if let Some(shared) = nexus::SharedQuery::try_from_value(query)? {
@@ -1717,8 +1732,10 @@ impl World {
                     ]));
                 }
             }
+            // The task kind to list is `task_kind`: `kind` names the query itself, so reading the filter
+            // from it (as this once did) listed only tasks of kind "pending_tasks", which is to say none.
             "pending_tasks" => {
-                items.extend(self.read_pending_tasks(opt("kind")));
+                items.extend(self.read_pending_tasks(opt("task_kind")));
             }
             "changes_since" => {
                 let after = query.get("cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;

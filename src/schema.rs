@@ -259,15 +259,22 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         command: "core:create_office",
-        summary: "Create an office of an institution",
-        params: &[opt("id", "new_id"), req("institution", "record"), req("title", "string"), opt("required_capabilities", "capability_list"), opt("auto_appoint", "bool")],
+        summary: "Create an office of an institution; its appointment procedure is its own, else the charter's appointment_procedure, else automatic when auto_appoint is set",
+        params: &[
+            opt("id", "new_id"),
+            req("institution", "record"),
+            req("title", "string"),
+            opt("required_capabilities", "capability_list"),
+            opt("auto_appoint", "bool"),
+            opt("appointment_procedure", "string"),
+        ],
         emits: &["office.created"],
     },
     CommandSpec {
         command: "core:appoint",
-        summary: "Appoint a member to a vacant office",
+        summary: "Appoint a member to a vacant office, on account of the command's cause_event_id; closes an open appointment question",
         params: &[req("office", "record"), req("individual", "individual")],
-        emits: &["office.filled"],
+        emits: &["office.filled", "task.cancelled"],
     },
     CommandSpec { command: "core:vacate_office", summary: "Vacate an office", params: &[req("office", "record")], emits: &["office.vacated"] },
     CommandSpec {
@@ -378,9 +385,9 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
     CommandSpec { command: "core:cancel_external_task", summary: "Cancel a task and release what it held", params: TASK, emits: &["resource.released", "task.cancelled"] },
     CommandSpec {
         command: "core:resolve_external_task",
-        summary: "Report the result of a task",
+        summary: "Report the result of a task; for an appointment question, the result's individual is appointed if a candidate, and a result naming nobody declines",
         params: &[req("task", "record"), req("idempotency_key", "string"), opt("result", "value")],
-        emits: &["resource.released", "task.resolved"],
+        emits: &["resource.released", "task.resolved", "office.filled"],
     },
     CommandSpec {
         command: "core:place_hold",
@@ -485,7 +492,11 @@ pub const SOCIETY_EVENTS: &[EventSpec] = &[
     EventSpec { event_type: "membership.ended", summary: "Membership ended", fields: &[("id", "value"), ("reason", "value")] },
     EventSpec { event_type: "membership.started", summary: "Membership started", fields: &[("id", "value")] },
     EventSpec { event_type: "office.created", summary: "Office created", fields: &[("id", "value")] },
-    EventSpec { event_type: "office.filled", summary: "Office filled", fields: &[("office", "value"), ("individual", "value"), ("automatic", "value")] },
+    EventSpec {
+        event_type: "office.filled",
+        summary: "Office filled: by the fixed-order default (automatic), by a command, or by the answer to the appointment question; caused by the event that authorised it",
+        fields: &[("office", "value"), ("individual", "value"), ("appointment_procedure", "value")],
+    },
     EventSpec { event_type: "office.vacated", summary: "Office vacated", fields: &[("office", "value"), ("former_holder", "value"), ("reason", "value")] },
     EventSpec { event_type: "place.created", summary: "Place created", fields: &[("id", "value")] },
     EventSpec { event_type: "place.linked", summary: "Place linked", fields: &[("from", "value"), ("to", "value"), ("cost", "value")] },
