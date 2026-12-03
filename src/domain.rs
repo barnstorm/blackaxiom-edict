@@ -136,7 +136,7 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
         "core:define_fact" => &["predicate"],
         "core:assert_fact" => &["subject", "predicate"],
         "core:update_fact" => &["fact"],
-        "core:set_belief" => &["holder", "fact"],
+        "core:set_belief" => &["holder"],
         "core:create_channel" => &["id"],
         "core:transmit_information" => &["channel", "sender", "recipient", "fact"],
         "core:define_dimension" => &["name"],
@@ -168,6 +168,22 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
             }
             if !matches!(s_opt(p, "mode")?.as_deref(), None | Some("corroborate") | Some("revise")) {
                 return Err(bad("mode must be corroborate or revise"));
+            }
+            match (p.get("fact"), p.get("proposition")) {
+                (Some(_), Some(_)) => return Err(bad("name a fact or a proposition, not both")),
+                (None, None) => return Err(bad("name a fact or a proposition")),
+                (Some(_), None) => {}
+                (None, Some(Value::Map(m))) => {
+                    for k in ["subject", "predicate"] {
+                        if m.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).is_none() {
+                            return Err(bad(&format!("a proposition names its {k}")));
+                        }
+                    }
+                    if !m.contains_key("value") {
+                        return Err(bad("a proposition says its value"));
+                    }
+                }
+                (None, Some(_)) => return Err(bad("proposition must be an object")),
             }
         }
         "core:set_dimension" => {
@@ -1109,18 +1125,33 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
             )])
         }
         "core:set_belief" => {
-            let (holder, fact, conf) = (s_of(p, "holder")?, s_of(p, "fact")?, i_req(p, "confidence")?);
+            // What the belief is about (spec 13.2: a proposition): a fact record, or what the holder asserts in its
+            // own words, subject, predicate and value, which the world keeps without asserting any fact for it. The
+            // latter is how an actor's belief reaches the world through the contract (NEXUS 7: persistent beliefs are
+            // the world's, with authorised updates from agency).
+            let (holder, conf) = (s_of(p, "holder")?, i_req(p, "confidence")?);
             active_individual(s, &holder)?;
-            need(s, "facts", &fact)?;
             let source = s_opt(p, "source")?.unwrap_or_else(|| "self".into());
             let channel = s_opt(p, "channel")?.unwrap_or_else(|| "direct".into());
-            let id = format!("belief:{holder}:{fact}");
-            if let Some(b) = s.rec("beliefs", &id) {
+            let (id, fact, subject, predicate, value) = match (s_opt(p, "fact")?, p.get("proposition")) {
+                (Some(fact), _) => {
+                    let f = need(s, "facts", &fact)?;
+                    let text = |k: &str| f.get(k).and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+                    (format!("belief:{holder}:{fact}"), Some(fact.clone()), text("subject"), text("predicate"), f.get("value").cloned().unwrap_or(Value::Null))
+                }
+                (None, Some(Value::Map(m))) => {
+                    let word = |k: &str| m.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| bad(&format!("a proposition names its {k}")));
+                    (format!("belief:{holder}:{}:{}", word("subject")?, word("predicate")?), None, word("subject")?, word("predicate")?, m.get("value").cloned().ok_or_else(|| bad("a proposition says its value"))?)
+                }
+                _ => return Err(bad("name a fact or a proposition")),
+            };
+            let new = if let Some(b) = s.rec("beliefs", &id) {
                 let mut sources: Vec<Value> = b.get("sources").and_then(Value::as_list).unwrap_or(&[]).to_vec();
                 let old = b.get("confidence").and_then(Value::as_int).unwrap_or(0);
                 // `mode: revise` sets the holder's confidence outright (decay, a correction, a reconciliation rule:
                 // spec 13, 271); the default `corroborate` combines it with what the holder already believes.
-                // Repeated delivery from one source is not corroboration.
+                // Repeated delivery from one source is not corroboration. What the holder believes is the latest
+                // thing it observed; the confidence is the sources'.
                 let known_source = sources.iter().any(|x| x.as_str() == Some(&source));
                 let new = if s_opt(p, "mode")?.as_deref() == Some("revise") {
                     conf
@@ -1130,11 +1161,38 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
                     sources.push(source.as_str().into());
                     clamp(old + (1000 - old) * conf / 1000, 0, 1000)
                 };
-                s.update("beliefs", &id, vec![("confidence", new.into()), ("sources", Value::List(sources)), ("last_channel", channel.as_str().into())]);
+                s.update("beliefs", &id, vec![("value", value.clone()), ("confidence", new.into()), ("sources", Value::List(sources)), ("last_channel", channel.as_str().into())]);
+                new
             } else {
-                s.put_new("beliefs", &id, "belief", vec![("holder", holder.as_str().into()), ("fact", fact.as_str().into()), ("confidence", conf.into()), ("sources", Value::List(vec![source.as_str().into()])), ("last_channel", channel.as_str().into())]);
+                let mut fields = vec![
+                    ("holder", holder.as_str().into()),
+                    ("subject", subject.as_str().into()),
+                    ("predicate", predicate.as_str().into()),
+                    ("value", value.clone()),
+                    ("confidence", conf.into()),
+                    ("sources", Value::List(vec![source.as_str().into()])),
+                    ("last_channel", channel.as_str().into()),
+                ];
+                if let Some(f) = &fact {
+                    fields.push(("fact", f.as_str().into()));
+                }
+                s.put_new("beliefs", &id, "belief", fields);
+                conf
+            };
+            // The committed record's content, so that a projection is written from the event (ANIMUS addendum A11).
+            let mut payload = vec![
+                ("id", id.as_str().into()),
+                ("holder", holder.as_str().into()),
+                ("subject", subject.as_str().into()),
+                ("predicate", predicate.as_str().into()),
+                ("value", value),
+                ("confidence", new.into()),
+            ];
+            if let Some(f) = &fact {
+                payload.push(("fact", f.as_str().into()));
             }
-            Ok(vec![Pending { event_type: "belief.updated".into(), subjects: vec![holder.clone(), fact.clone()], payload: Value::map([("id", id.as_str().into())]), visibility: belief_policy(&holder) }])
+            let about = fact.unwrap_or(subject);
+            Ok(vec![Pending { event_type: "belief.updated".into(), subjects: vec![holder.clone(), about], payload: Value::map(payload), visibility: belief_policy(&holder) }])
         }
         "core:define_dimension" => {
             let name = s_of(p, "name")?;
@@ -1570,8 +1628,13 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
             out.push(ev("information.failed", vec![id.clone(), recipient], Value::map([("id", id.as_str().into()), ("channel", channel.as_str().into())])));
             continue;
         }
+        // What the fact is about and what it says, read once: the belief record and its event carry them, so that
+        // whoever is told can come to believe it without reading the world's fact records.
+        let subject = s.rec("facts", &fact).map(|f| field_str(f, "subject").to_string()).unwrap_or_default();
+        let predicate = s.rec("facts", &fact).map(|f| field_str(f, "predicate").to_string()).unwrap_or_default();
+        let value = s.rec("facts", &fact).and_then(|f| f.get("value")).cloned().unwrap_or(Value::Unknown);
         let bid = format!("belief:{recipient}:{fact}");
-        if let Some(b) = s.rec("beliefs", &bid) {
+        let new = if let Some(b) = s.rec("beliefs", &bid) {
             let mut sources: Vec<Value> = b.get("sources").and_then(Value::as_list).unwrap_or(&[]).to_vec();
             let old = b.get("confidence").and_then(Value::as_int).unwrap_or(0);
             let new = if sources.iter().any(|x| x.as_str() == Some(&source)) {
@@ -1580,7 +1643,8 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
                 sources.push(source.as_str().into());
                 clamp(old + (1000 - old) * conf / 1000, 0, 1000)
             };
-            s.update("beliefs", &bid, vec![("confidence", new.into()), ("sources", Value::List(sources)), ("last_channel", channel.as_str().into())]);
+            s.update("beliefs", &bid, vec![("value", value.clone()), ("confidence", new.into()), ("sources", Value::List(sources)), ("last_channel", channel.as_str().into())]);
+            new
         } else {
             s.put_new(
                 "beliefs",
@@ -1589,26 +1653,34 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
                 vec![
                     ("holder", recipient.as_str().into()),
                     ("fact", fact.as_str().into()),
+                    ("subject", subject.as_str().into()),
+                    ("predicate", predicate.as_str().into()),
+                    ("value", value.clone()),
                     ("confidence", conf.into()),
                     ("sources", Value::List(vec![source.as_str().into()])),
                     ("last_channel", channel.as_str().into()),
                 ],
             );
-        }
+            conf
+        };
         s.update("pending_deliveries", &id, vec![("status", "delivered".into())]);
         out.push(Pending {
             event_type: "belief.updated".into(),
             subjects: vec![recipient.clone(), fact.clone()],
-            payload: Value::map([("id", bid.as_str().into())]),
+            payload: Value::map([
+                ("id", bid.as_str().into()),
+                ("holder", recipient.as_str().into()),
+                ("fact", fact.as_str().into()),
+                ("subject", subject.as_str().into()),
+                ("predicate", predicate.as_str().into()),
+                ("value", value.clone()),
+                ("confidence", new.into()),
+            ]),
             visibility: belief_policy(&recipient),
         });
         // What arrived, so a host can say it without reading the delivery record: who learned it, the fact, what the
         // fact is about, and how strongly the message carried it.
-        let subject = s.rec("facts", &fact).map(|f| field_str(f, "subject").to_string()).unwrap_or_default();
-        // And what it says: the fact's predicate and value, with who sent it and whose word it is, so that whoever
-        // is told can come to believe it without reading the world's fact records.
-        let predicate = s.rec("facts", &fact).map(|f| field_str(f, "predicate").to_string()).unwrap_or_default();
-        let value = s.rec("facts", &fact).and_then(|f| f.get("value")).cloned().unwrap_or(Value::Unknown);
+        // And what it says: the fact's predicate and value, with who sent it and whose word it is.
         let sender = field_str(&d, "sender").to_string();
         out.push(ev(
             "information.delivered",

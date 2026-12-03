@@ -31,7 +31,11 @@ fn society_command_signatures_match_the_engine() {
                 _ => s("x"),
             }
         };
-        let full: BTreeMap<String, Value> = c.params.iter().filter(|p| p.required).map(|p| (p.name.to_string(), sample(p.kind))).collect();
+        let mut full: BTreeMap<String, Value> = c.params.iter().filter(|p| p.required).map(|p| (p.name.to_string(), sample(p.kind))).collect();
+        // A belief names a fact or a proposition: one of two optional parameters, and the shape check asks for one.
+        if c.command == "core:set_belief" {
+            full.insert("proposition".into(), Value::map([("subject", s("x")), ("predicate", s("x")), ("value", s("x"))]));
+        }
         // Nothing the engine requires is marked optional.
         domain::check(c.command, &Value::Map(full.clone())).unwrap_or_else(|e| panic!("{} with its required parameters: {}", c.command, e.message));
         // Nothing marked required is optional to the engine.

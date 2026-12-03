@@ -341,8 +341,8 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
     CommandSpec { command: "core:update_fact", summary: "Change the value of a current fact", params: &[req("fact", "record"), opt("value", "value")], emits: &["fact.updated"] },
     CommandSpec {
         command: "core:set_belief",
-        summary: "Record how strongly an individual believes a fact",
-        params: &[req("holder", "individual"), req("fact", "record"), req("confidence", "integer"), opt("mode", "string"), opt("source", "string"), opt("channel", "string")],
+        summary: "Record how strongly an individual believes a fact, or a proposition it names (subject, predicate, value)",
+        params: &[req("holder", "individual"), opt("fact", "record"), opt("proposition", "map"), req("confidence", "integer"), opt("mode", "string"), opt("source", "string"), opt("channel", "string")],
         emits: &["belief.updated"],
     },
     CommandSpec {

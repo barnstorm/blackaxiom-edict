@@ -92,6 +92,12 @@ fn located(collection: &str, key: &str, e: NexusError) -> NexusError {
 
 /// The key that identifies one entry: its `id` fields, joined by `:`. `Err` when one is missing or not text.
 pub fn key_of(spec: &InitialCollection, entry: &Value) -> Result<String> {
+    // A belief about a proposition has no fact: its key is the holder and the proposition's subject and predicate.
+    if spec.collection == "beliefs" && entry.get("fact").is_none() {
+        let proposition = entry.get("proposition").ok_or_else(|| bad("beliefs must name holder, fact"))?;
+        let part = |k: &str| proposition.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| bad(&format!("a proposition names its {k}")));
+        return Ok(format!("{}:{}:{}", part("holder")?, part("subject")?, part("predicate")?));
+    }
     spec.key
         .iter()
         .map(|k| entry.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| bad(&format!("{} must name {}", spec.collection, spec.key.join(", ")))))

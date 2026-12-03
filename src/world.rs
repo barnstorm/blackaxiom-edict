@@ -2203,7 +2203,11 @@ impl World {
                 if !observer.may_read(&crate::domain::belief_policy(&observer_id)) {
                     Vec::new()
                 } else {
-                    let knows = self.state.rec("beliefs", &format!("belief:{observer_id}:{predicate}")).is_some();
+                    // What the holder believes about the proposition (its predicate), or about a fact named by id.
+                    let knows = self.state.recs("beliefs").any(|(_, b)| {
+                        b.get("holder").and_then(Value::as_str) == Some(observer_id.as_str())
+                            && (b.get("predicate").and_then(Value::as_str) == Some(predicate.as_str()) || b.get("fact").and_then(Value::as_str) == Some(predicate.as_str()))
+                    });
                     vec![Value::map([("knows", knows.into())])]
                 }
             }

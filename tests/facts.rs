@@ -2,7 +2,7 @@
 //! validity interval and a source event. Historical facts never change; a correction is a new fact (spec 20).
 
 use edict::*;
-use nexus::{Intent, Observer, Status, Value};
+use nexus::{Intent, Observer, SharedQuery, Status, Value};
 
 fn cmd(id: &str, ty: &str, p: Value) -> Intent {
     Intent { operation_id: id.into(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: p }
@@ -126,3 +126,56 @@ fn a_belief_can_be_revised_down_but_corroboration_never_lowers_it() {
     assert_eq!(conf(&mut t), Some(Value::Int(200)), "a revision sets it");
     assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("fact", s("fact:r")), ("confidence", 200.into()), ("mode", s("guess"))]), Status::Rejected);
 }
+
+#[test]
+fn a_belief_may_be_about_a_proposition_the_world_holds_no_fact_for() {
+    // Spec 13.2: a belief is an observer's assessment of a proposition, and it can differ from authoritative
+    // state. An actor's belief that reaches the world through the contract (ANIMUS, NEXUS 7: persistent beliefs
+    // are the world's, with authorised updates from agency) names what it is about: subject, predicate, value.
+    // The world keeps it and asserts no fact for it; the committed event carries the proposition so that a
+    // projection is written from the record (ANIMUS addendum A11).
+    let mut t = T::new();
+    assert_eq!(t.run("core:create_individual", &[("id", s("individual:a")), ("display_name", s("A"))]), Status::Completed);
+    let id = "belief:individual:a:shelf:1:example:stock";
+    let belief = |t: &mut T| {
+        let page = t.w.query(&Value::map([("kind", s("records")), ("collection", s("beliefs"))]), &Observer::unrestricted("t")).unwrap();
+        page.items.into_iter().find(|x| x.get("id") == Some(&s(id))).unwrap_or_else(|| panic!("no belief {id}"))
+    };
+    let prop = |value: &str| Value::map([("subject", s("shelf:1")), ("predicate", s("example:stock")), ("value", s(value))]);
+    assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("proposition", prop("low")), ("confidence", 700.into()), ("source", s("perception:stock")), ("channel", s("direct"))]), Status::Completed);
+    let b = belief(&mut t);
+    assert_eq!(b.get("holder"), Some(&s("individual:a")));
+    assert_eq!(b.get("subject"), Some(&s("shelf:1")));
+    assert_eq!(b.get("predicate"), Some(&s("example:stock")));
+    assert_eq!(b.get("value"), Some(&s("low")));
+    assert_eq!(b.get("confidence"), Some(&Value::Int(700)));
+    assert_eq!(b.get("fact"), None, "no world fact is asserted for it");
+    let facts = t.w.query(&Value::map([("kind", s("records")), ("collection", s("facts"))]), &Observer::unrestricted("t")).unwrap();
+    assert!(facts.items.is_empty(), "a belief is not a fact");
+    let ev = t.w.events().iter().find(|e| e.event_type == "belief.updated").expect("belief.updated").clone();
+    assert_eq!(ev.visibility, "belief:individual:a", "only the holder reads it");
+    assert_eq!(ev.subject_ids, vec!["individual:a".to_string(), "shelf:1".to_string()]);
+    for (k, v) in [("id", s(id)), ("holder", s("individual:a")), ("subject", s("shelf:1")), ("predicate", s("example:stock")), ("value", s("low")), ("confidence", Value::Int(700))] {
+        assert_eq!(ev.payload.get(k), Some(&v), "{k}");
+    }
+    // The same source again corroborates nothing; a second source does; a new value is what the holder now
+    // believes, with the confidence the sources give it.
+    assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("proposition", prop("low")), ("confidence", 500.into()), ("source", s("perception:stock"))]), Status::Completed);
+    assert_eq!(belief(&mut t).get("confidence"), Some(&Value::Int(700)));
+    assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("proposition", prop("empty")), ("confidence", 500.into()), ("source", s("rumour:b"))]), Status::Completed);
+    let b = belief(&mut t);
+    assert_eq!(b.get("value"), Some(&s("empty")));
+    assert_eq!(b.get("confidence"), Some(&Value::Int(850)), "700 + (1000 - 700) * 500 / 1000");
+    assert_eq!(b.get("sources"), Some(&Value::List(vec![s("perception:stock"), s("rumour:b")])));
+    // The holder's observer is asked what it knows by the proposition's predicate.
+    let q = SharedQuery::ObserverKnows { observer_id: "individual:a".into(), predicate: "example:stock".into() }.to_value();
+    let page = t.w.query(&q, &Observer::scoped("individual:a", &["belief:individual:a"])).unwrap();
+    assert_eq!(page.items[0].get("knows"), Some(&Value::Bool(true)));
+    let page = t.w.query(&q, &Observer::scoped("individual:a", &[])).unwrap();
+    assert!(page.items.is_empty(), "the holder's beliefs stay the holder's");
+    // Exactly one of a fact or a proposition.
+    assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("fact", s("fact:none")), ("proposition", prop("low")), ("confidence", 500.into())]), Status::Rejected);
+    assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("confidence", 500.into())]), Status::Rejected);
+    assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("proposition", Value::map([("subject", s("shelf:1")), ("predicate", s("example:stock"))])), ("confidence", 500.into())]), Status::Rejected, "a proposition says its value");
+}
+
