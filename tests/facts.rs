@@ -158,6 +158,8 @@ fn a_belief_may_be_about_a_proposition_the_world_holds_no_fact_for() {
     for (k, v) in [("id", s(id)), ("holder", s("individual:a")), ("subject", s("shelf:1")), ("predicate", s("example:stock")), ("value", s("low")), ("confidence", Value::Int(700))] {
         assert_eq!(ev.payload.get(k), Some(&v), "{k}");
     }
+    // The provenance travels with it (spec 13.2: a belief carries its provenance), so a projection keeps it.
+    assert_eq!(ev.payload.get("sources"), Some(&Value::List(vec![s("perception:stock")])));
     // The same source again corroborates nothing; a second source does; a new value is what the holder now
     // believes, with the confidence the sources give it.
     assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("proposition", prop("low")), ("confidence", 500.into()), ("source", s("perception:stock"))]), Status::Completed);
@@ -167,6 +169,9 @@ fn a_belief_may_be_about_a_proposition_the_world_holds_no_fact_for() {
     assert_eq!(b.get("value"), Some(&s("empty")));
     assert_eq!(b.get("confidence"), Some(&Value::Int(850)), "700 + (1000 - 700) * 500 / 1000");
     assert_eq!(b.get("sources"), Some(&Value::List(vec![s("perception:stock"), s("rumour:b")])));
+    let last = t.w.events().iter().filter(|e| e.event_type == "belief.updated").last().unwrap();
+    assert_eq!(last.payload.get("sources"), Some(&Value::List(vec![s("perception:stock"), s("rumour:b")])));
+    assert_eq!(last.payload.get("confidence"), Some(&Value::Int(850)), "the committed confidence, not the request's");
     // The holder's observer is asked what it knows by the proposition's predicate.
     let q = SharedQuery::ObserverKnows { observer_id: "individual:a".into(), predicate: "example:stock".into() }.to_value();
     let page = t.w.query(&q, &Observer::scoped("individual:a", &["belief:individual:a"])).unwrap();

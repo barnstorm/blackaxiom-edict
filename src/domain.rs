@@ -1145,7 +1145,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
                 }
                 _ => return Err(bad("name a fact or a proposition")),
             };
-            let new = if let Some(b) = s.rec("beliefs", &id) {
+            let (new, committed_sources) = if let Some(b) = s.rec("beliefs", &id) {
                 let mut sources: Vec<Value> = b.get("sources").and_then(Value::as_list).unwrap_or(&[]).to_vec();
                 let old = b.get("confidence").and_then(Value::as_int).unwrap_or(0);
                 // `mode: revise` sets the holder's confidence outright (decay, a correction, a reconciliation rule:
@@ -1161,8 +1161,9 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
                     sources.push(source.as_str().into());
                     clamp(old + (1000 - old) * conf / 1000, 0, 1000)
                 };
+                let committed_sources = sources.clone();
                 s.update("beliefs", &id, vec![("value", value.clone()), ("confidence", new.into()), ("sources", Value::List(sources)), ("last_channel", channel.as_str().into())]);
-                new
+                (new, committed_sources)
             } else {
                 let mut fields = vec![
                     ("holder", holder.as_str().into()),
@@ -1177,7 +1178,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
                     fields.push(("fact", f.as_str().into()));
                 }
                 s.put_new("beliefs", &id, "belief", fields);
-                conf
+                (conf, vec![source.as_str().into()])
             };
             // The committed record's content, so that a projection is written from the event (ANIMUS addendum A11).
             let mut payload = vec![
@@ -1187,6 +1188,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
                 ("predicate", predicate.as_str().into()),
                 ("value", value),
                 ("confidence", new.into()),
+                ("sources", Value::List(committed_sources)),
             ];
             if let Some(f) = &fact {
                 payload.push(("fact", f.as_str().into()));
