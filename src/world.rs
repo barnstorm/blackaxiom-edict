@@ -250,18 +250,14 @@ impl Clone for World {
     }
 }
 
-/// Visibility of an event only those present saw. Its payload lists them in `witnesses` (world individual ids)
-/// and says where in `witnessed_at`.
-pub const WITNESSED: &str = "witnessed";
+/// The observer policy of an event only those present saw (NEXUS 8). Its payload lists them in `witnesses`
+/// (world individual ids) and says where in `witnessed_at`. The name and the rule are NEXUS's; the engine uses them.
+pub use nexus::provider::WITNESSED;
 /// The observer policy every observer may read. It is the visibility of an event that names no other.
 pub const PUBLIC: &str = nexus::provider::PUBLIC_POLICY;
 
-/// Whether `observer` may read `event`: by its visibility policy, or, for a witnessed event, by having been there.
-pub fn event_readable(event: &Event, observer: &Observer) -> bool {
-    observer.may_read(&event.visibility)
-        || (event.visibility == WITNESSED
-            && event.payload.get("witnesses").and_then(Value::as_list).map_or(false, |l| l.iter().any(|w| w.as_str() == Some(observer.id.as_str()))))
-}
+/// Whether `observer` may read `event`: NEXUS's one rule (policy held, or witnessed and named).
+pub use nexus::provider::event_readable;
 
 fn rev_string(r: u64) -> String {
     format!("r{r}")

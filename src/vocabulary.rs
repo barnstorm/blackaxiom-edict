@@ -21,7 +21,6 @@ use crate::ops::EMIT;
 use crate::package::WorldPackage;
 use crate::rules::{Content, Effect, Expr, RuleTrigger, DEFAULT_UNIT};
 use crate::schema::{self, CommandSpec, EventSpec, NameShape};
-use crate::world::WITNESSED;
 use nexus::{ErrorCode, Intent, NexusError, Reference, Result, Symbol, SymbolKind, Value, Vocabulary};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -90,7 +89,7 @@ fn builtin(kind: SymbolKind, id: &str, definition: Value) -> Symbol {
 /// - an `action` for each core and society command, with its parameters and the events it can commit;
 /// - an `event` for each event type the engine commits by itself, with its payload fields;
 /// - the `entity_type` of the entity behind an individual;
-/// - the `observer_policy` name `witnessed` (`public` is owned by NEXUS);
+/// - no `observer_policy`: `public` and `witnessed` are the provider contract's, owned by NEXUS;
 /// - the `unit` of a resource whose definition names none.
 ///
 /// The engine defines no resource, attribute, relationship, predicate, capability, authority scope, result type,
@@ -105,7 +104,6 @@ pub fn builtin_vocabulary() -> Vocabulary {
         define(event_symbol(e));
     }
     define(builtin(SymbolKind::EntityType, INDIVIDUAL_TYPE, object(vec![])).with_label("An entity that can hold goals, beliefs, resources and relationships"));
-    define(builtin(SymbolKind::ObserverPolicy, WITNESSED, object(vec![])).with_label("Only those present may read it"));
     define(builtin(SymbolKind::Unit, DEFAULT_UNIT, object(vec![])).with_label("The unit of a resource that names none"));
     v
 }

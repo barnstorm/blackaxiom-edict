@@ -139,15 +139,16 @@ fn the_built_in_vocabulary_holds_the_catalog_and_nothing_invented() {
         ]))
     );
 
-    // The one entity type the engine creates by itself, its two observer policies and its default unit.
+    // The one entity type the engine creates by itself and its default unit. No observer policy: `public` and
+    // `witnessed` are NEXUS's (the provider contract), and the engine defines neither.
     let of = |k: SymbolKind| -> Vec<&str> { v.of_kind(k).map(|x| x.id.as_str()).collect() };
     assert_eq!(of(SymbolKind::EntityType), ["individual"]);
-    assert_eq!(of(SymbolKind::ObserverPolicy), ["witnessed"]);
+    assert_eq!(of(SymbolKind::ObserverPolicy), Vec::<&str>::new());
     assert_eq!(of(SymbolKind::Unit), ["unit"]);
 
     // The engine defines no resource, predicate, capability or other name: those are content.
     let kinds: BTreeSet<&str> = v.symbols().map(|x| x.kind.as_str()).collect();
-    assert_eq!(kinds, BTreeSet::from(["action", "entity_type", "event", "observer_policy", "unit"]));
+    assert_eq!(kinds, BTreeSet::from(["action", "entity_type", "event", "unit"]));
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -513,7 +514,9 @@ fn loading_against_a_vocabulary_refuses_unknown_names_and_lists_them() {
     let listed = Value::List(only_builtins.check(&p.references()).iter().map(Reference::to_value).collect());
     assert_eq!(e.details.get("unresolved"), Some(&listed));
     assert_eq!(e.details.get("package_id").and_then(Value::as_str), Some("example:depot"));
-    assert_eq!(listed.as_list().unwrap().len(), 41);
+    // The package's own names, and `witnessed`: the policy is NEXUS's, not the engine's, so the engine alone does not resolve it.
+    assert_eq!(listed.as_list().unwrap().len(), 42);
+    assert!(listed.as_list().unwrap().iter().any(|r| r.get("kind").and_then(Value::as_str) == Some("observer_policy") && r.get("id").and_then(Value::as_str) == Some(edict::WITNESSED)));
 
     // A malformed package is still refused for what is wrong with it, before any name is looked up.
     let mut broken = document.clone();
@@ -583,3 +586,30 @@ fn the_record_fields_that_hold_shared_names_are_the_ones_the_engine_writes() {
         }
     }
 }
+
+#[test]
+fn the_observer_policies_are_nexus_names_and_the_readability_rule_is_nexus() {
+    // Rule 2, D6: `public` and `witnessed` are the provider contract's (NEXUS 8). EDICT uses both names and
+    // defines neither; the one rule that decides who reads an event is NEXUS's event_readable.
+    assert_eq!(edict::WITNESSED, nexus::provider::WITNESSED);
+    assert_eq!(edict::world::PUBLIC, nexus::provider::PUBLIC_POLICY);
+    assert_eq!(builtin_vocabulary().of_kind(SymbolKind::ObserverPolicy).count(), 0, "the engine defines no observer policy");
+    assert!(nexus::builtin_vocabulary().contains(SymbolKind::ObserverPolicy, edict::WITNESSED));
+    let ev = nexus::Event {
+        event_id: "edict:w:event:1".into(),
+        source: "edict:w".into(),
+        sequence: 1,
+        tick: 3,
+        event_type: "example:brawl".into(),
+        actor_id: None,
+        subject_ids: vec![],
+        payload: def(&[("witnesses", Value::List(vec![s("individual:1")]))]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: edict::WITNESSED.into(),
+        schema_version: 1,
+    };
+    assert!(edict::event_readable(&ev, &nexus::Observer::scoped("individual:1", &[])));
+    assert!(!edict::event_readable(&ev, &nexus::Observer::scoped("individual:2", &[])));
+}
+
