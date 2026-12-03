@@ -2356,6 +2356,9 @@ impl Provider for World {
             family::HISTORY,
             family::RELATIONSHIPS,
             family::CAPABILITIES,
+            // Persistent beliefs are the world's in the integrated profile (NEXUS 7), with authorised updates from
+            // agency: an agency that sees this scope asks the world to record what its actors believe.
+            family::BELIEFS,
         ]
         .iter()
         .map(|s| s.to_string())

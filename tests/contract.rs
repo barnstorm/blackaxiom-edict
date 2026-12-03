@@ -24,6 +24,7 @@ fn edict_answers_shared_queries_declares_family_scopes_and_runs_in_composition()
     let desc = w.describe();
     assert!(desc.authority_scopes.contains(&family::ENTITIES.to_string()));
     assert!(desc.authority_scopes.contains(&family::FACTS.to_string()));
+    assert!(desc.authority_scopes.contains(&family::BELIEFS.to_string()), "the world owns persistent beliefs in the integrated profile (NEXUS 7) and says so through the contract");
     assert!(desc.authority_scopes.iter().all(|s| !s.starts_with("edict:")), "scopes must be shared family names");
 
     w.submit_command(&cmd("c1", "core:create_individual", Value::map([("id", "ind:alice".into()), ("display_name", "Alice".into())]))).unwrap();
