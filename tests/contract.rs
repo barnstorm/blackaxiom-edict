@@ -61,6 +61,23 @@ fn edict_answers_shared_queries_declares_family_scopes_and_runs_in_composition()
     let facts = w.query_at(None, &SharedQuery::Facts { subject: Some("market:1".into()), predicate: Some("open".into()) }.to_value(), &obs).unwrap();
     assert_eq!(facts.items.len(), 1);
 
+    // What a holder believes, as the world keeps it (an agency's projection reads this beside `belief.updated`):
+    // the holder's own observer reads it, another holder's does not, an unrestricted one does.
+    w.submit_command(&cmd("c8b", "core:set_belief", Value::map([("holder", "ind:alice".into()), ("proposition", Value::map([("subject", "shelf:1".into()), ("predicate", "stock".into()), ("value", "low".into())])), ("confidence", 700.into())]))).unwrap();
+    Advance::advance_to(&mut w, 2, 100).unwrap();
+    let beliefs = |obs: &Observer| w.query_at(None, &SharedQuery::Beliefs { holder: "ind:alice".into(), subject: None }.to_value(), obs).unwrap().items;
+    let own = beliefs(&Observer::scoped("ind:alice", &["belief:ind:alice"]));
+    assert_eq!(own.len(), 2, "the fact belief and the proposition belief");
+    let stock = own.iter().find(|b| b.get("predicate").and_then(Value::as_str) == Some("stock")).expect("the proposition belief");
+    assert_eq!(stock.get("holder").and_then(Value::as_str), Some("ind:alice"));
+    assert_eq!(stock.get("subject").and_then(Value::as_str), Some("shelf:1"));
+    assert_eq!(stock.get("value").and_then(Value::as_str), Some("low"));
+    assert_eq!(stock.get("confidence").and_then(Value::as_int), Some(700));
+    assert!(beliefs(&Observer::scoped("ind:bob", &["belief:ind:bob"])).is_empty(), "another holder's observer reads nothing");
+    assert_eq!(beliefs(&Observer::unrestricted("t")).len(), 2);
+    let one = w.query_at(None, &SharedQuery::Beliefs { holder: "ind:alice".into(), subject: Some("shelf:1".into()) }.to_value(), &obs).unwrap();
+    assert_eq!(one.items.len(), 1, "filtered by subject");
+
     // Checkpoint trait round-trip
     let h1 = Checkpoint::state_hash(&w);
     let cp = Checkpoint::export_checkpoint(&w).unwrap();

@@ -2239,6 +2239,31 @@ impl World {
                 };
                 found.map(|v| vec![Value::map([("value", v)])]).unwrap_or_default()
             }
+            // What a holder believes, as the world keeps it (NEXUS 7: the world owns persistent beliefs in the
+            // integrated profile). The holder's belief policy scopes it: another holder's observer reads nothing.
+            nexus::SharedQuery::Beliefs { holder, subject } => {
+                if !observer.may_read(&crate::domain::belief_policy(&holder)) {
+                    Vec::new()
+                } else {
+                    self.state
+                        .recs("beliefs")
+                        .filter(|(_, b)| {
+                            b.get("holder").and_then(Value::as_str) == Some(holder.as_str())
+                                && subject.as_deref().map_or(true, |s| b.get("subject").and_then(Value::as_str) == Some(s))
+                        })
+                        .map(|(id, b)| {
+                            let mut m = std::collections::BTreeMap::new();
+                            m.insert("id".to_string(), id.as_str().into());
+                            for k in ["holder", "subject", "predicate", "value", "confidence", "sources", "fact", "last_channel"] {
+                                if let Some(v) = b.get(k) {
+                                    m.insert(k.to_string(), v.clone());
+                                }
+                            }
+                            Value::Map(m)
+                        })
+                        .collect()
+                }
+            }
         };
         Ok(ProjectionPage { frontier: self.frontier(), items })
     }
