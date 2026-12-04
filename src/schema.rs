@@ -346,6 +346,12 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
         emits: &["belief.updated"],
     },
     CommandSpec {
+        command: "core:set_beliefs",
+        summary: "Record several beliefs of one holder as one command (a fact or a proposition, a confidence, a source and a channel each)",
+        params: &[req("holder", "individual"), req("beliefs", "belief_list")],
+        emits: &["beliefs.updated"],
+    },
+    CommandSpec {
         command: "core:create_channel",
         summary: "Create an information channel with a delay and a reliability",
         params: &[req("id", "new_id"), opt("delay", "integer"), opt("reliability", "integer"), opt("senders", "string_list"), opt("recipients", "string_list")],
@@ -460,7 +466,8 @@ pub fn param_symbol(command: &str, param: &str) -> Option<(SymbolKind, NameShape
 pub const SOCIETY_EVENTS: &[EventSpec] = &[
     EventSpec { event_type: "authority.granted", summary: "Authority granted", fields: &[("id", "value"), ("effect", "value")] },
     EventSpec { event_type: "authority.revoked", summary: "Authority revoked", fields: &[("id", "value")] },
-    EventSpec { event_type: "belief.updated", summary: "Belief updated", fields: &[("id", "value")] },
+    EventSpec { event_type: "belief.updated", summary: "A holder's belief recorded or revised", fields: &[("id", "value"), ("holder", "value"), ("subject", "value"), ("predicate", "value"), ("value", "value"), ("confidence", "value"), ("sources", "value")] },
+    EventSpec { event_type: "beliefs.updated", summary: "Several of a holder's beliefs recorded as one command", fields: &[("holder", "value"), ("beliefs", "value")] },
     EventSpec { event_type: "channel.created", summary: "Channel created", fields: &[("id", "value")] },
     EventSpec { event_type: "commitment.accepted", summary: "Commitment accepted", fields: &[("id", "value"), ("from", "value")] },
     EventSpec { event_type: "commitment.breached", summary: "Commitment breached", fields: &[("id", "value"), ("from", "value")] },

@@ -28,6 +28,7 @@ fn society_command_signatures_match_the_engine() {
                 "bool" => true.into(),
                 "string_list" | "capability_list" | "action_list" | "reservation_list" => Value::List(vec![s("x")]),
                 "map" | "attribute_map" => Value::Map(BTreeMap::new()),
+                "belief_list" => Value::List(vec![Value::map([("proposition", Value::map([("subject", s("x")), ("predicate", s("x")), ("value", s("x"))])), ("confidence", 1.into())])]),
                 _ => s("x"),
             }
         };

@@ -39,6 +39,7 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:assert_fact",
     "core:update_fact",
     "core:set_belief",
+    "core:set_beliefs",
     "core:create_channel",
     "core:transmit_information",
     "core:set_dimension",

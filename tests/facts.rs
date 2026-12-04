@@ -2,7 +2,7 @@
 //! validity interval and a source event. Historical facts never change; a correction is a new fact (spec 20).
 
 use edict::*;
-use nexus::{Intent, Observer, SharedQuery, Status, Value};
+use nexus::{Intent, Observer, Provider, SharedQuery, Status, Value};
 
 fn cmd(id: &str, ty: &str, p: Value) -> Intent {
     Intent { operation_id: id.into(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: p }
@@ -184,3 +184,57 @@ fn a_belief_may_be_about_a_proposition_the_world_holds_no_fact_for() {
     assert_eq!(t.run("core:set_belief", &[("holder", s("individual:a")), ("proposition", Value::map([("subject", s("shelf:1")), ("predicate", s("example:stock"))])), ("confidence", 500.into())]), Status::Rejected, "a proposition says its value");
 }
 
+
+#[test]
+fn a_batch_of_beliefs_for_one_holder_is_one_command_and_one_event() {
+    // NEXUS 16 (bulk, not a record at a time): an actor that forms several beliefs in a tick puts them to the world
+    // as one command, and the world answers with one event; each belief is recorded exactly as the single command
+    // records it, under the same id, with the same combination of sources.
+    let mut w = World::create(WorldConfig::new("batch", 3), Content::new()).unwrap();
+    w.submit_command(&cmd("p", "core:create_individual", Value::map([("id", s("person:a")), ("display_name", s("A"))]))).unwrap();
+    w.step().unwrap();
+    let prop = |subject: &str, predicate: &str, value: &str, confidence: i64, source: &str| {
+        Value::map([("proposition", Value::map([("subject", s(subject)), ("predicate", s(predicate)), ("value", s(value))])), ("confidence", confidence.into()), ("source", s(source))])
+    };
+    let batch = |source: &str| Value::map([("holder", s("person:a")), ("beliefs", Value::List(vec![prop("shelf:1", "example:stock", "low", 700, source), prop("shelf:2", "example:stock", "empty", 500, source)]))]);
+    assert_eq!(w.submit_command(&cmd("b1", "core:set_beliefs", batch("perception:stock"))).unwrap().status, Status::Queued);
+    w.step().unwrap();
+    let obs = Observer::unrestricted("t");
+    let all = w.query_at(None, &SharedQuery::Beliefs { holder: "person:a".into(), subject: None }.to_value(), &obs).unwrap();
+    assert_eq!(all.items.len(), 2, "each belief of the batch is a record");
+    let stock = all.items.iter().find(|b| b.get("subject").and_then(Value::as_str) == Some("shelf:1")).unwrap();
+    assert_eq!((stock.get("id").and_then(Value::as_str), stock.get("confidence").and_then(Value::as_int)), (Some("belief:person:a:shelf:1:example:stock"), Some(700)));
+    assert_eq!(stock.get("sources"), Some(&Value::List(vec![s("perception:stock")])));
+    let singles = w.events().iter().filter(|e| e.event_type == "belief.updated").count();
+    let batches = w.events().iter().filter(|e| e.event_type == "beliefs.updated").cloned().collect::<Vec<_>>();
+    assert_eq!((singles, batches.len()), (0, 1), "one event for the batch, none per belief");
+    let ev = &batches[0];
+    assert_eq!(ev.visibility, "belief:person:a", "only the holder reads it");
+    assert_eq!(ev.subject_ids, vec!["person:a".to_string()]);
+    let listed = ev.payload.get("beliefs").and_then(Value::as_list).unwrap();
+    assert_eq!(listed.len(), 2);
+    for (i, (subject, predicate, value, confidence)) in [("shelf:1", "example:stock", "low", 700), ("shelf:2", "example:stock", "empty", 500)].into_iter().enumerate() {
+        for (k, v) in [("id", s(&format!("belief:person:a:{subject}:{predicate}"))), ("holder", s("person:a")), ("subject", s(subject)), ("predicate", s(predicate)), ("value", s(value)), ("confidence", Value::Int(confidence))] {
+            assert_eq!(listed[i].get(k), Some(&v), "beliefs[{i}].{k}");
+        }
+    }
+    // The same sources again corroborate nothing; a second source raises each as the single command would.
+    assert_eq!(w.submit_command(&cmd("b2", "core:set_beliefs", batch("perception:stock"))).unwrap().status, Status::Queued);
+    w.step().unwrap();
+    let all = w.query_at(None, &SharedQuery::Beliefs { holder: "person:a".into(), subject: Some("shelf:1".into()) }.to_value(), &obs).unwrap();
+    assert_eq!(all.items[0].get("confidence").and_then(Value::as_int), Some(700));
+    assert_eq!(w.submit_command(&cmd("b3", "core:set_beliefs", batch("rumour:b"))).unwrap().status, Status::Queued);
+    w.step().unwrap();
+    let all = w.query_at(None, &SharedQuery::Beliefs { holder: "person:a".into(), subject: Some("shelf:1".into()) }.to_value(), &obs).unwrap();
+    assert_eq!(all.items[0].get("confidence").and_then(Value::as_int), Some(910), "700 + (1000 - 700) * 700 / 1000: the entry's own confidence");
+    assert_eq!(all.items[0].get("sources"), Some(&Value::List(vec![s("perception:stock"), s("rumour:b")])));
+    // One bad entry refuses the whole batch, and nothing of it is recorded.
+    let bad = Value::map([("holder", s("person:a")), ("beliefs", Value::List(vec![prop("shelf:3", "example:stock", "low", 700, "x"), Value::map([("proposition", Value::map([("subject", s("shelf:4")), ("predicate", s("example:stock"))])), ("confidence", 700.into())])]))]);
+    let r = w.submit_command(&cmd("b4", "core:set_beliefs", bad)).unwrap();
+    assert_eq!((r.status.clone(), r.code), (Status::Rejected, Some(nexus::ErrorCode::InvalidSchema)));
+    w.step().unwrap();
+    assert!(w.query_at(None, &SharedQuery::Beliefs { holder: "person:a".into(), subject: Some("shelf:3".into()) }.to_value(), &obs).unwrap().items.is_empty());
+    // An empty batch is not a command.
+    let r = w.submit_command(&cmd("b5", "core:set_beliefs", Value::map([("holder", s("person:a")), ("beliefs", Value::List(vec![]))]))).unwrap();
+    assert_eq!((r.status, r.code), (Status::Rejected, Some(nexus::ErrorCode::InvalidSchema)));
+}

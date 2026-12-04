@@ -51,7 +51,7 @@ fn field_type(kind: &str) -> nexus::FieldType {
         "string" | "new_id" => nexus::FieldType::String,
         "entity" | "individual" | "account" | "relationship" | "record" => nexus::FieldType::Entity,
         "entity_type" | "resource" | "relationship_kind" | "dimension" | "event_type" | "predicate" | "action" | "authority_scope" => nexus::FieldType::Symbol,
-        "string_list" | "capability_list" | "action_list" | "reservation_list" => nexus::FieldType::List,
+        "string_list" | "capability_list" | "action_list" | "reservation_list" | "belief_list" => nexus::FieldType::List,
         "map" | "attribute_map" => nexus::FieldType::Map,
         "value" | "expression" => nexus::FieldType::Any,
         other => panic!("unmapped EDICT schema kind {other:?}"),
