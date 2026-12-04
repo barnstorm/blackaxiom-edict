@@ -27,6 +27,21 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The owner of every name the engine itself defines.
 pub const OWNER: &str = "edict:core";
 
+/// The owner of the topology capability names: the kinds of space a world can serve (ANIMUS 6.4). The world
+/// knows and describes its facts, so the names are the world's and not agency's (D6 follow-up, ruled
+/// 2026-12-04). A world advertises which of them it serves; the contract's queries for them are not answered yet.
+pub const TOPOLOGY_OWNER: &str = "edict:topology";
+
+/// The kinds of topology a world can serve, as `capability` names a world advertises and a consumer asks for.
+pub mod topology {
+    pub const LOCATIONS: &str = "topology.locations";
+    pub const CONNECTIVITY: &str = "topology.connectivity";
+    pub const ROUTE: &str = "topology.route";
+    pub const PROXIMITY: &str = "topology.proximity";
+    pub const CONDITIONS: &str = "topology.conditions";
+    pub const OPPORTUNITIES: &str = "topology.opportunities";
+}
+
 /// Fields of the engine's domain records that hold a shared name: `(collection, field, kind)`. A record query
 /// that matches one of them against a literal (`{"count": {"collection": "facts", "where": {"predicate": ...}}}`)
 /// uses that name.
@@ -92,8 +107,9 @@ fn builtin(kind: SymbolKind, id: &str, definition: Value) -> Symbol {
 /// - no `observer_policy`: `public` and `witnessed` are the provider contract's, owned by NEXUS;
 /// - the `unit` of a resource whose definition names none.
 ///
-/// The engine defines no resource, attribute, relationship, predicate, capability, authority scope, result type,
-/// time type or transition: those are content.
+/// The engine defines no resource, attribute, relationship, predicate, authority scope, result type,
+/// time type or transition: those are content. The exception is [`topology`]: the six `capability` names of the
+/// kinds of space a world can serve, owned by [`TOPOLOGY_OWNER`] as the world's names (D6, ruled 2026-12-04).
 pub fn builtin_vocabulary() -> Vocabulary {
     let mut v = Vocabulary::new();
     let mut define = |s: Symbol| v.define(s).expect("the engine's own names do not conflict");
@@ -105,6 +121,22 @@ pub fn builtin_vocabulary() -> Vocabulary {
     }
     define(builtin(SymbolKind::EntityType, INDIVIDUAL_TYPE, object(vec![])).with_label("An entity that can hold goals, beliefs, resources and relationships"));
     define(builtin(SymbolKind::Unit, DEFAULT_UNIT, object(vec![])).with_label("The unit of a resource that names none"));
+    // The kinds of topology a world can serve (ANIMUS 6.4), as `capability` names a world advertises and a
+    // consumer asks for. The world knows and describes its facts, so the names are the world's (D6, ruled
+    // 2026-12-04). Which kinds this engine serves it advertises through the contract; it answers none yet.
+    for (name, label) in [
+        (topology::LOCATIONS, "Semantic locations and containment"),
+        (topology::CONNECTIVITY, "Connectivity and traversal cost"),
+        (topology::ROUTE, "Route estimation and route validation"),
+        (topology::PROXIMITY, "Spatial queries and proximity"),
+        (topology::CONDITIONS, "Environmental conditions"),
+        (topology::OPPORTUNITIES, "Resource availability and interaction opportunities"),
+    ] {
+        let symbol = Symbol::new(SymbolKind::Capability, name, TOPOLOGY_OWNER, env!("CARGO_PKG_VERSION"), object(vec![]))
+            .expect("a topology name is well formed")
+            .with_label(label);
+        define(symbol);
+    }
     v
 }
 

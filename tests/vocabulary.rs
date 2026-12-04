@@ -4,7 +4,7 @@
 //! against a vocabulary when it is loaded. Without a vocabulary the engine loads a package as it always did.
 
 use edict::ops::{COMMAND_TYPES, EMIT};
-use edict::vocabulary::{builtin_vocabulary, OWNER, RECORD_FIELD_SYMBOLS};
+use edict::vocabulary::{builtin_vocabulary, topology, OWNER, RECORD_FIELD_SYMBOLS, TOPOLOGY_OWNER};
 use edict::{scenario, schema, DomainProfile, ResourceDef, WorldPackage};
 use nexus::{json, ErrorCode, Intent, Reference, Symbol, SymbolKind, Value, Vocabulary};
 use std::collections::BTreeSet;
@@ -66,9 +66,16 @@ fn vocabulary_of(own: &[(SymbolKind, &str, Value)], owner: &str, without: Option
 fn the_built_in_names_are_a_vocabulary_that_round_trips() {
     let v = builtin_vocabulary();
     assert_eq!(OWNER, "edict:core");
+    assert_eq!(TOPOLOGY_OWNER, "edict:topology");
     assert_eq!(env!("CARGO_PKG_VERSION"), edict::state::ENGINE_VERSION, "one version for the crate and the engine");
     for sym in v.symbols() {
-        assert_eq!((sym.owner.as_str(), sym.version.as_str()), ("edict:core", env!("CARGO_PKG_VERSION")), "{}", sym.id);
+        assert!(
+            (sym.owner.as_str() == OWNER || sym.owner.as_str() == TOPOLOGY_OWNER) && sym.version.as_str() == env!("CARGO_PKG_VERSION"),
+            "{} is owned by {} at {}",
+            sym.id,
+            sym.owner.as_str(),
+            sym.version.as_str()
+        );
     }
     assert!(v.unresolved_in_definitions().is_empty(), "{:?}", v.unresolved_in_definitions());
 
@@ -78,7 +85,11 @@ fn the_built_in_names_are_a_vocabulary_that_round_trips() {
     again.add_file(&json::parse(&text).unwrap()).unwrap();
     assert_eq!(again.hash(), v.hash());
     assert_eq!(json::encode(&again.to_file(OWNER, env!("CARGO_PKG_VERSION"))), text);
-    assert_eq!(again.local(OWNER).count(), v.len(), "every built-in is owned by the engine");
+    assert_eq!(
+        again.local(OWNER).count() + again.local(TOPOLOGY_OWNER).count(),
+        v.len(),
+        "every built-in is owned by the engine under one of its two owners"
+    );
 }
 
 #[test]
@@ -146,9 +157,14 @@ fn the_built_in_vocabulary_holds_the_catalog_and_nothing_invented() {
     assert_eq!(of(SymbolKind::ObserverPolicy), Vec::<&str>::new());
     assert_eq!(of(SymbolKind::Unit), ["unit"]);
 
-    // The engine defines no resource, predicate, capability or other name: those are content.
+    // The one exception to "the engine defines no capability": the six topology names a world can serve
+    // (ANIMUS 6.4). The world knows and describes its facts, so the names are the world's, owned
+    // edict:topology (D6 follow-up, ruled 2026-12-04). Which kinds this engine serves it advertises through
+    // the contract; the contract answers none of them yet.
+    assert_eq!(of(SymbolKind::Capability), ["topology.conditions", "topology.connectivity", "topology.locations", "topology.opportunities", "topology.proximity", "topology.route"]);
+    assert!(v.of_kind(SymbolKind::Capability).all(|s| s.owner == TOPOLOGY_OWNER), "the topology names are the world's, not edict:core's");
     let kinds: BTreeSet<&str> = v.symbols().map(|x| x.kind.as_str()).collect();
-    assert_eq!(kinds, BTreeSet::from(["action", "entity_type", "event", "unit"]));
+    assert_eq!(kinds, BTreeSet::from(["action", "capability", "entity_type", "event", "unit"]));
 }
 
 // ---------------------------------------------------------------------------------------------------------
