@@ -9,7 +9,7 @@ fn s(x: &str) -> Value {
 }
 
 fn cmd(id: &str, ty: &str, p: Value) -> Intent {
-    Intent { operation_id: id.into(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: p }
+    Intent { operation_id: id.into(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: p }
 }
 
 /// Submits one command, steps a tick, and returns its receipt.
@@ -130,13 +130,13 @@ fn an_event_is_seen_by_those_present_and_by_those_it_happened_to() {
     assert!(w.events().iter().any(|e| e.event_type == "individual.departed" && e.visibility == "public"));
 
     // Reading: a witness may, someone elsewhere may not, the host may.
-    let seen = |w: &World, o: &Observer| w.read_events(0, 1000, o).unwrap().events.iter().any(|e| e.event_id == ev.event_id);
+    let seen = |w: &World, o: &Observer| w.read_events(nexus::journal::WORLD, 0, None, &nexus::EventFilter::any(), o, 1000).unwrap().events.iter().any(|e| e.event_id == ev.event_id);
     assert!(seen(&w, &Observer::scoped("person:a", &[])));
     assert!(!seen(&w, &Observer::scoped("person:c", &[])));
     assert!(seen(&w, &Observer::unrestricted("host")));
     let filter = EventFilter { event_type: Some("individual.deactivated".into()), ..EventFilter::default() };
-    assert_eq!(w.query_events(0, 1000, &filter, &Observer::scoped("person:c", &[])).unwrap().events.len(), 0);
-    assert_eq!(w.query_events(0, 1000, &filter, &Observer::scoped("person:a", &[])).unwrap().events.len(), 1);
+    assert_eq!(w.read_events(nexus::journal::WORLD, 0, None, &filter, &Observer::scoped("person:c", &[]), 1000).unwrap().events.len(), 0);
+    assert_eq!(w.read_events(nexus::journal::WORLD, 0, None, &filter, &Observer::scoped("person:a", &[]), 1000).unwrap().events.len(), 1);
 
     // Any event may be emitted as witnessed, at a named place.
     let p = Value::map([

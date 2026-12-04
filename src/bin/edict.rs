@@ -35,7 +35,7 @@ fn load(path: &str) -> Result<World, String> {
 }
 
 fn mk(id: String, ty: &str, p: Value) -> Intent {
-    Intent { operation_id: id, issuer_id: "host:bench".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: p }
+    Intent { operation_id: id, issuer_id: "host:bench".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: p }
 }
 
 fn run() -> Result<(), String> {

@@ -246,7 +246,7 @@ impl InitialRecords {
                         action_type: command.into(),
                         schema_version: 1,
                         effective_tick: None,
-                        expected_revision: None,
+                        expected_revisions: Default::default(),
                         execution_epoch: None,
                         parameters: params,
                     });

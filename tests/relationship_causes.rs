@@ -11,7 +11,7 @@ use edict::*;
 use nexus::{ErrorCode, Intent, Status, Tick, Value};
 
 fn cmd(id: &str, ty: &str, p: Value) -> Intent {
-    Intent { operation_id: id.into(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: p }
+    Intent { operation_id: id.into(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: p }
 }
 
 fn s(x: &str) -> Value {

@@ -10,7 +10,7 @@ fn cmd(id: &str, ty: &str, params: Value) -> Intent {
         action_type: ty.into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: params,
     }
@@ -102,6 +102,31 @@ fn rules_build_the_world_and_ledger_conserves() {
 }
 
 #[test]
+fn an_intent_names_the_revision_its_world_is_expected_at_and_a_mismatch_changes_nothing() {
+    // NEXUS 9: expected_revisions is one revision per authority, by provider instance id. The world compares its
+    // own; another authority's is not its to check. A mismatch is a rejection that changes nothing.
+    let mut w = run_settlement(7, 1);
+    let id = w.instance_id();
+    // A refusal is receipted (the receipt is state); the world itself does not move: same revision, no event.
+    let (before_rev, before_events) = (w.revision(), w.events().len());
+    let mut intent = cmd("host:rev", "core:emit", Value::map([("event_type", "example:ping".into())]));
+    intent.expected_revisions.insert(id.clone(), "r999999".into());
+    let r = w.submit_command(&intent).unwrap();
+    assert_eq!((r.status.clone(), r.code), (Status::Rejected, Some(ErrorCode::RevisionConflict)));
+    assert_eq!((w.revision(), w.events().len()), (before_rev, before_events), "nothing changed");
+    // The world's revision: accepted, and a retry with new preconditions is the same operation (same receipt id).
+    intent.expected_revisions.insert(id.clone(), w.revision());
+    let r2 = w.submit_command(&intent).unwrap();
+    assert_eq!(r2.status, Status::Rejected, "the first refusal is the receipt the operation id keeps (NEXUS 9: the original receipt)");
+    let mut fresh = cmd("host:rev2", "core:emit", Value::map([("event_type", "example:ping".into())]));
+    fresh.expected_revisions.insert(id.clone(), w.revision());
+    assert_eq!(w.submit_command(&fresh).unwrap().status, Status::Queued);
+    let mut other = cmd("host:rev3", "core:emit", Value::map([("event_type", "example:ping".into())]));
+    other.expected_revisions.insert("alife:1".into(), "r0".into());
+    assert_eq!(w.submit_command(&other).unwrap().status, Status::Queued, "another authority's revision is not this world's to check");
+}
+
+#[test]
 fn events_have_causal_links_and_visibility() {
     let mut w = run_settlement(7, 1);
     let created = w.events().iter().find(|e| e.event_type == "account.created").unwrap();
@@ -113,11 +138,11 @@ fn events_have_causal_links_and_visibility() {
     w.submit_command(&cmd("host:secret", "core:emit", Value::map([("event_type", "example:secret".into()), ("visibility", "policy:council".into())]))).unwrap();
     w.step().unwrap();
     let head = w.frontier().cursor;
-    let scoped = w.read_events(head - 1, 10, &Observer::scoped("npc", &[])).unwrap();
+    let scoped = w.read_events(nexus::journal::WORLD, head - 1, None, &nexus::EventFilter::any(), &Observer::scoped("npc", &[]), 10).unwrap();
     assert!(scoped.events.is_empty());
     assert_eq!(scoped.next_cursor, head);
-    assert_eq!(w.read_events(head - 1, 10, &Observer::scoped("c", &["policy:council"])).unwrap().events.len(), 1);
-    assert_eq!(w.read_events(head + 1, 10, &Observer::unrestricted("x")).unwrap_err().code, ErrorCode::StaleCursor);
+    assert_eq!(w.read_events(nexus::journal::WORLD, head - 1, None, &nexus::EventFilter::any(), &Observer::scoped("c", &["policy:council"]), 10).unwrap().events.len(), 1);
+    assert_eq!(w.read_events(nexus::journal::WORLD, head + 1, None, &nexus::EventFilter::any(), &Observer::unrestricted("x"), 10).unwrap_err().code, ErrorCode::StaleCursor);
 }
 
 #[test]
@@ -137,7 +162,7 @@ fn idempotency_revision_and_authority() {
     stranger.issuer_id = "host:evil".into();
     assert_eq!(w.submit_command(&stranger).unwrap().code, Some(ErrorCode::NotAuthorised));
     let mut stale = agent(3);
-    stale.expected_revision = Some("r99".into());
+    stale.expected_revisions.insert(w.instance_id(), "r99".into());
     assert_eq!(w.submit_command(&stale).unwrap().code, Some(ErrorCode::RevisionConflict));
     assert_eq!(w.submit_command(&cmd("host:bad", "core:nope", Value::map([]))).unwrap().code, Some(ErrorCode::InvalidSchema));
     w.step().unwrap();

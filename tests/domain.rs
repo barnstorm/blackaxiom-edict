@@ -2,7 +2,7 @@ use edict::*;
 use nexus::{json, Intent, Observer, Status, Value};
 
 fn cmd(id: &str, ty: &str, p: Value) -> Intent {
-    Intent { operation_id: id.into(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: p }
+    Intent { operation_id: id.into(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: p }
 }
 
 fn world() -> World {
@@ -88,7 +88,7 @@ fn institutions_offices_authority_and_decisions() {
 
     let decide = |w: &mut World, proc: &str, votes: Value| {
         run(w, "core:institution_decide", Value::map([("institution", s("inst:council")), ("proposal", s("p")), ("procedure", s(proc)), ("votes", votes)]));
-        let ev = w.read_events(0, 100000, &Observer::unrestricted("t")).unwrap().events;
+        let ev = w.read_events(nexus::journal::WORLD, 0, None, &nexus::EventFilter::any(), &Observer::unrestricted("t"), 100000).unwrap().events;
         ev.iter().rev().find(|e| e.event_type == "institution.decided").unwrap().payload.get("outcome").unwrap().as_str().unwrap().to_string()
     };
     let v = |a: &str, b: &str, c: &str| Value::map([("person:1", s(a)), ("person:2", s(b)), ("person:3", s(c))]);
@@ -108,7 +108,7 @@ fn institutions_offices_authority_and_decisions() {
     assert_eq!(run(&mut w, "core:deactivate_individual", Value::map([("individual", s("person:1"))])), Status::Completed);
     let office = w.state().rec("offices", "office:chair").unwrap();
     assert_eq!(office.get("holder"), Some(&Value::Null));
-    let ev = w.read_events(0, 100000, &Observer::unrestricted("t")).unwrap().events;
+    let ev = w.read_events(nexus::journal::WORLD, 0, None, &nexus::EventFilter::any(), &Observer::unrestricted("t"), 100000).unwrap().events;
     assert!(ev.iter().any(|e| e.event_type == "office.vacated"));
     assert_eq!(run(&mut w, "core:appoint", Value::map([("office", s("office:chair")), ("individual", s("person:1"))])), Status::Failed);
 }
@@ -165,7 +165,7 @@ fn beliefs_are_scoped_and_not_corroborated_by_repetition() {
     assert_eq!(ask(Observer::scoped("person:1", &[])), 1);
     assert_eq!(ask(Observer::scoped("person:2", &[])), 0);
     assert_eq!(ask(Observer::unrestricted("host")), 1);
-    let ev = |obs: &Observer| w.read_events(0, 1000, obs).unwrap().events.iter().filter(|e| e.event_type == "belief.updated").count();
+    let ev = |obs: &Observer| w.read_events(nexus::journal::WORLD, 0, None, &nexus::EventFilter::any(), obs, 1000).unwrap().events.iter().filter(|e| e.event_type == "belief.updated").count();
     assert_eq!(ev(&Observer::scoped("person:2", &[])), 0);
     assert_eq!(ev(&Observer::scoped("person:2", &["belief:person:1"])), 3);
 }

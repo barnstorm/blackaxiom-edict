@@ -20,7 +20,7 @@ fn consume(id: &str) -> Intent {
         action_type: "core:consume".into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: eat_params(),
     }
@@ -83,7 +83,7 @@ fn world() -> World {
         action_type: ty.into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: p,
     };
@@ -164,7 +164,7 @@ fn foraging_world() -> World {
     let mut w = World::create(WorldConfig::new("ed_a020", 1), c).unwrap();
     let cmd = |id: &str, ty: &str, p: Value| Intent {
         operation_id: id.into(), issuer_id: "host".into(), actor_ref: None, action_type: ty.into(), schema_version: 1,
-        effective_tick: None, expected_revision: None, execution_epoch: None, parameters: p,
+        effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: p,
     };
     for who in ["person:1", "person:2"] {
         w.submit_command(&cmd(&format!("i:{who}"), "core:create_individual", Value::map([("id", who.into()), ("display_name", who.into()), ("capabilities", Value::List(vec![Value::from("forager")]))]))).unwrap();

@@ -48,15 +48,8 @@ impl WorldConfig {
     }
 }
 
-/// Filter for journal queries (spec 20).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EventFilter {
-    pub min_tick: Option<Tick>,
-    pub max_tick: Option<Tick>,
-    pub entity_id: Option<String>,
-    pub event_type: Option<String>,
-    pub correlation_id: Option<String>,
-}
+/// Which events a journal read returns: NEXUS's one filter shape (spec 20's filtered journal query).
+pub use nexus::EventFilter;
 
 /// Autonomous intent collected at phase 6 and resolved in stable order at phase 7 (spec 15.1, 15.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,8 +174,8 @@ impl Provider for PhaseView<'_> {
         self.0.query_at(frontier, query, observer)
     }
 
-    fn read_events(&self, after: nexus::Cursor, limit: usize, observer: &Observer) -> Result<EventPage> {
-        World::read_events(self.0, after, limit, observer)
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
+        World::read_events(self.0, scope, after, through, filter, observer, limit)
     }
 
     fn validate(&self, _intent: &Intent) -> Result<ValidationResult> {
@@ -656,11 +649,8 @@ impl World {
     // ---------------------------------------------------------------- commands
 
     pub fn submit_command(&mut self, intent: &Intent) -> Result<Receipt> {
-        // Scheduling hints are excluded so a replayed (tick-resolved) command hashes like the original.
-        let mut canonical = intent.clone();
-        canonical.effective_tick = None;
-        canonical.expected_revision = None;
-        let hash = canonical.payload_hash();
+        // The tick and the expected revisions are preconditions, not payload (NEXUS 9): a replayed command hashes like the original.
+        let hash = intent.payload_hash();
         if let Some(st) = self.state.receipts.get(&intent.operation_id) {
             if st.payload_hash == hash {
                 return Ok(st.receipt.clone());
@@ -675,7 +665,6 @@ impl World {
                 let r = Receipt::new(&intent.operation_id, Status::Queued);
                 let mut logged = intent.clone();
                 logged.effective_tick = Some(tick);
-                logged.expected_revision = None;
                 self.log.push(logged.clone());
                 let seq = self.state.next_sched;
                 self.state.next_sched += 1;
@@ -723,8 +712,9 @@ impl World {
         if tick <= self.state.tick {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("effective tick {tick} has passed (world at {})", self.state.tick)));
         }
-        if let Some(r) = &intent.expected_revision {
-            if *r != self.revision() {
+        // The revision this world is expected at, by its instance id (NEXUS 9); another authority's is not ours to check.
+        if let Some(r) = intent.expected_revisions.get(&self.instance_id()) {
+            if r != &self.revision() {
                 return Err(NexusError::new(ErrorCode::RevisionConflict, format!("expected {r}, world is at {}", self.revision())));
             }
         }
@@ -767,10 +757,7 @@ impl World {
         } else {
             due_tick
         };
-        let mut canonical = intent.clone();
-        canonical.effective_tick = None;
-        canonical.expected_revision = None;
-        let hash = canonical.payload_hash();
+        let hash = intent.payload_hash();
         let r = Receipt::new(&intent.operation_id, Status::Queued);
         let seq = self.state.next_sched;
         self.state.next_sched += 1;
@@ -1736,7 +1723,7 @@ impl World {
             "changes_since" => {
                 let after = query.get("cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
                 let lim = query.get("limit").and_then(Value::as_int).unwrap_or(1000).max(0) as usize;
-                let page = self.read_events(after, lim, observer)?;
+                let page = self.read_events(nexus::journal::WORLD, after, None, &EventFilter::any(), observer, lim)?;
                 for ev in page.events {
                     items.push(ev.to_value());
                 }
@@ -1792,56 +1779,21 @@ impl World {
         Ok((page, next_cursor))
     }
 
-    pub fn read_events(&self, after: u64, limit: usize, observer: &Observer) -> Result<EventPage> {
+    /// The world journal after `after` through `through` (none: the head) that pass `filter` and that `observer`
+    /// may read, examining at most `limit` events (NEXUS 8). The cursor advances past what is not returned.
+    pub fn read_events(&self, scope: &str, after: u64, through: Option<u64>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
+        if scope != nexus::journal::WORLD {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("the world keeps the {} journal, not {scope}", nexus::journal::WORLD)));
+        }
         let head = self.state.next_event_seq - 1;
-        if after > head {
-            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} is beyond the journal head {head}")));
+        let through = through.unwrap_or(head);
+        if after > head || through > head {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
         }
-        let slice = &self.journal[after as usize..];
-        let slice = &slice[..slice.len().min(limit)];
-        let events = slice.iter().filter(|e| event_readable(e, observer)).cloned().collect();
-        Ok(EventPage { events, next_cursor: after + slice.len() as u64, frontier: self.frontier() })
-    }
-
-    /// Filtered journal query by time range, entity, event type, and correlation ID (spec 20).
-    pub fn query_events(&self, after: u64, limit: usize, filter: &EventFilter, observer: &Observer) -> Result<EventPage> {
-        let head = self.state.next_event_seq - 1;
-        if after > head {
-            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} is beyond the journal head {head}")));
-        }
-        let mut events = Vec::new();
-        let mut scanned = 0u64;
-        for e in &self.journal[after as usize..] {
-            scanned += 1;
-            if !event_readable(e, observer) {
-                continue;
-            }
-            if filter.min_tick.map_or(false, |t| e.tick < t) || filter.max_tick.map_or(false, |t| e.tick > t) {
-                continue;
-            }
-            if let Some(et) = &filter.event_type {
-                if &e.event_type != et {
-                    continue;
-                }
-            }
-            if let Some(corr) = &filter.correlation_id {
-                if e.correlation_id.as_deref() != Some(corr.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(ent) = &filter.entity_id {
-                let in_actor = e.actor_id.as_deref() == Some(ent.as_str());
-                let in_subj = e.subject_ids.iter().any(|s| s == ent);
-                if !in_actor && !in_subj {
-                    continue;
-                }
-            }
-            events.push(e.clone());
-            if events.len() >= limit {
-                break;
-            }
-        }
-        Ok(EventPage { events, next_cursor: after + scanned, frontier: self.frontier() })
+        let end = through.min(after.saturating_add(limit as u64));
+        let slice = &self.journal[after as usize..end as usize];
+        let events = slice.iter().filter(|e| event_readable(e, observer) && filter.matches(e)).cloned().collect();
+        Ok(EventPage { events, next_cursor: end, frontier: self.frontier() })
     }
 
     /// Reads pending or accepted external tasks, optionally filtered by `kind` (spec 21).
@@ -2289,7 +2241,7 @@ impl nexus::ReservationProvider for World {
             action_type: "core:reserve".into(),
             schema_version: 1,
             effective_tick: None,
-            expected_revision: None,
+            expected_revisions: Default::default(),
             execution_epoch: Some(req.lease_epoch),
             parameters: Value::map([("account", req.owner.as_str().into()), ("resource", req.resource.as_str().into()), ("quantity", req.quantity.into())]),
         };
@@ -2313,7 +2265,7 @@ impl nexus::ReservationProvider for World {
             action_type: "core:release".into(),
             schema_version: 1,
             effective_tick: None,
-            expected_revision: None,
+            expected_revisions: Default::default(),
             execution_epoch: Some(lease_epoch),
             parameters: Value::map([("account", req.owner.as_str().into()), ("resource", req.resource.as_str().into()), ("quantity", req.quantity.into())]),
         };
@@ -2395,8 +2347,8 @@ impl Provider for World {
         self.query(query, observer)
     }
 
-    fn read_events(&self, after: nexus::Cursor, limit: usize, observer: &Observer) -> Result<EventPage> {
-        World::read_events(self, after, limit, observer)
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
+        World::read_events(self, scope, after, through, filter, observer, limit)
     }
 
     fn validate(&self, intent: &Intent) -> Result<ValidationResult> {

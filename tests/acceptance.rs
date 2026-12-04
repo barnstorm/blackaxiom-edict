@@ -13,7 +13,7 @@ fn cmd(id: &str, ty: &str, p: Value) -> Intent {
         action_type: ty.into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: p,
     }
@@ -436,6 +436,7 @@ fn at28_reference_scenario_invariants_reports_branch_and_conformance() {
     // NEXUS conformance checks
     conformance::check_stale_cursor(&w).unwrap();
     conformance::check_filtered_cursor(&w, "belief:person:1").unwrap();
+    conformance::check_scope_and_through(&w, nexus::journal::WORLD).unwrap();
 
     // Close summary
     let summary = w.close();
@@ -547,7 +548,7 @@ fn filtered_journal_pagination_and_projections() {
         event_type: Some("commitment.proposed".into()),
         ..Default::default()
     };
-    let evs = w.query_events(0, 100, &filter, &obs).unwrap();
+    let evs = w.read_events(nexus::journal::WORLD, 0, None, &filter, &obs, 100).unwrap();
     assert!(!evs.events.is_empty());
     assert!(evs.events.iter().all(|e| e.event_type == "commitment.proposed" && e.tick >= 2 && e.tick <= 10));
 

@@ -114,7 +114,7 @@ fn the_engine_commits_the_events_the_catalog_gained() {
     let mut run = |w: &mut World, ty: &str, p: Value| -> Vec<String> {
         n += 1;
         let id = format!("c:{n}");
-        let i = Intent { operation_id: id.clone(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: p };
+        let i = Intent { operation_id: id.clone(), issuer_id: "host:test".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: p };
         w.submit_command(&i).unwrap();
         w.step().unwrap();
         let r = w.command_status(&id).unwrap();

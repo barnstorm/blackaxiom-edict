@@ -59,7 +59,7 @@ fn ping(id: &str) -> Intent {
         action_type: "core:emit".into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: Value::map([("event_type", "example:ping".into())]),
     }
@@ -81,7 +81,7 @@ fn modules_react_through_the_transaction_manager_and_persist() {
     w.attach_modules(ModuleRegistry::load(vec![probe("a", &[])]).unwrap()).unwrap();
     w.submit_command(&ping("p1")).unwrap();
     w.advance_to(4, None).unwrap();
-    let evs = w.read_events(0, 1000, &Observer::unrestricted("t")).unwrap().events;
+    let evs = w.read_events(nexus::journal::WORLD, 0, None, &nexus::EventFilter::any(), &Observer::unrestricted("t"), 1000).unwrap().events;
     let pong = evs.iter().find(|e| e.event_type == "example:pong").unwrap();
     assert_eq!(pong.cause_event_ids.len(), 1);
     // an effect outside the manifest is reported and not committed

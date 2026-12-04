@@ -20,7 +20,7 @@ fn intent(id: &str, issuer: &str, ty: &str, p: Value) -> Intent {
         action_type: ty.into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: p,
     }

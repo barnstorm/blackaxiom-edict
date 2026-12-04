@@ -12,7 +12,7 @@ fn cmd(id: &str, ty: &str, params: Value) -> Intent {
         action_type: ty.into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: params,
     }
