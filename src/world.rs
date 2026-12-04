@@ -2193,6 +2193,26 @@ impl World {
             }
             // What a holder believes, as the world keeps it (NEXUS 7: the world owns persistent beliefs in the
             // integrated profile). The holder's belief policy scopes it: another holder's observer reads nothing.
+            // What a holder pursues, as the world keeps it (NEXUS 7: persistent goals are the world's, with authorised
+            // updates from agency); the status is the world's: active, completed, expired or cancelled.
+            nexus::SharedQuery::Goals { holder, name } => self
+                .state
+                .recs("goals")
+                .filter(|(_, g)| {
+                    g.get("individual").and_then(Value::as_str) == Some(holder.as_str()) && name.as_deref().map_or(true, |n| g.get("name").and_then(Value::as_str) == Some(n))
+                })
+                .map(|(id, g)| {
+                    let mut m = std::collections::BTreeMap::new();
+                    m.insert("id".to_string(), id.as_str().into());
+                    m.insert("holder".to_string(), holder.as_str().into());
+                    for k in ["name", "status", "deadline_tick", "priority"] {
+                        if let Some(v) = g.get(k) {
+                            m.insert(k.to_string(), v.clone());
+                        }
+                    }
+                    Value::Map(m)
+                })
+                .collect(),
             nexus::SharedQuery::Beliefs { holder, subject } => {
                 if !observer.may_read(&crate::domain::belief_policy(&holder)) {
                     Vec::new()
@@ -2308,9 +2328,10 @@ impl Provider for World {
             family::HISTORY,
             family::RELATIONSHIPS,
             family::CAPABILITIES,
-            // Persistent beliefs are the world's in the integrated profile (NEXUS 7), with authorised updates from
-            // agency: an agency that sees this scope asks the world to record what its actors believe.
+            // Persistent beliefs and goals are the world's in the integrated profile (NEXUS 7), with authorised updates
+            // from agency: an agency that sees these scopes asks the world to record what its actors believe and pursue.
             family::BELIEFS,
+            family::GOALS,
         ]
         .iter()
         .map(|s| s.to_string())

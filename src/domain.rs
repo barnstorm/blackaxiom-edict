@@ -189,6 +189,12 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
         "core:set_dimension" => {
             i_req(p, "value")?;
         }
+        "core:set_goal" => {
+            // Only the two statuses an authority writes: completed and expired are the world's own verdicts (spec 14.1).
+            if !matches!(s_opt(p, "status")?.as_deref(), None | Some("active") | Some("cancelled")) {
+                return Err(bad("status must be active or cancelled"));
+            }
+        }
         "core:define_fact" => {
             if !matches!(s_opt(p, "cardinality")?.as_deref(), None | Some("one") | Some("many")) {
                 return Err(bad("cardinality must be one or many"));
@@ -1229,9 +1235,21 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
             Ok(vec![dimension_changed(&from, &to, &dim, previous, value, reason)])
         }
         "core:set_goal" => {
+            // A goal is the world's record of what an individual pursues (spec 14.1); an actor's agency sets and
+            // cancels it through this command (NEXUS 7: authorised updates), and the world completes or expires
+            // what stays active. The event says whose and which, so a projection is written from it.
             let (ind, name) = (s_of(p, "individual")?, s_of(p, "name")?);
             active_individual(s, &ind)?;
             let id = format!("goal:{ind}:{name}");
+            let payload = Value::map([("id", id.as_str().into()), ("individual", ind.as_str().into()), ("name", name.as_str().into())]);
+            if s_opt(p, "status")?.as_deref() == Some("cancelled") {
+                // Cancelling names a goal and ends it; it does not invent its terms.
+                if s.rec("goals", &id).is_none() {
+                    return Err(unknown(&id));
+                }
+                s.update("goals", &id, vec![("status", "cancelled".into())]);
+                return Ok(vec![ev("goal.cancelled", vec![ind], payload)]);
+            }
             let deadline = i_opt(p, "deadline_tick")?.map_or(Value::Null, Value::from);
             let priority = i_opt(p, "priority")?.unwrap_or(100);
             let fields = vec![
@@ -1248,7 +1266,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
             } else {
                 s.put_new("goals", &id, "goal", fields);
             }
-            Ok(vec![ev("goal.set", vec![ind.clone()], Value::map([("id", id.as_str().into())]))])
+            Ok(vec![ev("goal.set", vec![ind], payload)])
         }
         "core:create_external_task" => {
             let id = new_id(s, "task", "external_tasks", s_opt(p, "id")?)?;
@@ -1761,10 +1779,12 @@ pub fn evaluate_goals(s: &mut State) -> Vec<Pending> {
     let mut out = Vec::new();
     for (id, g) in active_goals {
         let ind = field_str(&g, "individual").to_string();
+        // The event says whose goal and which, so a projection is written from it (NEXUS 7; ANIMUS A11).
+        let payload = Value::map([("id", id.as_str().into()), ("individual", ind.as_str().into()), ("name", field_str(&g, "name").into())]);
         if let Some(dl) = g.get("deadline_tick").and_then(Value::as_int) {
             if tick >= dl {
                 s.update("goals", &id, vec![("status", "expired".into())]);
-                out.push(ev("goal.expired", vec![id.clone(), ind], Value::map([("id", id.as_str().into())])));
+                out.push(ev("goal.expired", vec![id.clone(), ind], payload.clone()));
                 continue;
             }
         }
@@ -1773,7 +1793,7 @@ pub fn evaluate_goals(s: &mut State) -> Vec<Pending> {
                 if let Ok(expr) = crate::rules::Expr::parse(cond) {
                     if let Ok(Value::Bool(true)) = expr.eval(s, None) {
                         s.update("goals", &id, vec![("status", "completed".into())]);
-                        out.push(ev("goal.completed", vec![id.clone(), ind], Value::map([("id", id.as_str().into())])));
+                        out.push(ev("goal.completed", vec![id.clone(), ind], payload));
                     }
                 }
             }
