@@ -284,8 +284,8 @@ fn release_slots(s: &mut State, individual: &str, keep_place: Option<&str>, reas
         .collect();
     let mut out = Vec::new();
     for (slot, offer) in held {
-        if let Some(t) = s.records.get_mut("offer_slots") {
-            t.remove(&slot);
+        if s.records.contains_key("offer_slots") {
+            s.collection_mut("offer_slots").remove(&slot);
         }
         out.push(offer_event(s, "offer.left", &offer, vec![("individual", individual.into()), ("reason", reason.into())]));
     }
@@ -605,8 +605,8 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
             if s.rec("offer_slots", &slot).is_none() {
                 return Err(precondition(format!("{ind} holds no slot in {id}")));
             }
-            if let Some(t) = s.records.get_mut("offer_slots") {
-                t.remove(&slot);
+            if s.records.contains_key("offer_slots") {
+                s.collection_mut("offer_slots").remove(&slot);
             }
             let reason = s_opt(p, "reason")?.unwrap_or_else(|| "finished".into());
             Ok(vec![offer_event(s, "offer.left", &id, vec![("individual", ind.as_str().into()), ("reason", reason.as_str().into())])])

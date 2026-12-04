@@ -386,7 +386,7 @@ impl World {
     pub fn open_window(&mut self, window: crate::ext::ProcedureWindow) -> Result<()> {
         let wid = window.window_id.clone();
         let val = window.to_value();
-        self.state.records.entry("windows".into()).or_default().insert(wid, val);
+        self.state.collection_mut("windows").insert(wid, std::sync::Arc::new(val));
         self.state.revision += 1;
         Ok(())
     }
@@ -427,8 +427,8 @@ impl World {
             cancelled: false,
         };
         win.passes.clear();
-        self.state.records.entry("windows".into()).or_default().insert(window_id.into(), win.to_value());
-        self.state.records.entry("pending_ops".into()).or_default().insert(op_id.into(), pop.to_value());
+        self.state.collection_mut("windows").insert(window_id.into(), std::sync::Arc::new(win.to_value()));
+        self.state.collection_mut("pending_ops").insert(op_id.into(), std::sync::Arc::new(pop.to_value()));
         self.state.revision += 1;
         Ok(pop)
     }
@@ -438,7 +438,7 @@ impl World {
         let pv = self.state.rec("pending_ops", op_id).ok_or_else(|| state::unknown(op_id))?.clone();
         let mut pop = crate::ext::PendingOp::from_value(&pv).ok_or_else(|| bad("corrupt pending op"))?;
         pop.cancelled = true;
-        self.state.records.entry("pending_ops".into()).or_default().insert(op_id.into(), pop.to_value());
+        self.state.collection_mut("pending_ops").insert(op_id.into(), std::sync::Arc::new(pop.to_value()));
         self.state.revision += 1;
         Ok(())
     }
@@ -460,8 +460,8 @@ impl World {
             crate::ext::PendingOrder::Priority => ops.sort_by_key(|o| (Reverse(o.priority), o.seq)),
         }
         let next = ops.remove(0);
-        if let Some(map) = self.state.records.get_mut("pending_ops") {
-            map.remove(&next.op_id);
+        if self.state.records.contains_key("pending_ops") {
+            self.state.collection_mut("pending_ops").remove(&next.op_id);
         }
         self.state.revision += 1;
         Ok(Some(next))
@@ -2009,10 +2009,8 @@ impl World {
 
     fn save_module_state(&mut self, id: &str, version: i64, data: Value) {
         self.state
-            .records
-            .entry("module_state".to_string())
-            .or_default()
-            .insert(id.to_string(), Value::map([("id", id.into()), ("version", version.into()), ("state", data)]));
+            .collection_mut("module_state")
+            .insert(id.to_string(), std::sync::Arc::new(Value::map([("id", id.into()), ("version", version.into()), ("state", data)])));
     }
 
     /// Runs `f` for each module in order, applies the returned effects and returns the events committed.
@@ -2267,7 +2265,7 @@ impl nexus::ReservationProvider for World {
         };
         let r = self.submit_command(&intent)?;
         if r.status != Status::Rejected {
-            self.state.records.entry("reservations".to_string()).or_default().insert(req.reservation_id.clone(), req.to_value());
+            self.state.collection_mut("reservations").insert(req.reservation_id.clone(), std::sync::Arc::new(req.to_value()));
         }
         Ok(r)
     }
@@ -2290,8 +2288,8 @@ impl nexus::ReservationProvider for World {
             parameters: Value::map([("account", req.owner.as_str().into()), ("resource", req.resource.as_str().into()), ("quantity", req.quantity.into())]),
         };
         let r = self.submit_command(&intent)?;
-        if let Some(recs) = self.state.records.get_mut("reservations") {
-            recs.remove(reservation_id);
+        if self.state.records.contains_key("reservations") {
+            self.state.collection_mut("reservations").remove(reservation_id);
         }
         Ok(r)
     }

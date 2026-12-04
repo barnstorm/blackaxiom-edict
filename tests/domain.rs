@@ -196,7 +196,7 @@ fn failed_domain_commands_leave_no_partial_state() {
     assert_eq!(run(&mut w, "core:relocate_individual", Value::map([("individual", s("person:1")), ("place", s("place:none"))])), Status::Failed);
     assert_eq!(run(&mut w, "core:add_member", Value::map([("institution", s("inst:none")), ("individual", s("person:1"))])), Status::Failed);
     // receipts differ; compare the domain portion only
-    let strip = |h: &World| json::encode(&Value::Map(h.state().records.iter().map(|(k, m)| (k.clone(), Value::Map(m.clone()))).collect()));
+    let strip = |h: &World| json::encode(&Value::Map(h.state().records.iter().map(|(k, m)| (k.clone(), Value::Map(m.iter().map(|(i, r)| (i.clone(), r.as_ref().clone())).collect()))).collect()));
     let mut w2 = world();
     individual(&mut w2, "person:1", None);
     assert_eq!(strip(&w), strip(&w2));

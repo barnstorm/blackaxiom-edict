@@ -148,8 +148,13 @@ pub struct State {
     pub receipts: BTreeMap<String, StoredReceipt>,
     /// Committed events whose reactions were deferred by a limit.
     pub deferred: Vec<String>,
-    /// Domain records by collection (individuals, places, institutions, ...).
-    pub records: BTreeMap<String, BTreeMap<String, Value>>,
+    /// Domain records by collection (individuals, places, institutions, ...), each behind an `Arc` so that the
+    /// backup a tick takes (
+    /// [`State::clone`]) shares every collection until the tick first writes it: the first write to a collection
+    /// copies that one and no other ([`State::collection_mut`]). A world whose beliefs are its actors' (NEXUS
+    /// §7) holds many times the records, and a tick must not copy them all (EDICT §17: an equivalent recoverable
+    /// transaction).
+    pub records: BTreeMap<String, std::sync::Arc<BTreeMap<String, std::sync::Arc<Value>>>>,
 }
 
 impl State {
@@ -186,11 +191,25 @@ impl State {
     }
 
     pub fn rec(&self, coll: &str, id: &str) -> Option<&Value> {
-        self.records.get(coll).and_then(|c| c.get(id))
+        self.records.get(coll).and_then(|c| c.get(id)).map(std::sync::Arc::as_ref)
     }
 
     pub fn recs(&self, coll: &str) -> impl Iterator<Item = (&String, &Value)> {
-        self.records.get(coll).into_iter().flat_map(|c| c.iter())
+        self.records.get(coll).into_iter().flat_map(|c| c.iter().map(|(k, v)| (k, v.as_ref())))
+    }
+
+    /// The collection `coll`, writable, created when it does not exist. Copy-on-write: the first write in a tick
+    /// makes a shallow copy of the collection if the tick's backup (a [`State::clone`]) shares it (a copy of
+    /// pointers), and a write to one record copies that record only ([`Self::record_mut`]). A collection the tick
+    /// does not write is never copied. Every write to a collection goes through here.
+    pub fn collection_mut(&mut self, coll: &str) -> &mut BTreeMap<String, std::sync::Arc<Value>> {
+        std::sync::Arc::make_mut(self.records.entry(coll.to_string()).or_default())
+    }
+
+    /// The record `id` of collection `coll`, writable: a copy of the record alone when the tick's backup shares it.
+    /// `None` when the record does not exist; nothing is created.
+    pub fn record_mut(&mut self, coll: &str, id: &str) -> Option<&mut Value> {
+        self.collection_mut(coll).get_mut(id).map(std::sync::Arc::make_mut)
     }
 
     /// Inserts a new record carrying the standard metadata (id, type, ticks, revision, extensions).
@@ -202,13 +221,13 @@ impl State {
         m.insert("updated_tick".into(), self.tick.into());
         m.insert("revision".into(), 1.into());
         m.entry("extensions".to_string()).or_insert_with(|| Value::Map(BTreeMap::new()));
-        self.records.entry(coll.to_string()).or_default().insert(id.to_string(), Value::Map(m));
+        self.collection_mut(coll).insert(id.to_string(), std::sync::Arc::new(Value::Map(m)));
     }
 
-    /// Sets fields on an existing record and bumps its revision.
+    /// Sets fields on an existing record and bumps its revision. A record that does not exist is not created.
     pub fn update(&mut self, coll: &str, id: &str, fields: Vec<(&str, Value)>) {
         let tick = self.tick;
-        if let Some(Value::Map(m)) = self.records.get_mut(coll).and_then(|c| c.get_mut(id)) {
+        if let Some(Value::Map(m)) = self.record_mut(coll, id) {
             for (k, v) in fields {
                 m.insert(k.to_string(), v);
             }
@@ -269,7 +288,7 @@ impl State {
             }),
         );
         m.insert("deferred".into(), Value::List(self.deferred.iter().map(|s| s.as_str().into()).collect()));
-        m.insert("records".into(), Value::Map(self.records.iter().map(|(k, v)| (k.clone(), Value::Map(v.clone()))).collect()));
+        m.insert("records".into(), Value::Map(self.records.iter().map(|(k, v)| (k.clone(), Value::Map(v.iter().map(|(i, r)| (i.clone(), r.as_ref().clone())).collect()))).collect()));
         Value::Map(m)
     }
 
@@ -321,7 +340,8 @@ impl State {
             s.deferred.push(x.as_str().ok_or_else(|| bad("deferred must hold strings"))?.to_string());
         }
         for (k, x) in map_of(v, "records")? {
-            s.records.insert(k.clone(), x.as_map().ok_or_else(|| bad("collection must be an object"))?.clone());
+            let coll = x.as_map().ok_or_else(|| bad("collection must be an object"))?;
+            s.records.insert(k.clone(), std::sync::Arc::new(coll.iter().map(|(i, r)| (i.clone(), std::sync::Arc::new(r.clone()))).collect()));
         }
         s.validate_references()?;
         Ok(s)
