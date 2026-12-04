@@ -219,6 +219,10 @@ pub struct World {
     active_rules: Vec<crate::ext::ActiveRule>,
     decision_leases: nexus::LeaseManager,
     next_pending_seq: u64,
+    /// The rules each event type triggers, by their position in the content (spec 16.3: reactions in stable
+    /// order for each committed event). Built once from the content, which does not change under a world: a tick
+    /// that commits hundreds of events no longer scans every rule for each of them.
+    rules_by_event: BTreeMap<String, Vec<usize>>,
 }
 
 impl Clone for World {
@@ -239,8 +243,23 @@ impl Clone for World {
             active_rules: self.active_rules.clone(),
             decision_leases: self.decision_leases.clone(),
             next_pending_seq: self.next_pending_seq,
+            rules_by_event: self.rules_by_event.clone(),
         }
     }
+}
+
+/// Event type -> the positions of the rules it triggers (an event trigger or a state-transition trigger), in
+/// content order.
+fn index_rules(content: &Content) -> BTreeMap<String, Vec<usize>> {
+    let mut index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (ri, rule) in content.rules.iter().enumerate() {
+        match &rule.trigger_kind {
+            crate::rules::RuleTrigger::Event(t) => index.entry(t.clone()).or_default().push(ri),
+            crate::rules::RuleTrigger::StateTransition { event_type } => index.entry(event_type.clone()).or_default().push(ri),
+            _ => {}
+        }
+    }
+    index
 }
 
 /// The observer policy of an event only those present saw (NEXUS 8). Its payload lists them in `witnesses`
@@ -257,9 +276,15 @@ fn rev_string(r: u64) -> String {
 }
 
 impl World {
+    /// The ids of the rules an event of this type triggers, in content order (what the reaction phase fires for it).
+    pub fn rules_triggered_by(&self, event_type: &str) -> Vec<String> {
+        self.rules_by_event.get(event_type).map(|ix| ix.iter().map(|&ri| self.content.rules[ri].id.clone()).collect()).unwrap_or_default()
+    }
+
     pub fn create(cfg: WorldConfig, content: Content) -> Result<World> {
         nexus::QualifiedId::parse(&format!("edict:{}", cfg.world_id))?;
         let state = State::new(&cfg.world_id, cfg.seed);
+        let rules_by_event = index_rules(&content);
         Ok(World {
             cfg,
             content,
@@ -276,6 +301,7 @@ impl World {
             active_rules: Vec::new(),
             decision_leases: nexus::LeaseManager::new(),
             next_pending_seq: 1,
+            rules_by_event,
         })
     }
 
@@ -1472,16 +1498,10 @@ impl World {
             }
             let seq: usize = eid.strip_prefix("event:").and_then(|n| n.parse().ok()).ok_or_else(|| internal("bad event id"))?;
             let ev = self.journal.get(seq - 1).cloned().ok_or_else(|| internal("missing event"))?;
-            for ri in 0..self.content.rules.len() {
+            // Only the rules this event type triggers, in content order (the index built from the content).
+            let triggered: Vec<usize> = self.rules_by_event.get(&ev.event_type).cloned().unwrap_or_default();
+            for ri in triggered {
                 let rule = &self.content.rules[ri];
-                let matches_trigger = match &rule.trigger_kind {
-                    crate::rules::RuleTrigger::Event(t) => t == &ev.event_type,
-                    crate::rules::RuleTrigger::StateTransition { event_type } => event_type == &ev.event_type,
-                    _ => false,
-                };
-                if !matches_trigger {
-                    continue;
-                }
                 if seen.contains(&(rule.id.clone(), ev.event_id.clone())) {
                     continue;
                 }
@@ -1939,6 +1959,7 @@ impl World {
                 }
             }
         }
+        let rules_by_event = index_rules(&content);
         Ok(World {
             cfg,
             content,
@@ -1955,6 +1976,7 @@ impl World {
             active_rules: Vec::new(),
             decision_leases: nexus::LeaseManager::new(),
             next_pending_seq: 1,
+            rules_by_event,
         })
     }
 

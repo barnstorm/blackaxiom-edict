@@ -331,3 +331,25 @@ fn a_tick_backup_shares_what_the_tick_does_not_write_and_a_write_copies_only_its
     assert_eq!(again.hash(), state.hash());
 }
 
+
+#[test]
+fn the_rules_an_event_triggers_are_indexed_and_match_a_scan_of_the_content() {
+    // EDICT 16.3: reactions are processed in stable order for each committed event. Which rules an event type
+    // triggers is fixed by the content, so it is indexed once instead of scanned for every event of every tick.
+    use edict::rules::{RuleTrigger};
+    let mut c = Content::new();
+    for (id, trigger) in [("example:on_raid", "example:raid"), ("example:on_raid_again", "example:raid"), ("example:on_job", "example:job_done")] {
+        c.add_rule(&json::parse(&format!(r#"{{"id":"{id}","trigger":"{trigger}","effects":[{{"type":"core:emit","args":{{"event_type":"example:echo"}}}}]}}"#)).unwrap()).unwrap();
+    }
+    let w = World::create(WorldConfig::new("idx", 1), c).unwrap();
+    let scan = |ty: &str| -> Vec<String> { w.content().rules.iter().filter(|r| matches!(&r.trigger_kind, RuleTrigger::Event(t) | RuleTrigger::StateTransition { event_type: t } if t == ty)).map(|r| r.id.clone()).collect() };
+    for ty in ["example:raid", "example:job_done", "example:nothing"] {
+        assert_eq!(w.rules_triggered_by(ty), scan(ty), "{ty}");
+    }
+    assert_eq!(w.rules_triggered_by("example:raid"), vec!["example:on_raid".to_string(), "example:on_raid_again".to_string()], "in content order");
+    // A state-transition trigger is indexed under its event type too.
+    let mut c = Content::new();
+    c.add_rule(&json::parse(r#"{"id":"example:left","trigger":{"state_transition":"example:departed"},"effects":[]}"#).unwrap()).unwrap();
+    let w = World::create(WorldConfig::new("idx2", 1), c).unwrap();
+    assert_eq!(w.rules_triggered_by("example:departed").len(), 1, "{:?}", w.content().rules.iter().map(|r| (&r.id, &r.trigger_kind)).collect::<Vec<_>>());
+}
