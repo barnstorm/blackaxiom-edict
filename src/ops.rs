@@ -55,6 +55,7 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:set_offer",
     "core:take_offer",
     "core:leave_offer",
+    "core:register_decision_provider",
 ];
 
 pub const EMIT: &str = "core:emit";

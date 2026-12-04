@@ -259,6 +259,7 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
         "core:define_dimension" => &["name"],
         "core:set_dimension" => &["from", "to", "dimension"],
         "core:set_goal" => &["individual", "name"],
+        "core:register_decision_provider" => &["scope", "provider"],
         "core:create_external_task" => &["kind"],
         "core:accept_external_task" | "core:cancel_external_task" => &["task"],
         "core:resolve_external_task" => &["task", "idempotency_key"],

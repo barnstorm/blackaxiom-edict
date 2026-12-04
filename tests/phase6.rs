@@ -202,6 +202,31 @@ fn ed_a020_the_reference_module_stands_down_for_an_actor_whose_scope_another_aut
     assert_eq!(w.validate_decision_epoch("person:1", "animus:1", lease.epoch).unwrap_err().code, nexus::ErrorCode::NotAuthorised);
 }
 
+/// Who decides for an actor is registered through the contract (ED-A020): the command is answered at once, the same
+/// authority may register again, another is refused, and the reference module stands down for that actor only.
+#[test]
+fn a_decision_provider_registered_through_the_contract_stands_the_reference_module_down() {
+    let cmd = |id: &str, ty: &str, p: Value| Intent {
+        operation_id: id.into(), issuer_id: "host".into(), actor_ref: None, action_type: ty.into(), schema_version: 1,
+        effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: p,
+    };
+    let registration = |id: &str, scope: &str, provider: &str| cmd(id, "core:register_decision_provider", Value::map([("scope", scope.into()), ("provider", provider.into())]));
+    let mut w = foraging_world();
+    let r = Provider::submit(&mut w, &registration("reg:1", "person:1", "animus:1")).unwrap();
+    assert_eq!(r.status, nexus::Status::Completed, "answered at once, not queued");
+    assert_eq!(r.authority_revision.as_deref(), Some("epoch:1"));
+    let again = Provider::submit(&mut w, &registration("reg:again", "person:1", "animus:1")).unwrap();
+    assert_eq!(again.status, nexus::Status::Completed, "the same authority registers again with no change");
+    assert_eq!(Provider::submit(&mut w, &registration("reg:2", "person:1", "host:other")).unwrap_err().code, nexus::ErrorCode::DuplicateConflict, "one active authority per actor");
+    assert_eq!(Provider::submit(&mut w, &registration("reg:3", "person:nobody", "animus:1")).unwrap_err().code, nexus::ErrorCode::UnknownReference, "the scope is an individual of this world");
+    w.set_decision_hook(Box::new(DecideFor { actors: vec!["person:1".into()], event: "example:host_decided".into() }));
+    w.step().unwrap();
+    let tick = w.tick();
+    let foraged: Vec<String> = w.events().iter().filter(|e| e.event_type == "example:foraged" && e.tick == tick).map(|e| e.actor_id.clone().unwrap_or_default()).collect();
+    assert_eq!(foraged, vec!["person:2"], "the reference module stood down for person:1 and only for person:1");
+    assert!(w.events().iter().any(|e| e.event_type == "example:host_decided" && e.tick == tick && e.actor_id.as_deref() == Some("person:1")), "the registered authority decided for person:1");
+}
+
 #[test]
 fn reservations_go_to_the_authoritative_owner_and_release_is_fenced() {
     use nexus::ReservationProvider;

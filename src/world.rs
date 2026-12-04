@@ -519,6 +519,34 @@ impl World {
         self.decision_hook = Some(hook);
     }
 
+    /// `core:register_decision_provider {scope, provider}`: who decides for an actor, registered at the world through
+    /// the contract (ED-A020; AUTH-005). The reference decision module stands down for `scope` from here on, whoever
+    /// of the registered authorities decides for it. Answered at once: it changes no state a tick commits, so it is not
+    /// queued and leaves no event. The same authority registering again changes nothing; another is refused (one active
+    /// authority per actor: a transfer is a boundary's work).
+    fn register_decision_provider_command(&mut self, intent: &Intent) -> Result<Receipt> {
+        let text = |k: &str| intent.parameters.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let (Some(scope), Some(provider)) = (text("scope"), text("provider")) else {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a decision provider registration names a scope and a provider"));
+        };
+        if !self.cfg.profile.supports_society() {
+            return Err(NexusError::new(ErrorCode::MissingCapability, format!("profile {} does not activate society command {}", self.cfg.profile.as_str(), intent.action_type)));
+        }
+        if self.state.rec("individuals", &scope).is_none() && !self.state.entities.contains_key(&scope) {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("{scope} is not an individual of this world")));
+        }
+        match self.decision_leases.current(&scope) {
+            Some(l) if l.active && l.holder == provider => Ok(Receipt::new(&intent.operation_id, Status::Completed)),
+            Some(l) if l.active => Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{scope} is decided by {} at epoch {}; a transfer is a boundary's work", l.holder, l.epoch))),
+            _ => {
+                let lease = self.decision_leases.grant(&scope, &provider)?;
+                let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+                r.authority_revision = Some(format!("epoch:{}", lease.epoch));
+                Ok(r)
+            }
+        }
+    }
+
     /// Sets what the decision module may see at phase 6: an observer scoped to the authority registered for it.
     pub fn set_decision_observer(&mut self, observer: Observer) {
         self.decision_observer = observer;
@@ -685,6 +713,10 @@ impl World {
         }
         if intent.operation_id.is_empty() {
             return Err(bad("operation_id must not be empty"));
+        }
+        // Who decides for an actor is registered at the world itself, not in the state the commands change.
+        if intent.action_type == "core:register_decision_provider" {
+            return self.register_decision_provider_command(intent);
         }
         match self.admit(intent) {
             Ok(tick) => {
@@ -2338,24 +2370,17 @@ impl Provider for World {
         use nexus::ownership::family;
         let id = self.instance_id();
         let mut d = ServiceDescriptor::new(&id, "edict", state::ENGINE_VERSION);
-        d.authority_scopes = [
-            family::ENTITIES,
-            family::RESOURCES,
-            family::INSTITUTIONS,
-            family::MEMBERSHIPS,
-            family::OFFICES,
-            family::FACTS,
-            family::HISTORY,
-            family::RELATIONSHIPS,
-            family::CAPABILITIES,
-            // Persistent beliefs and goals are the world's in the integrated profile (NEXUS 7), with authorised updates
-            // from agency: an agency that sees these scopes asks the world to record what its actors believe and pursue.
-            family::BELIEFS,
-            family::GOALS,
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        let mut scopes: Vec<String> = [family::ENTITIES, family::RESOURCES, family::INSTITUTIONS, family::MEMBERSHIPS, family::OFFICES, family::FACTS, family::HISTORY, family::RELATIONSHIPS, family::CAPABILITIES]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // Persistent beliefs and goals are the world's where the profile runs their commands (NEXUS 7), with authorised
+        // updates from agency: an agency that sees these scopes asks the world to record what its actors believe and
+        // pursue, so a world that would refuse them must not declare them (the kernel keeps its own there).
+        if self.cfg.profile.supports_society() {
+            scopes.extend([family::BELIEFS, family::GOALS].iter().map(|s| s.to_string()));
+        }
+        d.authority_scopes = scopes;
         d.schemas = COMMAND_TYPES.iter().map(|s| s.to_string()).chain([EMIT.to_string()]).collect();
         d.capabilities = [
             cap::STATE_QUERY,

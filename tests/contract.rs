@@ -1,5 +1,6 @@
 //! EDICT speaking the NEXUS Phase 2 contract: SharedQuery, Advance, Checkpoint, family scopes, and Composition.
 
+use edict::ext::DomainProfile;
 use edict::{Content, World, WorldConfig};
 use nexus::ownership::family;
 use nexus::{Advance, Checkpoint, Composition, Intent, Observer, Provider, SharedQuery, Slots, Value};
@@ -16,6 +17,22 @@ fn cmd(id: &str, ty: &str, params: Value) -> Intent {
         execution_epoch: None,
         parameters: params,
     }
+}
+
+/// A world advertises the belief and goal families only where its profile runs their commands (NEXUS 7): an agency
+/// that sees them asks the world to record what its actors believe and pursue, so a world that would refuse must
+/// not declare them.
+#[test]
+fn a_world_declares_the_belief_and_goal_families_only_where_their_commands_run() {
+    let mut cfg = WorldConfig::new("minimal", 1);
+    cfg.profile = DomainProfile::Minimal;
+    let minimal = World::create(cfg, Content::new()).unwrap();
+    let scopes = Provider::describe(&minimal).authority_scopes;
+    assert!(!scopes.iter().any(|s| s == nexus::ownership::family::BELIEFS || s == nexus::ownership::family::GOALS), "the minimal profile refuses the society commands, so it declares neither: {scopes:?}");
+    assert!(scopes.iter().any(|s| s == nexus::ownership::family::FACTS), "the facts are still the world's");
+    let full = World::create(WorldConfig::new("full", 1), Content::new()).unwrap();
+    let scopes = Provider::describe(&full).authority_scopes;
+    assert!(scopes.iter().any(|s| s == nexus::ownership::family::BELIEFS) && scopes.iter().any(|s| s == nexus::ownership::family::GOALS), "the full profile declares both: {scopes:?}");
 }
 
 #[test]

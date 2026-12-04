@@ -382,6 +382,12 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
         emits: &["goal.set", "goal.cancelled"],
     },
     CommandSpec {
+        command: "core:register_decision_provider",
+        summary: "Register who decides for an actor (ED-A020): the reference decision module stands down for that actor; answered at once, and the same authority may register again",
+        params: &[req("scope", "individual"), req("provider", "string")],
+        emits: &[],
+    },
+    CommandSpec {
         command: "core:create_external_task",
         summary: "Ask the host to carry something out, holding the resources it needs",
         params: &[opt("id", "new_id"), req("kind", "string"), opt("subject", "string"), opt("request", "value"), opt("reservations", "reservation_list"), opt("expires_tick", "integer")],
