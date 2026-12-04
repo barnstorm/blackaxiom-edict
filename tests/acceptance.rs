@@ -434,8 +434,8 @@ fn at28_reference_scenario_invariants_reports_branch_and_conformance() {
     assert_ne!(w.state_hash(), branch.state_hash());
 
     // NEXUS conformance checks
-    conformance::check_stale_cursor(&w).unwrap();
-    conformance::check_filtered_cursor(&w, "belief:person:1").unwrap();
+    conformance::check_stale_cursor(&w, nexus::journal::WORLD).unwrap();
+    conformance::check_filtered_cursor(&w, nexus::journal::WORLD, "belief:person:1").unwrap();
     conformance::check_scope_and_through(&w, nexus::journal::WORLD).unwrap();
 
     // Close summary

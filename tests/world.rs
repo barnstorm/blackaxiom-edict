@@ -265,7 +265,7 @@ fn pending_commands_survive_checkpoint_and_cancel_works() {
 #[test]
 fn works_as_a_nexus_provider() {
     let mut w = World::create(WorldConfig::new("t5", 1), content()).unwrap();
-    nexus::conformance::check_submission_contract(&mut w, &agent(1)).unwrap();
+    nexus::conformance::check_submission_contract(&mut w, nexus::journal::WORLD, &agent(1)).unwrap();
     assert!(!w.validate(&cmd("host:v", "core:consume", Value::map([("account", "account:9".into()), ("resource", "example:food".into()), ("quantity", 1.into())]))).unwrap().ok);
 
     let mut bus = LocalBus::new();
