@@ -1585,6 +1585,9 @@ impl World {
         Ok(n)
     }
 
+    /// Records a rule's failure as `rule.failed`. The triggering event is the cause when it is a committed event;
+    /// a scheduled or host trigger is a synthetic event (sequence 0), not in the journal, so it cannot be a cause
+    /// (spec 20) and is named in the payload alone.
     fn rule_failed(&mut self, rule: &str, ev: &Event, e: &NexusError) -> Result<()> {
         let payload = Value::map([
             ("rule", rule.into()),
@@ -1592,9 +1595,10 @@ impl World {
             ("message", e.message.as_str().into()),
             ("event", ev.event_id.as_str().into()),
         ]);
+        let causes: Vec<String> = if ev.sequence >= 1 { vec![ev.event_id.clone()] } else { Vec::new() };
         self.commit(
             vec![ops::Pending { event_type: "rule.failed".into(), subjects: vec![], payload, visibility: "public".into() }],
-            &[ev.event_id.clone()],
+            &causes,
             ev.correlation_id.clone(),
             None,
         )?;

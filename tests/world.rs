@@ -276,6 +276,35 @@ fn works_as_a_nexus_provider() {
     assert_eq!(bus.registry.owner_of(nexus::ownership::family::RESOURCES), Some("edict:a"));
 }
 
+/// EDICT 16.3: a rule whose effect fails records `rule.failed` and the tick commits. A scheduled or host trigger is
+/// not a committed event, so the failure cannot name it as a cause (spec 20: no forward or invalid cause
+/// references); it names it in the payload instead. Before this, any failing scheduled or host-triggered rule
+/// failed the whole tick with an internal error.
+#[test]
+fn a_failing_scheduled_or_host_rule_records_its_failure_and_the_tick_commits() {
+    let mut c = Content::new();
+    c.add_resource("example:food").unwrap();
+    c.add_rule(&json::parse(r#"{"id":"example:weekly","trigger":"scheduled","interval":2,"effects":[{"type":"core:produce","args":{"account":"account:none","resource":"example:food","quantity":1}}]}"#).unwrap()).unwrap();
+    c.add_rule(&json::parse(r#"{"id":"example:on_ping","trigger":"example:ping","effects":[{"type":"core:produce","args":{"account":"account:none","resource":"example:food","quantity":1}}]}"#).unwrap()).unwrap();
+    c.add_rule(&json::parse(r#"{"id":"example:on_host","trigger":{"host":"go"},"effects":[{"type":"core:consume","args":{"account":"account:none","resource":"example:food","quantity":1}}]}"#).unwrap()).unwrap();
+    let mut w = World::create(WorldConfig::new("rf", 1), c).unwrap();
+    w.step().unwrap();
+    w.step().unwrap();
+    w.submit_command(&cmd("host:ping", "core:emit", Value::map([("event_type", "example:ping".into())]))).unwrap();
+    w.step().unwrap();
+    let failed: Vec<(i64, String, Vec<String>)> = w.events().iter().filter(|e| e.event_type == "rule.failed").map(|e| (e.tick, e.payload.get("rule").and_then(Value::as_str).unwrap().to_string(), e.cause_event_ids.clone())).collect();
+    assert_eq!(failed, vec![(2, "example:weekly".to_string(), vec![]), (3, "example:on_ping".to_string(), w.events().iter().filter(|e| e.event_type == "example:ping").map(|e| e.event_id.clone()).collect())]);
+    let scheduled = w.events().iter().find(|e| e.event_type == "rule.failed" && e.tick == 2).unwrap();
+    assert_eq!(scheduled.payload.get("event").and_then(Value::as_str), Some("scheduled:2"));
+    assert_eq!(scheduled.payload.get("code").and_then(Value::as_str), Some("UNKNOWN_REFERENCE"));
+    let host = w.trigger_host_rules("go", Value::Null).unwrap();
+    assert_eq!(host.len(), 1);
+    assert_eq!(host[0].event_type, "rule.failed");
+    assert!(host[0].cause_event_ids.is_empty());
+    assert_eq!(host[0].payload.get("event").and_then(Value::as_str), Some("host_trigger:go:3"));
+    w.check_invariants().unwrap();
+}
+
 #[test]
 fn content_validation_rejects_bad_rules() {
     let mut c = Content::new();
