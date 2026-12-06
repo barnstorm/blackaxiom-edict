@@ -563,6 +563,10 @@ pub struct ResourceDef {
     pub allow_debt: bool,
     pub max_per_account: Option<i64>,
     pub expiry_ticks: Option<nexus::Tick>,
+    /// Whether `check_invariants` enforces that account balances sum to produced minus consumed (EDICT 12.2; BA-CAR-001 ED-03.T1).
+    pub conserved: bool,
+    /// Optional declared conserved total checked by `check_invariants` across all accounts (BA-CAR-001 ED-03.T1).
+    pub conserved_total: Option<i64>,
 }
 
 impl ResourceDef {
@@ -575,6 +579,8 @@ impl ResourceDef {
             allow_debt: false,
             max_per_account: None,
             expiry_ticks: None,
+            conserved: false,
+            conserved_total: None,
         })
     }
 
@@ -601,18 +607,34 @@ impl ResourceDef {
         };
         d.max_per_account = opt_pos("max_per_account")?;
         d.expiry_ticks = opt_pos("expiry_ticks")?;
+        match v.get("conserved") {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(b)) => d.conserved = *b,
+            _ => return Err(bad("resource conserved must be a boolean")),
+        }
+        match v.get("conserved_total") {
+            None | Some(Value::Null) => {}
+            Some(Value::Int(t)) if *t >= 0 => d.conserved_total = Some(*t),
+            _ => return Err(bad("resource conserved_total must be a non-negative integer or null")),
+        }
         Ok(d)
     }
 
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("id", self.id.as_str().into()),
-            ("unit", self.unit.as_str().into()),
-            ("precision", self.precision.into()),
-            ("allow_debt", self.allow_debt.into()),
-            ("max_per_account", self.max_per_account.map_or(Value::Null, Value::from)),
-            ("expiry_ticks", self.expiry_ticks.map_or(Value::Null, Value::from)),
-        ])
+        let mut m = BTreeMap::new();
+        m.insert("id".to_string(), self.id.as_str().into());
+        m.insert("unit".to_string(), self.unit.as_str().into());
+        m.insert("precision".to_string(), self.precision.into());
+        m.insert("allow_debt".to_string(), self.allow_debt.into());
+        m.insert("max_per_account".to_string(), self.max_per_account.map_or(Value::Null, Value::from));
+        m.insert("expiry_ticks".to_string(), self.expiry_ticks.map_or(Value::Null, Value::from));
+        if self.conserved {
+            m.insert("conserved".to_string(), Value::Bool(true));
+        }
+        if let Some(t) = self.conserved_total {
+            m.insert("conserved_total".to_string(), Value::Int(t));
+        }
+        Value::Map(m)
     }
 }
 

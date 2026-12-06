@@ -69,6 +69,8 @@ pub enum Op {
     Produce { account: String, resource: String, quantity: i64 },
     Consume { account: String, resource: String, quantity: i64 },
     Transfer { from: String, to: String, resource: String, quantity: i64 },
+    /// Atomic multi-leg transfer: all legs commit or none (EDICT 12.2; BA-CAR-001 ED-03.T1).
+    TransferLegs(Vec<(String, String, String, i64)>),
     Reserve { account: String, resource: String, quantity: i64 },
     Release { account: String, resource: String, quantity: i64 },
     Relate { id: Option<String>, kind: String, from: String, to: String, attrs: BTreeMap<String, Value> },
@@ -137,12 +139,26 @@ impl Op {
             "core:create_account" => Op::CreateAccount { id: p_opt_str(p, "id")?, owner: p_str(p, "owner")? },
             "core:produce" => Op::Produce { account: acct(p)?, resource: p_str(p, "resource")?, quantity: p_qty(p, "quantity")? },
             "core:consume" => Op::Consume { account: acct(p)?, resource: p_str(p, "resource")?, quantity: p_qty(p, "quantity")? },
-            "core:transfer" => Op::Transfer {
-                from: p_str(p, "from")?,
-                to: p_str(p, "to")?,
-                resource: p_str(p, "resource")?,
-                quantity: p_qty(p, "quantity")?,
-            },
+            "core:transfer" => {
+                if let Some(legs_val) = p.get("legs") {
+                    let list = legs_val.as_list().ok_or_else(|| bad("legs must be a list"))?;
+                    if list.is_empty() {
+                        return Err(bad("legs must not be empty"));
+                    }
+                    let mut legs = Vec::with_capacity(list.len());
+                    for leg in list {
+                        legs.push((p_str(leg, "from")?, p_str(leg, "to")?, p_str(leg, "resource")?, p_qty(leg, "quantity")?));
+                    }
+                    Op::TransferLegs(legs)
+                } else {
+                    Op::Transfer {
+                        from: p_str(p, "from")?,
+                        to: p_str(p, "to")?,
+                        resource: p_str(p, "resource")?,
+                        quantity: p_qty(p, "quantity")?,
+                    }
+                }
+            }
             "core:reserve" => Op::Reserve { account: acct(p)?, resource: p_str(p, "resource")?, quantity: p_qty(p, "quantity")? },
             "core:release" => Op::Release { account: acct(p)?, resource: p_str(p, "resource")?, quantity: p_qty(p, "quantity")? },
             "core:relate" => Op::Relate {
@@ -410,41 +426,21 @@ pub fn apply_from(
             Ok(vec![pending("resource.consumed", &[account], ledger_payload(account, resource, *quantity, nb))])
         }
         Op::Transfer { from, to, resource, quantity } => {
-            known_resource(resources, resource)?;
-            if from == to {
-                return Err(precondition("transfer endpoints must differ".into()));
-            }
-            let f = active_account(s, from)?;
-            let t = active_account(s, to)?;
-            let allow_debt = defs.get(resource).map_or(false, |d| d.allow_debt);
-            if !allow_debt && f.available(resource) < *quantity {
-                return Err(insufficient(from, resource, *quantity, f.available(resource)));
-            }
-            let tb = t.balance(resource).checked_add(*quantity).ok_or_else(|| precondition("balance overflow".into()))?;
-            if let Some(cap) = defs.get(resource).and_then(|d| d.max_per_account) {
-                if tb > cap {
-                    return Err(precondition(format!("{to} would exceed capacity {cap} for {resource}")));
+            Ok(vec![apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, tick)?])
+        }
+        Op::TransferLegs(legs) => {
+            let backup = s.accounts.clone();
+            let mut out = Vec::with_capacity(legs.len());
+            for (from, to, resource, quantity) in legs {
+                match apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, tick) {
+                    Ok(ev) => out.push(ev),
+                    Err(e) => {
+                        s.accounts = backup;
+                        return Err(e);
+                    }
                 }
             }
-            let fb = f.balance(resource).checked_sub(*quantity).ok_or_else(|| precondition("balance underflow".into()))?;
-            let fa = s.accounts.get_mut(from).unwrap();
-            fa.balances.insert(resource.clone(), fb);
-            touch(fa, tick);
-            let ta = s.accounts.get_mut(to).unwrap();
-            ta.balances.insert(resource.clone(), tb);
-            touch(ta, tick);
-            Ok(vec![pending(
-                "resource.transferred",
-                &[from, to],
-                Value::map([
-                    ("from", from.as_str().into()),
-                    ("to", to.as_str().into()),
-                    ("resource", resource.as_str().into()),
-                    ("quantity", (*quantity).into()),
-                    ("from_balance", fb.into()),
-                    ("to_balance", tb.into()),
-                ]),
-            )])
+            Ok(out)
         }
         Op::Reserve { account, resource, quantity } => {
             known_resource(resources, resource)?;
@@ -500,6 +496,53 @@ pub fn apply_from(
             visibility: visibility.clone(),
         }]),
     }
+}
+
+fn apply_transfer_leg(
+    s: &mut State,
+    resources: &BTreeSet<String>,
+    defs: &BTreeMap<String, crate::rules::ResourceDef>,
+    from: &str,
+    to: &str,
+    resource: &str,
+    quantity: i64,
+    tick: nexus::Tick,
+) -> Result<Pending> {
+    known_resource(resources, resource)?;
+    if from == to {
+        return Err(precondition("transfer endpoints must differ".into()));
+    }
+    let f = active_account(s, from)?;
+    let t = active_account(s, to)?;
+    let allow_debt = defs.get(resource).map_or(false, |d| d.allow_debt);
+    if !allow_debt && f.available(resource) < quantity {
+        return Err(insufficient(from, resource, quantity, f.available(resource)));
+    }
+    let tb = t.balance(resource).checked_add(quantity).ok_or_else(|| precondition("balance overflow".into()))?;
+    if let Some(cap) = defs.get(resource).and_then(|d| d.max_per_account) {
+        if tb > cap {
+            return Err(precondition(format!("{to} would exceed capacity {cap} for {resource}")));
+        }
+    }
+    let fb = f.balance(resource).checked_sub(quantity).ok_or_else(|| precondition("balance underflow".into()))?;
+    let fa = s.accounts.get_mut(from).unwrap();
+    fa.balances.insert(resource.to_string(), fb);
+    touch(fa, tick);
+    let ta = s.accounts.get_mut(to).unwrap();
+    ta.balances.insert(resource.to_string(), tb);
+    touch(ta, tick);
+    Ok(pending(
+        "resource.transferred",
+        &[from, to],
+        Value::map([
+            ("from", from.into()),
+            ("to", to.into()),
+            ("resource", resource.into()),
+            ("quantity", quantity.into()),
+            ("from_balance", fb.into()),
+            ("to_balance", tb.into()),
+        ]),
+    ))
 }
 
 fn ledger_payload(account: &str, resource: &str, quantity: i64, balance: i64) -> Value {

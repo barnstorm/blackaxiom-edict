@@ -2153,6 +2153,48 @@ impl World {
                 }
             }
         }
+        // Ledger conservation for resources declaring `conserved` or `conserved_total` (EDICT 12.2; BA-CAR-001 ED-03.T1)
+        for (res, def) in &self.content.resource_defs {
+            if !def.conserved && def.conserved_total.is_none() {
+                continue;
+            }
+            let mut actual: i64 = 0;
+            for acct in self.state.accounts.values() {
+                actual = actual
+                    .checked_add(acct.balance(res))
+                    .ok_or_else(|| bad(&format!("conservation total overflow for {res}")))?;
+            }
+            if def.conserved {
+                let mut net: i64 = 0;
+                for e in &self.journal {
+                    if e.payload.get("resource").and_then(Value::as_str) != Some(res.as_str()) {
+                        continue;
+                    }
+                    let qty = e.payload.get("quantity").and_then(Value::as_int).unwrap_or(0);
+                    match e.event_type.as_str() {
+                        "resource.produced" => {
+                            net = net.checked_add(qty).ok_or_else(|| bad(&format!("conservation produced overflow for {res}")))?;
+                        }
+                        "resource.consumed" => {
+                            net = net.checked_sub(qty).ok_or_else(|| bad(&format!("conservation consumed underflow for {res}")))?;
+                        }
+                        _ => {}
+                    }
+                }
+                if actual != net {
+                    return Err(bad(&format!(
+                        "conservation violated for {res}: account total {actual} differs from produced-minus-consumed {net}"
+                    )));
+                }
+            }
+            if let Some(expected) = def.conserved_total {
+                if actual != expected {
+                    return Err(bad(&format!(
+                        "conservation violated for {res}: account total {actual} differs from declared conserved total {expected}"
+                    )));
+                }
+            }
+        }
         // Monotonic event sequence & causal acyclicity
         if self.journal.len() as u64 != self.state.next_event_seq - 1 {
             return Err(bad("journal length does not match next_event_seq"));
