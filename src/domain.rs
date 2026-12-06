@@ -618,7 +618,8 @@ const COMMITMENT_NEXT: &[(&str, &[&str])] = &[
     ("accepted", &["fulfilled", "breached", "cancelled", "expired"]),
 ];
 
-fn open_commitment(status: &str) -> bool {
+/// Whether a commitment in `status` may still transition (the states `expire` acts on).
+pub fn open_commitment(status: &str) -> bool {
     status == "proposed" || status == "accepted"
 }
 

@@ -182,6 +182,36 @@ impl Expr {
         }
     }
 
+    /// Whether the value depends on the event context: it reads an event field or draws from a random stream (a
+    /// draw is state: its count is hashed). An expression that does not, evaluated at two ticks between which no
+    /// work committed, gives the same value both times.
+    pub fn depends_on_event(&self) -> bool {
+        match self {
+            Expr::Lit(_) => false,
+            Expr::Rand(..) | Expr::EventField(_) => true,
+            Expr::Attr(e, _) | Expr::Balance(e, _) | Expr::Record { id: e, .. } => e.depends_on_event(),
+            Expr::MapOf(m) => m.values().any(Expr::depends_on_event),
+            Expr::Call(_, args) => args.iter().any(Expr::depends_on_event),
+            Expr::Dimension { from, to, .. } | Expr::Belief { holder: from, fact: to } => from.depends_on_event() || to.depends_on_event(),
+            Expr::Query { filter, .. } => filter.values().any(Expr::depends_on_event),
+        }
+    }
+
+    /// Whether the value depends on the tick it is evaluated at or on a random draw: it reads the event's tick
+    /// (`$tick` or the payload's `tick`) or draws from a stream.
+    pub fn depends_on_tick(&self) -> bool {
+        match self {
+            Expr::Lit(_) => false,
+            Expr::Rand(..) => true,
+            Expr::EventField(p) => p[0] == "$tick" || p[0] == "tick",
+            Expr::Attr(e, _) | Expr::Balance(e, _) | Expr::Record { id: e, .. } => e.depends_on_tick(),
+            Expr::MapOf(m) => m.values().any(Expr::depends_on_tick),
+            Expr::Call(_, args) => args.iter().any(Expr::depends_on_tick),
+            Expr::Dimension { from, to, .. } | Expr::Belief { holder: from, fact: to } => from.depends_on_tick() || to.depends_on_tick(),
+            Expr::Query { filter, .. } => filter.values().any(Expr::depends_on_tick),
+        }
+    }
+
     pub fn eval(&self, st: &mut State, ev: Option<&Event>) -> Result<Value> {
         match self {
             Expr::Lit(v) => Ok(v.clone()),

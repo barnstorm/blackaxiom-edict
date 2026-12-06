@@ -90,6 +90,13 @@ pub trait Module {
     fn handle_event(&mut self, _ctx: &ModuleContext, _event: &Event) -> Result<Batch> {
         Ok(Vec::new())
     }
+    /// Whether the module's decision phase must run every tick even when no work is due anywhere (the default: a
+    /// module may act on the state alone at any tick, so a skipped tick could skip its work). A module that acts
+    /// only when an event reaches it or when due work calls it returns false, which lets `World::advance_to` cross
+    /// the idle ticks (EDICT 26: "Apply periodic changes only when due"; BA-CAR-001 ED-02.T3).
+    fn needs_every_tick(&self) -> bool {
+        true
+    }
     fn export_state(&self) -> Value {
         Value::Null
     }

@@ -30,6 +30,13 @@ pub struct WorldConfig {
     pub min_decision_score: i64,
     /// Domain profile controlling active modules (Addendum 01 §E2).
     pub profile: crate::ext::DomainProfile,
+    /// Whether `advance_to` may cross ticks that have no due work (EDICT 26: "Apply periodic changes only when
+    /// due"; BA-CAR-001 ED-02). A crossed tick is one at which every phase but the clock would commit nothing:
+    /// no command, scheduled work, expiry, delivery, decay, interval rule, goal condition, decision, module or
+    /// deferred reaction is due, and nothing that reads the clock or a random stream is evaluated. The state and
+    /// the journal are those the reference path reaches; only the ticks executed differ (`AdvanceResult::executed`).
+    /// `false` runs every tick: the reference path.
+    pub sparse_advancement: bool,
 }
 
 impl WorldConfig {
@@ -44,6 +51,7 @@ impl WorldConfig {
             max_candidates_per_decision: 64,
             min_decision_score: 0,
             profile: crate::ext::DomainProfile::PersistentSociety,
+            sparse_advancement: true,
         }
     }
 }
@@ -194,9 +202,13 @@ pub struct TickResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdvanceResult {
     pub tick: Tick,
+    /// The ticks the clock moved: those executed and those crossed by sparse advancement.
     pub steps: u64,
     /// False when the work limit stopped advancement before the target.
     pub complete: bool,
+    /// The ticks that ran the tick's phases. The others were crossed: ticks with no due work (`WorldConfig::sparse_advancement`).
+    /// Equal to `steps` on the reference path.
+    pub executed: u64,
 }
 
 pub struct World {
@@ -273,6 +285,11 @@ pub use nexus::provider::event_readable;
 
 fn rev_string(r: u64) -> String {
     format!("r{r}")
+}
+
+/// The string field `k` of a record value, or the empty string.
+fn s_of<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 impl World {
@@ -856,19 +873,211 @@ impl World {
         }
     }
 
+    /// Advances to `target`, tick by tick or, with `WorldConfig::sparse_advancement`, across ticks that have no due
+    /// work (EDICT 17 `advance_to`; EDICT 26). The next tick at which work is due is the tick after this one when
+    /// anything is due every tick ([`Self::due_every_tick`]); else the earliest scheduled due tick
+    /// ([`Self::next_scheduled_due`]); else none. When the next due tick is beyond the tick after this one, the
+    /// clock crosses the idle ticks up to the tick before it (or up to the target); otherwise the next tick runs.
+    /// The work limit bounds the ticks the clock moves, crossed or executed, as before.
     pub fn advance_to(&mut self, target: Tick, work_limit: Option<u64>) -> Result<AdvanceResult> {
         if target < self.state.tick {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, "target tick is in the past"));
         }
-        let mut steps = 0;
+        let mut steps = 0u64;
+        let mut executed = 0u64;
         while self.state.tick < target {
-            if work_limit.map_or(false, |l| steps >= l) {
-                return Ok(AdvanceResult { tick: self.state.tick, steps, complete: false });
+            let remaining = work_limit.map(|l| l.saturating_sub(steps));
+            if remaining == Some(0) {
+                return Ok(AdvanceResult { tick: self.state.tick, steps, complete: false, executed });
             }
-            self.step()?;
-            steps += 1;
+            let due = if self.cfg.sparse_advancement && !self.due_every_tick() { self.next_scheduled_due() } else { Some(self.state.tick + 1) };
+            let cross_to = match due {
+                Some(t) if t > self.state.tick + 1 => Some((t - 1).min(target)),
+                None => Some(target),
+                _ => None,
+            }
+            .map(|to| remaining.map_or(to, |r| to.min(self.state.tick + r as Tick)));
+            match cross_to {
+                Some(to) => {
+                    steps += (to - self.state.tick) as u64;
+                    self.cross_idle_ticks(to);
+                }
+                None => {
+                    self.step()?;
+                    steps += 1;
+                    executed += 1;
+                }
+            }
         }
-        Ok(AdvanceResult { tick: self.state.tick, steps, complete: true })
+        Ok(AdvanceResult { tick: self.state.tick, steps, complete: true, executed })
+    }
+
+    /// Moves the clock to `to` across ticks that have no due work. Each crossed tick would have committed nothing
+    /// and moved the clock alone, as the reference path leaves it: the state is the last executed tick's with its
+    /// clock moved, the journal and the streams are untouched, and no event was counted at this tick.
+    fn cross_idle_ticks(&mut self, to: Tick) {
+        self.state.tick = to;
+        self.tick_events = 0;
+        self.current_phase = 0;
+    }
+
+    /// Whether work is due at the very next tick whatever the schedules say: the parts of a tick that act on the
+    /// state alone, which a crossed tick would omit. Each is a part whose next-tick work cannot be read off a
+    /// schedule:
+    /// - a decision module, which must be asked every tick;
+    /// - deferred reactions, which the next tick's reaction phase processes;
+    /// - a module that needs every tick (`Module::needs_every_tick`, the default);
+    /// - decay in progress: each tick moves a relationship one step toward its initial value and commits an event
+    ///   for it, so crossing ticks would keep the value (the combined step equals the per-tick steps) but not the
+    ///   events;
+    /// - a vacant office with an appointment procedure, which the next decision phase may fill or ask about (a
+    ///   candidate can appear in the resolution or reaction phase of the tick just ended);
+    /// - an active goal with a condition, a projection or an end-of-tick condition that reads an event field or
+    ///   draws a random value: it is evaluated every tick, and its value or its draw is not the same between ticks;
+    /// - a declarative decision: an actor with an active goal has an action whose precondition holds now
+    ///   ([`Self::decision_idle`]).
+    fn due_every_tick(&self) -> bool {
+        if self.decision_hook.is_some() || !self.state.deferred.is_empty() || self.modules.ordered.iter().any(|l| l.module.needs_every_tick()) {
+            return true;
+        }
+        let st = &self.state;
+        let int_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_int);
+        let decaying = st.recs("relationship_dimensions").any(|(_, r)| {
+            let dim = s_of(r, "dimension").to_string();
+            st.rec("dimensions", &format!("dimension:{dim}")).is_some_and(|d| {
+                let initial = int_of(d, "initial").unwrap_or(0);
+                int_of(d, "decay").unwrap_or(0) > 0 && int_of(r, "value").unwrap_or(initial) != initial
+            })
+        });
+        if decaying {
+            return true;
+        }
+        if st.recs("offices").any(|(_, o)| o.get("holder").map_or(true, |h| matches!(h, Value::Null)) && o.get("appointment_procedure").and_then(Value::as_str).is_some()) {
+            return true;
+        }
+        let state_only = |v: &Value| crate::rules::Expr::parse(v).map_or(true, |e| e.depends_on_event());
+        for (_, g) in st.recs("goals") {
+            if s_of(g, "status") == "active" && g.get("condition").is_some_and(|c| !matches!(c, Value::Null) && state_only(c)) {
+                return true;
+            }
+        }
+        if self.content.projections.iter().any(|p| p.expr.depends_on_event()) || self.content.conditions.iter().any(|c| c.when.depends_on_event()) {
+            return true;
+        }
+        !self.content.actions.is_empty() && !self.decision_idle()
+    }
+
+    /// Whether the decision phase would collect no intent at the next tick: no actor with an active goal (the
+    /// reference module's own; another authority's actor is not asked) has an eligible action whose precondition
+    /// holds, evaluated as the next tick would evaluate it, on a copy of the state so nothing is drawn or written.
+    /// A precondition that reads the tick or draws is never idle: its value or its draw changes every tick.
+    fn decision_idle(&self) -> bool {
+        let tick = self.state.tick + 1;
+        let mut scratch = self.state.clone();
+        for (_, g) in self.state.recs("goals") {
+            if g.get("status").and_then(Value::as_str) != Some("active") {
+                continue;
+            }
+            let Some(ind) = g.get("individual").and_then(Value::as_str) else { continue };
+            if self.state.rec("individuals", ind).and_then(|r| r.get("status")).and_then(Value::as_str) != Some("active") {
+                continue;
+            }
+            if let Some(lease) = self.decision_leases.current(ind) {
+                if lease.active && lease.holder != REFERENCE_DECISION_MODULE {
+                    continue;
+                }
+            }
+            let caps: Vec<String> = self
+                .state
+                .rec("individuals", ind)
+                .and_then(|r| r.get("capabilities"))
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let ctx = Event {
+                event_id: format!("decision:{tick}:{ind}"),
+                source: self.instance_id(),
+                sequence: 0,
+                tick,
+                event_type: "decision".into(),
+                actor_id: Some(ind.to_string()),
+                subject_ids: vec![ind.to_string()],
+                payload: Value::map([("actor_id", Value::from(ind)), ("tick", tick.into())]),
+                cause_event_ids: vec![],
+                correlation_id: None,
+                visibility: "public".into(),
+                schema_version: 1,
+            };
+            for act in self.content.actions.iter().take(self.cfg.max_candidates_per_decision) {
+                if !act.required_capabilities.iter().all(|rc| caps.contains(rc)) || act.score() < self.cfg.min_decision_score {
+                    continue;
+                }
+                match &act.precondition {
+                    Some(pre) if pre.depends_on_tick() => return false,
+                    Some(pre) => {
+                        if matches!(pre.eval(&mut scratch, Some(&ctx)), Ok(Value::Bool(true))) {
+                            return false;
+                        }
+                    }
+                    None => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// The earliest tick after the current one at which scheduled work is due: a queued command or phase work, a
+    /// task's expiry, a commitment falling overdue (the tick after its due tick), a delivery, a goal's deadline,
+    /// or an interval rule's next tick. `None` when nothing is scheduled after now.
+    fn next_scheduled_due(&self) -> Option<Tick> {
+        let now = self.state.tick;
+        let mut next: Option<Tick> = None;
+        let mut consider = |t: Tick| {
+            if t > now {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+        };
+        if let Some((&(t, _), _)) = self.state.scheduled.range((now + 1, 0)..).next() {
+            consider(t);
+        }
+        if let Some((&(t, ..), _)) = self.state.phase_work.range((now + 1, 0, i64::MIN, 0)..).next() {
+            consider(t);
+        }
+        let int_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_int);
+        for (_, t) in self.state.recs("external_tasks") {
+            if matches!(s_of(t, "status"), "pending" | "accepted") {
+                if let Some(e) = int_of(t, "expires_tick") {
+                    consider(e);
+                }
+            }
+        }
+        for (_, c) in self.state.recs("commitments") {
+            if domain::open_commitment(s_of(c, "status")) {
+                if let Some(d) = int_of(c, "due_tick") {
+                    consider(d.saturating_add(1));
+                }
+            }
+        }
+        for (_, d) in self.state.recs("pending_deliveries") {
+            if s_of(d, "status") == "pending" {
+                if let Some(dt) = int_of(d, "delivery_tick") {
+                    consider(dt);
+                }
+            }
+        }
+        for (_, g) in self.state.recs("goals") {
+            if s_of(g, "status") == "active" {
+                if let Some(dl) = int_of(g, "deadline_tick") {
+                    consider(dl);
+                }
+            }
+        }
+        for r in &self.content.rules {
+            if let crate::rules::RuleTrigger::Scheduled { every } = &r.trigger_kind {
+                consider(now + (every - now % every));
+            }
+        }
+        next
     }
 
     fn run_phase_work(&mut self, tick: Tick, phase: Phase, queue: &mut VecDeque<(String, u32)>) -> Result<usize> {

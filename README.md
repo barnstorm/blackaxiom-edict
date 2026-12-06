@@ -19,7 +19,7 @@ Facts follow spec 13.1: `core:define_fact` gives a predicate its cardinality (`o
 
 ## Implemented (full specification coverage)
 
-- **Core, Time, Determinism, Persistence (§6–7, §17–18, §20, §23)**: 10-phase tick pipeline (`Phase` 1–10), phase-aware scheduled work (`schedule_work`), seeded SplitMix64 RNG streams, causal event journal with filtered queries (`EventFilter`, `query_events`), checkpoints with SHA-256 checksums, v1→v2 migration (`tests/fixtures/checkpoint_v1.json`), deterministic replay, full state/RNG/module rollback on tick failure, and `branch_clone`.
+- **Core, Time, Determinism, Persistence (§6–7, §17–18, §20, §23)**: 10-phase tick pipeline (`Phase` 1–10), phase-aware scheduled work (`schedule_work`), sparse advancement (`advance_to` crosses ticks that have no due work and runs the boundary ticks; `WorldConfig::sparse_advancement = false` is the tick-by-tick reference path; below), seeded SplitMix64 RNG streams, causal event journal with filtered queries (`EventFilter`, `query_events`), checkpoints with SHA-256 checksums, v1→v2 migration (`tests/fixtures/checkpoint_v1.json`), deterministic replay, full state/RNG/module rollback on tick failure, and `branch_clone`.
 - **Social, Geographic, Economic & Knowledge Model (§8–13, §19)**: Individuals (create, availability, relocate, deactivate, archive), places with capacity and least-cost routing, institutions, memberships, offices with an appointment procedure applied at the decision phase (`fill_vacancies`: a fixed-order default, or a question the host or a decision provider answers), appointments that record the event that authorised them, scoped authority grants with revocation and validity windows (deny overrides), institutional decisions (majority, weighted, consensus, delegated, external), rich resource definitions (`ResourceDef` with account capacity & debt rules), commitments with settlement/expiry, facts (`assert_fact`, `update_fact`), delayed information channels (`create_channel`, `transmit_information`, Phase 5 delivery) and holder-scoped beliefs without duplicate-source corroboration (`set_belief` about a fact record or about a proposition the holder names: subject, predicate, value, which is how an actor's belief reaches the world through the contract; the `belief.updated` event carries the committed content so a projection is written from it), external tasks with atomic reservations, idempotent resolution, cancellation, and expiry (`read_pending_tasks`), and directional relationship dimensions whose every change (command, intent, rule, decay) is committed with its earlier value, the change applied and its cause.
 - **Goals, Actions, Decision Hook & Rules (§14–16)**: Declarative goal evaluation (completion & deadline expiry), declarative action catalog (`ActionDef`) with candidate scoring/budgets, Phase-6 `DecisionHook` + Phase-7 stable-order concurrent intent arbitration, and rules supporting event, scheduled, state-transition, and host triggers with per-tick limits, deduplication, and cooldowns.
 - **Extension Modules (§5.1, §24.2)**: Executable modules (`edict::module`), dependency-ordered loader rejecting missing dependencies, cycles, and duplicates; manifest-restricted effects; module state persisted in checkpoints (`module_state`).
@@ -48,6 +48,33 @@ with the deep-copy tick backup of 99c5d5c and the copy-on-write backup of 0ce952
 
 The tick's backup shares the domain records until the tick writes them (copy on write); entities, accounts,
 relationships, receipts and the schedule are still copied each tick, and the journal is most of the memory.
+
+## Sparse time advancement
+
+Spec 26: "Apply periodic changes only when due." `World::advance_to` finds the next tick at which work is due and,
+when that tick is not the next one, moves the clock across the idle ticks in between instead of running them; the
+ticks it runs are the boundaries. `AdvanceResult::executed` counts the ticks that ran and `steps` the ticks the clock
+moved; the work limit bounds both. The state and the journal are those the tick-by-tick path reaches (`tests/sparse_time.rs`):
+a crossed tick is one at which every phase but the clock would have committed nothing. The reference path is
+`WorldConfig::sparse_advancement = false`.
+
+A tick is a boundary when any of these is due:
+
+- a queued command or phase work (`scheduled`, `phase_work`), a task's `expires_tick`, a commitment the tick after
+  its `due_tick`, a delivery's `delivery_tick`, an active goal's `deadline_tick`, and each tick an interval rule
+  (`scheduled` with an interval) falls on;
+- a decision module (the phase-6 hook), deferred reactions, or a module that needs every tick, which is the default:
+  a module that acts only when an event reaches it or when due work calls it returns `false` from `Module::needs_every_tick`;
+- decay in progress (a relationship still moving toward its initial value: each tick commits an event, so the
+  journals would differ);
+- a vacant office with an appointment procedure;
+- an active goal's condition, a projection or an end-of-tick condition that reads an event field or draws a random
+  value (it is evaluated every tick, and its value or its draw is not the same between ticks);
+- a declarative decision that could act now: an actor with an active goal and an eligible action whose precondition
+  holds (evaluated on a copy of the state, as the next tick would; a precondition that reads the tick or draws is
+  due every tick).
+
+Random values are drawn only when a rule or a condition fires, so a crossed tick draws nothing.
 
 ## Autonomous intents that name content actions
 
