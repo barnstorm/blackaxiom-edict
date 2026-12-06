@@ -6,11 +6,10 @@
 //! edict inspect <checkpoint> <collection> [id]    inspect records in a checkpoint
 //! edict history <checkpoint> <event_id>           print the causal chain of an event
 //! edict compare <checkpointA> <checkpointB>       compare state hashes
-//! edict bench <individuals> [--ticks N]           benchmark scenario
+//! edict bench <individuals> [--degree N] [--frequency P] [--ticks N]   benchmark scenario (spec 26)
 
-use edict::{diagnostics, scenario, Content, World, WorldConfig};
-use nexus::{json, Intent, Value};
-use std::time::Instant;
+use edict::{benchmark, diagnostics, scenario, Content, World, WorldConfig};
+use nexus::{json, Value};
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
@@ -32,10 +31,6 @@ fn load(path: &str) -> Result<World, String> {
         w.attach_modules(scenario::modules()).map_err(|e| e.message)?;
     }
     Ok(w)
-}
-
-fn mk(id: String, ty: &str, p: Value) -> Intent {
-    Intent { operation_id: id, issuer_id: "host:bench".into(), actor_ref: None, action_type: ty.into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: p }
 }
 
 fn run() -> Result<(), String> {
@@ -113,42 +108,13 @@ fn run() -> Result<(), String> {
             }
         }
         "bench" => {
+            // Spec 26: a world of N individuals with a relationship degree and an action frequency, measuring tick
+            // latency, memory, event count, candidate count and checkpoint size (the same workload as
+            // tests/benchmarks.rs and audit/ba-car-001/BUDGETS.md).
             let n = args.get(1).and_then(|v| v.parse::<usize>().ok()).ok_or("missing individual count")?;
-            let ticks = num(&args, "--ticks", 10);
-            let mut w = World::create(WorldConfig::new("bench", 1), scenario::content()).map_err(e)?;
-            for i in 0..n {
-                let id = format!("person:{i}");
-                let acct = format!("account:{id}");
-                w.submit_command(&mk(format!("b:c{i}"), "core:create_individual", Value::map([("id", id.as_str().into()), ("display_name", id.as_str().into())]))).map_err(e)?;
-                w.submit_command(&mk(format!("b:a{i}"), "core:create_account", Value::map([("id", acct.as_str().into()), ("owner", id.as_str().into())]))).map_err(e)?;
-                w.submit_command(&mk(format!("b:p{i}"), "core:produce", Value::map([("account", acct.as_str().into()), ("resource", scenario::FOOD.into()), ("quantity", 10.into())]))).map_err(e)?;
-            }
-            let t0 = Instant::now();
-            w.step().map_err(e)?;
-            let setup = t0.elapsed();
-            let mut worst = std::time::Duration::ZERO;
-            for i in 0..ticks {
-                // action frequency: 10% of individuals act each tick
-                for k in (0..n).filter(|k| k % 10 == (i as usize) % 10) {
-                    let a = format!("account:person:{k}");
-                    w.submit_command(&mk(format!("b:t{i}:{k}"), "core:consume", Value::map([("account", a.as_str().into()), ("resource", scenario::FOOD.into()), ("quantity", 1.into())]))).map_err(e)?;
-                }
-                let t = Instant::now();
-                w.step().map_err(e)?;
-                worst = worst.max(t.elapsed());
-            }
-            let cp = json::encode(&w.export_checkpoint());
-            println!(
-                "{}",
-                json::encode(&Value::map([
-                    ("individuals", (n as i64).into()),
-                    ("ticks", ticks.into()),
-                    ("setup_ms", (setup.as_millis() as i64).into()),
-                    ("worst_tick_ms", (worst.as_millis() as i64).into()),
-                    ("events", (w.events().len() as i64).into()),
-                    ("checkpoint_bytes", (cp.len() as i64).into()),
-                ]))
-            );
+            let wl = benchmark::Workload::new(n, num(&args, "--degree", 4).max(0) as usize, num(&args, "--frequency", 10), num(&args, "--ticks", 10));
+            let report = benchmark::run(wl).map_err(e)?;
+            println!("{}", json::encode(&report.to_value()));
         }
         _ => println!("usage: edict validate|scenario|batch|inspect|history|compare|invariants|reports|bench (see source header)"),
     }

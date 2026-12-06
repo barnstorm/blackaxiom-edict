@@ -1,6 +1,7 @@
 //! EDICT: authoritative persistent world simulation.
 
 pub mod abi;
+pub mod benchmark;
 pub mod diagnostics;
 pub mod domain;
 pub mod ext;

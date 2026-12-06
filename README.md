@@ -9,7 +9,8 @@ cargo test                                   # 113 tests (base AT-01..AT-28, Add
 cargo build --release                        # builds rlib + cdylib (include/edict_sdk.h)
 cargo run --release --bin edict -- scenario --ticks 30
 cargo run --release --bin edict -- batch --from 1 --to 5
-cargo run --release --bin edict -- bench 1000
+cargo run --release --bin edict -- bench 1000 --degree 4 --frequency 10
+cargo test --release --test benchmarks -- --ignored --nocapture   # the spec 26 budgets of audit/ba-car-001/BUDGETS.md
 ```
 
 Rule expressions read event payload keys via `event_field`; metadata uses `$type`, `$tick`, `$event_id`, `$actor_id`, `$subjects`. They read generic entities (`attr`), balances (`balance`) and domain records: `record` (one field of an individual, office, fact, commitment and so on), `dimension` (a directional relationship dimension; an absent edge reads as its initial value), `belief` (a holder's confidence; no belief reads as unknown) and the bounded queries `count` and `first` (records whose fields match, with a required `limit`). A rule can therefore adjust a relationship by an amount rather than only overwrite it, and mirror a change onto the reverse edge (below).
@@ -26,15 +27,27 @@ Facts follow spec 13.1: `core:define_fact` gives a predicate its cardinality (`o
 
 - **Addendum 01 (`edict::ext`, `edict::abi`, `include/edict_sdk.h`)**: Domain profiles (`Minimal`, `PersistentSociety`, `SpatialGameplay`, `StrategicSimulation`, `AbstractRules`), ordered/unordered/keyed collections with observer-scoped visibility and deterministic shuffle, incarnation identity renewal, active rules & continuous derived state with cycle rejection, proposed-event replacement/prevention lineage, simultaneous write conflict detection, mandatory stabilization loops, deferred pending operations (`FIFO`/`LIFO`/`Priority`), procedure windows advancing revisions within a tick, decision authority epoch fencing, reversible `LightweightModel`, and the `edict_*` C ABI.
 
-## Benchmarks (release build, 10 ticks, 10% of individuals act per tick)
+## Benchmarks (spec 26)
 
-| Individuals | Setup | Worst tick | Events | Checkpoint |
-| --- | --- | --- | --- | --- |
-| 100 | 5 ms | 1 ms | 500 | 0.29 MB |
-| 1000 | 55 ms | 34 ms | 5000 | 2.9 MB |
-| 10000 | 515 ms | 265 ms | 50001 | 30 MB |
+`edict bench <individuals> [--degree N] [--frequency P] [--ticks N]` runs the workload of `edict::benchmark` in
+release: N individuals, each with an account, an active goal and `--degree` relationships, and a content action due
+for `--frequency` percent of them each tick (a rotating subset), so every tick enumerates N candidates at the decision
+phase and resolves the due intents. It records tick latency (mean, worst), event count, candidate count, checkpoint
+size, the state and journal sizes, the working set and its peak, and the state hash. `tests/benchmarks.rs` (ignored
+by default) asserts the same workloads against the budgets recorded in `audit/ba-car-001/BUDGETS.md` (BA-CAR-001
+ED-01.T1).
 
-Tick cost is linear in world size because each tick snapshots state for rollback.
+Measured 2026-12-06 (AMD Ryzen 9 5900HX, 8 cores, Windows, release; degree 4, frequency 10%, 10 measured ticks),
+with the deep-copy tick backup of 99c5d5c and the copy-on-write backup of 0ce952b:
+
+| Individuals | Setup | Worst tick 99c5d5c → head | Mean tick (head) | Events | Candidates | Checkpoint | Peak working set |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 100 | 14 ms | 2.45 → 2.00 ms | 1.7 ms | 100 | 1,000 | 0.55 MB | 13.7 MB |
+| 1000 | 139 ms | 32.3 → 26.4 ms | 23.8 ms | 1,000 | 10,000 | 5.5 MB | 56.0 MB |
+| 10000 | 1,345 ms | 418 → 269 ms | 239 ms | 10,000 | 100,000 | 56.0 MB | 475 MB |
+
+The tick's backup shares the domain records until the tick writes them (copy on write); entities, accounts,
+relationships, receipts and the schedule are still copied each tick, and the journal is most of the memory.
 
 ## Autonomous intents that name content actions
 
