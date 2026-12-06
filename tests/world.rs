@@ -297,11 +297,12 @@ fn a_failing_scheduled_or_host_rule_records_its_failure_and_the_tick_commits() {
     let scheduled = w.events().iter().find(|e| e.event_type == "rule.failed" && e.tick == 2).unwrap();
     assert_eq!(scheduled.payload.get("event").and_then(Value::as_str), Some("scheduled:2"));
     assert_eq!(scheduled.payload.get("code").and_then(Value::as_str), Some("UNKNOWN_REFERENCE"));
-    let host = w.trigger_host_rules("go", Value::Null).unwrap();
-    assert_eq!(host.len(), 1);
-    assert_eq!(host[0].event_type, "rule.failed");
-    assert!(host[0].cause_event_ids.is_empty());
-    assert_eq!(host[0].payload.get("event").and_then(Value::as_str), Some("host_trigger:go:3"));
+    // A host trigger returns the effects its rules committed, and a failed rule commits none: the failure is in the journal.
+    assert!(w.trigger_host_rules("go", Value::Null).unwrap().is_empty());
+    let host = w.events().iter().rev().find(|e| e.event_type == "rule.failed").unwrap();
+    assert_eq!(host.payload.get("rule").and_then(Value::as_str), Some("example:on_host"));
+    assert!(host.cause_event_ids.is_empty());
+    assert_eq!(host.payload.get("event").and_then(Value::as_str), Some("host_trigger:go:3"));
     w.check_invariants().unwrap();
 }
 
