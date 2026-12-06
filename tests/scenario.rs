@@ -55,3 +55,15 @@ fn scenario_is_deterministic_and_resumes_from_checkpoint() {
     assert_eq!(a.state_hash(), c.state_hash());
     assert_eq!(a.journal_hash(), c.journal_hash());
 }
+
+/// ED-01: the reference scenario's state and journal at 30 ticks (seed 1), pinned. Nothing in the engine
+/// changes them without this test saying so (the copy-on-write tick backup of 0ce952b did not: the values are
+/// those of the path before it, 99c5d5c, recorded in a build of that revision).
+#[test]
+fn the_reference_scenario_state_hash_is_pinned_at_30_ticks() {
+    let mut w = scenario::create(1).unwrap();
+    w.advance_to(30, None).unwrap();
+    assert_eq!(w.tick(), 30);
+    assert_eq!(w.state_hash(), "ffd6309494c2e00723a0735ba2349fadfb8b1ffc9e28e9d173bd9d6dbffd690a");
+    assert_eq!(w.journal_hash(), "12112e2aa3bc1c758156cfb2f578f726ea0ad812dfe057e4528d3ba97a1a7be5");
+}
