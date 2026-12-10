@@ -30,4 +30,4 @@ pub use package::WorldPackage;
 pub use rules::{ActionDef, Content, ReportDef, Expr, ResourceDef, Rule, RuleTrigger};
 pub use state::Phase;
 pub use vocabulary::builtin_vocabulary;
-pub use world::{event_readable, REFERENCE_DECISION_MODULE, WITNESSED, AdvanceResult, AutonomousIntent, CollectorHook, DecisionHook, EventFilter, HistoricalQueryResult, LineageRef, PhaseView, TickResult, World, WorldConfig, BoundaryResult};
+pub use world::{event_readable, REFERENCE_DECISION_MODULE, WITNESSED, AdvanceResult, AutonomousIntent, CollectorHook, FaultPoint, DecisionHook, EventFilter, HistoricalQueryResult, LineageRef, PhaseView, TickResult, World, WorldConfig, BoundaryResult};

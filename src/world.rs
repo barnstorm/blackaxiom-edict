@@ -270,8 +270,8 @@ fn boundary_log_entry(requests: &[Intent], work_limit: Option<u64>, tick: Tick, 
 /// - [`CANCEL_COMMAND`]: a queued command cancelled (`World::cancel_command`): `operation_id`, `reason`.
 /// - [`DECISION_OUTPUTS`]: the intents a decision hook returned at phase 6 of a tick (`intents`), a provider's
 ///   selected outputs. A reconstruction or a replay installs no hook and contacts no decider: it resolves these.
-/// - [`HOST_TRIGGER`]: an explicit host trigger (spec 16.1, `World::trigger_host_rules`): `trigger`, `payload`,
-///   `revision_before`, `failed`.
+/// - [`HOST_TRIGGER`]: an explicit host trigger (spec 16.1, `World::trigger_host_rules`) that committed: `trigger`,
+///   `payload`, `revision_before`.
 /// - [`SCHEDULE_WORK`]: work a host scheduled between ticks (`World::schedule_work`): `due_tick`, `phase`,
 ///   `priority`, `intent`.
 /// - [`RESERVATION_HELD`] and [`RESERVATION_DROPPED`]: the record of a hold a contract reservation keeps beside its
@@ -330,6 +330,14 @@ fn autonomous_from_value(v: &Value) -> Result<AutonomousIntent> {
     })
 }
 
+/// Where an injected fault strikes a commitment point ([`World::inject_fault`]): before its events are committed
+/// (its state change applied, its events not yet in the journal), or after (its events committed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultPoint {
+    Before,
+    After,
+}
+
 /// Causal lineage entry returned alongside a historical query (`World::query_at`; EDICT 20; BA-CAR-001 ED-04.T1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineageRef {
@@ -377,7 +385,10 @@ pub struct World {
     /// that commits hundreds of events no longer scans every rule for each of them.
     rules_by_event: BTreeMap<String, Vec<usize>>,
     /// Checkpoints recorded for historical reconstruction (`record_checkpoint`, `query_at`; BA-CAR-001 ED-04).
-    history_checkpoints: BTreeMap<Tick, Value>,
+    /// Keyed by the checkpoint's tick and whether inputs had already been accepted at that tick when it was taken
+    /// (1) or not (0): only a checkpoint of the first kind is the frontier of its tick; one of the second kind holds
+    /// what came after that frontier and serves only the frontiers after it.
+    history_checkpoints: BTreeMap<(Tick, u8), Value>,
     /// Single-entry cache of the most recent historical reconstruction (non-authoritative; never hashed).
     history_cache: std::cell::RefCell<Option<(Tick, Box<World>)>>,
     /// Tick at which this world was restored from a checkpoint, if any (`None` when created from genesis).
@@ -385,6 +396,10 @@ pub struct World {
     /// Decision outputs a replay or a reconstruction read from a log ([`DECISION_OUTPUTS`]), by the tick whose
     /// phase 6 collected them: that phase resolves them in place of asking a hook. Empty in a live world.
     recorded_decisions: BTreeMap<Tick, Vec<AutonomousIntent>>,
+    /// An armed fault ([`Self::inject_fault`]) and the commitment points the current or last unit passed. Diagnostics
+    /// for fault-injection tests (spec 29.2), never state: not hashed, not checkpointed.
+    fault: Option<(u64, FaultPoint)>,
+    commit_points: u64,
     /// The committed revision and event cursor a tick left unchanged: the last executed tick committed nothing, and
     /// nothing has been committed since. Only then may `advance_to` cross ticks (`Self::settled`). Not state: a
     /// restored world has none and runs its first tick.
@@ -413,6 +428,8 @@ impl Clone for World {
             history_cache: std::cell::RefCell::new(None),
             restored_from_tick: self.restored_from_tick,
             recorded_decisions: self.recorded_decisions.clone(),
+            fault: self.fault,
+            commit_points: self.commit_points,
             settled: self.settled,
         }
     }
@@ -480,6 +497,8 @@ impl World {
             history_cache: std::cell::RefCell::new(None),
             restored_from_tick: None,
             recorded_decisions: BTreeMap::new(),
+            fault: None,
+            commit_points: 0,
             settled: None,
         })
     }
@@ -563,6 +582,7 @@ impl World {
         if self.content.procedures.is_empty() {
             return Err(NexusError::new(ErrorCode::MissingCapability, "this world's content declares no procedure: there is no procedure boundary"));
         }
+        self.commit_points = 0;
         let backup = (self.state.clone(), self.journal.len(), self.modules.clone(), self.rule_traces.len(), self.tick_events, self.current_phase);
         let revision_before = self.state.revision;
         let first_event = self.state.next_event_seq;
@@ -1200,6 +1220,43 @@ impl World {
         self.state.receipts.get(operation_id).map(|s| s.receipt.clone()).ok_or_else(|| state::unknown(operation_id))
     }
 
+    /// Arms a fault for the next unit of work: a tick (`step`), a procedure boundary (`resolve_boundary`) or an
+    /// explicit host trigger. The unit fails with `INTERNAL` at its `at`-th commitment point (counted from 1: each
+    /// transaction that commits events), before or after that point commits, and the fault disarms. The unit is
+    /// then refused whole: nothing it did stays committed (spec 17: "If a tick fails, restore its initial state and
+    /// random stream positions."; Addendum 01 E15: "Test fault injection before and after each commitment
+    /// boundary."; spec 29.2: "Use fault injection to test rollback and checkpoint recovery."). Diagnostics only: the
+    /// fault is not state, and a unit that has fewer points than `at` passes and leaves it armed.
+    pub fn inject_fault(&mut self, at: u64, point: FaultPoint) {
+        self.fault = Some((at.max(1), point));
+    }
+
+    /// Whether a fault is armed ([`Self::inject_fault`]).
+    pub fn fault_armed(&self) -> bool {
+        self.fault.is_some()
+    }
+
+    /// The commitment points the last unit of work passed (a tick, a boundary or a host trigger): how many points a
+    /// fault-injection test has to strike.
+    pub fn commit_points(&self) -> u64 {
+        self.commit_points
+    }
+
+    /// Counts a commitment point and fails it when an armed fault names it.
+    fn fault_at(&mut self, point: FaultPoint) -> Result<()> {
+        if point == FaultPoint::Before {
+            self.commit_points += 1;
+        }
+        if let Some((at, p)) = self.fault {
+            if at == self.commit_points && p == point {
+                self.fault = None;
+                let when = if point == FaultPoint::Before { "before" } else { "after" };
+                return Err(NexusError::new(ErrorCode::Internal, format!("injected fault {when} commitment point {at}")));
+            }
+        }
+        Ok(())
+    }
+
     /// Records an accepted input other than a command in the log ([`CANCEL_COMMAND`] and the others), accepted at
     /// `accepted` and taking effect at `effective`.
     fn log_input(&mut self, action_type: &str, parameters: Value, accepted: Tick, effective: Tick) {
@@ -1271,6 +1328,7 @@ impl World {
     // ---------------------------------------------------------------- time
 
     pub fn step(&mut self) -> Result<TickResult> {
+        self.commit_points = 0;
         let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len(), self.rule_traces.len(), self.recorded_decisions.clone());
         let before = (self.state.revision, self.state.next_event_seq);
         match self.step_inner() {
@@ -1935,6 +1993,7 @@ impl World {
     }
 
     fn commit(&mut self, pend: Vec<ops::Pending>, causes: &[String], corr: Option<String>, actor: Option<String>) -> Result<Vec<Event>> {
+        self.fault_at(FaultPoint::Before)?;
         for c in causes {
             let n = c.strip_prefix("event:").and_then(|n| n.parse::<u64>().ok());
             if !n.map_or(false, |n| n >= 1 && n < self.state.next_event_seq) {
@@ -1981,6 +2040,7 @@ impl World {
             out.push(ev);
         }
         self.tick_events += out.len();
+        self.fault_at(FaultPoint::After)?;
         Ok(out)
     }
 
@@ -2081,17 +2141,29 @@ impl World {
 
     /// Explicitly triggers rules registered with `{"host": "<name>"}` (spec 16.1). The trigger is an accepted input
     /// of the log ([`HOST_TRIGGER`]), so the frontiers after it are reconstructed with what its rules did.
+    ///
+    /// The trigger is one unit: if it fails, what its rules committed before the failure is put back and nothing is
+    /// logged, as for a tick (spec 17).
     pub fn trigger_host_rules(&mut self, trigger_name: &str, payload: Value) -> Result<Vec<Event>> {
         let (tick, revision_before) = (self.state.tick, self.state.revision);
-        let res = self.fire_host_rules(trigger_name, payload.clone());
-        let params = Value::map([
-            ("trigger", trigger_name.into()),
-            ("payload", payload),
-            ("revision_before", (revision_before as i64).into()),
-            ("failed", res.is_err().into()),
-        ]);
-        self.log_input(HOST_TRIGGER, params, tick, tick);
-        res
+        self.commit_points = 0;
+        let backup = (self.state.clone(), self.journal.len(), self.modules.clone(), self.rule_traces.len(), self.tick_events);
+        match self.fire_host_rules(trigger_name, payload.clone()) {
+            Ok(events) => {
+                let params = Value::map([("trigger", trigger_name.into()), ("payload", payload), ("revision_before", (revision_before as i64).into())]);
+                self.log_input(HOST_TRIGGER, params, tick, tick);
+                self.settled = None;
+                Ok(events)
+            }
+            Err(e) => {
+                self.state = backup.0;
+                self.journal.truncate(backup.1);
+                self.modules = backup.2;
+                self.rule_traces.truncate(backup.3);
+                self.tick_events = backup.4;
+                Err(e)
+            }
+        }
     }
 
     fn fire_host_rules(&mut self, trigger_name: &str, payload: Value) -> Result<Vec<Event>> {
@@ -2820,7 +2892,9 @@ impl World {
     /// Records a checkpoint at the current frontier for later historical queries (`query_at`) and returns it.
     pub fn record_checkpoint(&mut self) -> Value {
         let cp = self.export_checkpoint();
-        self.history_checkpoints.insert(self.state.tick, cp.clone());
+        let tick = self.state.tick;
+        let after_inputs = self.log_accepted.last().is_some_and(|&a| a >= tick);
+        self.history_checkpoints.insert((tick, after_inputs as u8), cp.clone());
         cp
     }
 
@@ -2887,7 +2961,8 @@ impl World {
         let rules_by_event = index_rules(&content);
         // The checkpoint a world is restored from is a recorded frontier of it: a later historical query replays
         // from it with the log after it. What lies before it is not retained here (`query_at_frontier`).
-        let history_checkpoints = BTreeMap::from([(restored_tick, checkpoint.clone())]);
+        let after_inputs = log_accepted.iter().any(|&a| a >= restored_tick);
+        let history_checkpoints = BTreeMap::from([((restored_tick, after_inputs as u8), checkpoint.clone())]);
         Ok(World {
             cfg,
             content,
@@ -2908,6 +2983,8 @@ impl World {
             history_cache: std::cell::RefCell::new(None),
             restored_from_tick: Some(restored_tick),
             recorded_decisions: BTreeMap::new(),
+            fault: None,
+            commit_points: 0,
             settled: None,
         })
     }
@@ -2975,10 +3052,7 @@ impl World {
                 if before != self.state.revision as i64 {
                     return Err(NexusError::new(ErrorCode::Internal, format!("replayed host trigger {} starts at r{before}; the world is at {}", text("trigger"), self.revision())));
                 }
-                let res = self.trigger_host_rules(&text("trigger"), param("payload"));
-                if res.is_err() != param("failed").as_bool().unwrap_or(false) {
-                    return Err(NexusError::new(ErrorCode::Internal, format!("replayed host trigger {} diverged: {res:?}", text("trigger"))));
-                }
+                self.trigger_host_rules(&text("trigger"), param("payload")).map_err(|e| NexusError::new(e.code, format!("replayed host trigger {} failed: {}", text("trigger"), e.message)))?;
                 return Ok(());
             }
             RESERVATION_HELD => {
@@ -3087,7 +3161,9 @@ impl World {
                 format!("frontier tick {target_tick} is in the future (world at {})", self.state.tick),
             ));
         }
-        if target_tick == self.state.tick {
+        // The frontier of the current tick is the state as it stands, unless inputs were accepted after the tick ran
+        // (a command, a boundary, a cancellation...): then it is reconstructed like any past frontier.
+        if target_tick == self.state.tick && !self.log_accepted.last().is_some_and(|&a| a >= target_tick) {
             let page = self.query(query, observer)?;
             let lineage = lineage_for_query(&self.journal, query, &page, observer);
             return Ok(HistoricalQueryResult {
@@ -3141,7 +3217,7 @@ impl World {
                 format!("frontier tick {target_tick} is in the future (world at {})", self.state.tick),
             ));
         }
-        let mut reconstructed = match self.history_checkpoints.range(..=target_tick).next_back() {
+        let mut reconstructed = match self.history_checkpoints.range(..=(target_tick, 0)).next_back() {
             Some((_, cp_val)) => {
                 let mut w = World::restore(self.cfg.clone(), self.content.clone(), cp_val)?;
                 w.attach_modules(self.modules.clone())?;

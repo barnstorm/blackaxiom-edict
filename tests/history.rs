@@ -586,3 +586,21 @@ fn a_command_refused_at_admission_reaches_the_frontiers_after_it() {
     assert_eq!(replayed.state_hash(), live6.0);
     assert_eq!(replayed.command_status("bad:1").unwrap().status, Status::Rejected);
 }
+
+/// ED-04.T1: a checkpoint recorded at a tick after inputs were accepted at that tick holds more than that tick's
+/// frontier. The frontier of the tick is still the state the tick left, and a world restored from such a checkpoint
+/// answers its own tick STALE_CURSOR rather than with the later state (spec 21.3).
+#[test]
+fn a_checkpoint_taken_after_inputs_at_its_tick_is_not_that_ticks_frontier() {
+    let (c, cfg) = (food_content(), WorldConfig::new("hist-late-cp", 3));
+    let mut w = setup_world(cfg.clone(), c.clone());
+    let live3 = live_at(&mut w, 3);
+    w.submit_command(&produce("p:4", 2)).unwrap();
+    let cp = w.record_checkpoint();
+    let live5 = live_at(&mut w, 5);
+    assert_eq!(reconstructed_at(&w, 3), live3, "the frontier of tick 3 is before the command accepted at tick 3");
+    assert_eq!(reconstructed_at(&w, 5), live5);
+    let restored = World::restore(cfg, c, &cp).unwrap();
+    let e = restored.query_at_frontier(3, &balance_query(), &Observer::unrestricted("t")).unwrap_err();
+    assert_eq!(e.code, nexus::ErrorCode::StaleCursor);
+}
