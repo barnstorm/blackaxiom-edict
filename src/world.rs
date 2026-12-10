@@ -741,7 +741,7 @@ impl World {
             }
         }
         let mut committed: Vec<String> = outcome.as_ref().map(|evs| evs.iter().map(|e| e.event_id.clone()).collect()).unwrap_or_default();
-        let mut pend = crate::general::finish(&mut self.state, id, outcome.map(|evs| evs.into_iter().map(|e| e.event_id).collect()))?;
+        let mut pend = crate::general::finish(&mut self.state, &self.content, id, outcome.map(|evs| evs.into_iter().map(|e| e.event_id).collect()))?;
         pend.extend(crate::general::after_resolution(&mut self.state, &self.content, wid)?);
         self.state.revision += 1;
         committed.extend(self.commit(pend, &cause, Some(id.to_string()), Some(actor))?.into_iter().map(|e| e.event_id));

@@ -37,7 +37,10 @@ them without SCRIBE (`tests/general.rs` loads a package written as JSON):
   `others` (`none`, `size` or `members` in canonical order), `mutations`, `renew_incarnation` (E3.3) and the `stream`
   a shuffle draws from.
 - `procedures`: procedure definitions (E7.2): ordered `steps`, each with the `operations` it permits (a content action
-  or a command, its `cost`, `on_cancel` `keep` or `refund`, a `resume_condition`), `selection` (`sequential` priority
+  or a command, its `cost`, its `cost_policy`: `pay` (the default: paid when the operation is accepted, then kept or
+  refunded on cancellation as `on_cancel` `keep` or `refund` says) or `reserve` (reserved when it is accepted, settled
+  from the reservation when it completes, released when it is cancelled, expires or fails; E5.2 stage 4, E7.1,
+  spec 12.2), a `resume_condition`), `selection` (`sequential` priority
   with passes, or `simultaneous` concealed declarations), `order` (`lifo`, `fifo`, `priority`, `selected`),
   `reset_passes_on_submit`, `work_limit` and `deadline_ticks`.
 - `stabilization`: rules (ED-A015) with a `boundary` (`tick`, `procedure`, `both`), a `group`, an `entity_type` and a

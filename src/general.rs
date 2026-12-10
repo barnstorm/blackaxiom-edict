@@ -274,13 +274,29 @@ pub enum Disposition {
     Refund,
 }
 
-/// An operation a procedure step permits: the content action or command it runs when it resolves, its cost (paid
-/// from the submitter's account when it is accepted, after the active cost modifiers), what happens to that cost on
-/// cancellation, and a condition revalidated at resolution.
+/// How a pending operation's cost is taken (E5.2 stage 4: "Compute modified costs and reserve or pay them according
+/// to domain policy."; E7.1: "cost and reservation disposition"; E7.4: "commit a pending-operation record and its
+/// required resources"):
+/// - `Pay` (the default): paid from the submitter's account when the operation is accepted; on cancellation or expiry
+///   it is kept or refunded as the class's [`Disposition`] says.
+/// - `Reserve`: reserved in the submitter's account when the operation is accepted (its balance is unchanged and its
+///   available quantity falls), settled when the operation completes (the reservation is consumed, spec 12.2: "A
+///   settlement shall consume the associated reservation."), and released when it is cancelled, expires or fails
+///   (spec 12.2: "Release unused reservations on cancellation or expiry."; 15.4: "Release unused reservations.").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostPolicy {
+    Pay,
+    Reserve,
+}
+
+/// An operation a procedure step permits: the content action or command it runs when it resolves, its cost (after
+/// the active cost modifiers, paid or reserved from the submitter's account when it is accepted: `cost_policy`),
+/// what happens to a paid cost on cancellation, and a condition revalidated at resolution.
 #[derive(Clone, Debug)]
 pub struct OperationClass {
     pub action: String,
     pub cost: Vec<(String, i64)>,
+    pub cost_policy: CostPolicy,
     pub on_cancel: Disposition,
     pub resume_condition: Option<Expr>,
 }
@@ -338,7 +354,7 @@ impl ProcedureDefinition {
             }
             let mut operations: Vec<OperationClass> = Vec::new();
             for ov in sv.get("operations").and_then(Value::as_list).map(|l| &l[..]).unwrap_or(&[]) {
-                only(ov, "operation class", &["action", "cost", "on_cancel", "resume_condition"]).map_err(at)?;
+                only(ov, "operation class", &["action", "cost", "cost_policy", "on_cancel", "resume_condition"]).map_err(at)?;
                 let action = req_str(ov, "action").map_err(at)?;
                 if operations.iter().any(|o| o.action == action) {
                     return Err(at(bad(&format!("step {sid} permits {action} twice"))));
@@ -354,8 +370,16 @@ impl ProcedureDefinition {
                     Some("refund") => Disposition::Refund,
                     Some(o) => return Err(at(bad(&format!("on_cancel is keep or refund, not {o:?}")))),
                 };
+                let cost_policy = match opt_str(ov, "cost_policy").map_err(at)?.as_deref() {
+                    None | Some("pay") => CostPolicy::Pay,
+                    Some("reserve") => CostPolicy::Reserve,
+                    Some(o) => return Err(at(bad(&format!("cost_policy is pay or reserve, not {o:?}")))),
+                };
+                if cost_policy == CostPolicy::Reserve && ov.get("on_cancel").is_some() {
+                    return Err(at(bad(&format!("{action} reserves its cost, which is released when it is cancelled or expires (spec 12.2): on_cancel applies to a paid cost"))));
+                }
                 let resume_condition = ov.get("resume_condition").map(Expr::parse).transpose().map_err(at)?;
-                operations.push(OperationClass { action, cost, on_cancel, resume_condition });
+                operations.push(OperationClass { action, cost, cost_policy, on_cancel, resume_condition });
             }
             steps.push(ProcedureStep { id: sid, operations });
         }
@@ -1034,7 +1058,7 @@ pub fn apply(s: &mut State, content: &Content, cmd: &str, p: &Value) -> Result<V
             let op = s.rec(PENDING, &id).cloned().ok_or_else(|| unknown(&id))?;
             let status = text(&op, "status").to_string();
             lifecycle(&id, &status, "cancelled")?;
-            let mut out = refund_if(s, content, &op, "cancelled")?;
+            let mut out = dispose_cost(s, content, &op)?;
             s.update(PENDING, &id, vec![("status", "cancelled".into())]);
             out.push(ev(
                 "operation.cancelled",
@@ -1118,8 +1142,37 @@ pub fn lifecycle(id: &str, from: &str, to: &str) -> Result<()> {
     }
 }
 
+/// Whether a pending operation's cost was reserved rather than paid ([`CostPolicy::Reserve`]).
+fn reserves(op: &Value) -> bool {
+    text(op, "cost_policy") == "reserve"
+}
+
+/// The ledger operations on each positive quantity of a pending operation's cost, from its account.
+fn on_cost(s: &mut State, content: &Content, op: &Value, mut f: impl FnMut(String, String, i64) -> Vec<crate::ops::Op>) -> Result<Vec<Pending>> {
+    let account = text(op, "account").to_string();
+    let mut out = Vec::new();
+    for c in op.get("cost").and_then(Value::as_list).map(|l| &l[..]).unwrap_or(&[]) {
+        let (r, q) = (text(c, "resource").to_string(), c.get("quantity").and_then(Value::as_int).unwrap_or(0));
+        if q > 0 {
+            for o in f(account.clone(), r, q) {
+                out.extend(crate::ops::apply_with_defs(s, &content.resources, &content.resource_defs, &o)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What becomes of a pending operation's cost when it is cancelled or expires: a reserved cost is released; a paid
+/// cost is returned to its account when its class refunds on cancellation, and kept otherwise.
+fn dispose_cost(s: &mut State, content: &Content, op: &Value) -> Result<Vec<Pending>> {
+    if reserves(op) {
+        return on_cost(s, content, op, |account, resource, quantity| vec![crate::ops::Op::Release { account, resource, quantity }]);
+    }
+    refund_if(s, content, op)
+}
+
 /// The paid cost of a pending operation returned to its account when its class refunds on cancellation.
-fn refund_if(s: &mut State, content: &Content, op: &Value, _why: &str) -> Result<Vec<Pending>> {
+fn refund_if(s: &mut State, content: &Content, op: &Value) -> Result<Vec<Pending>> {
     if text(op, "on_cancel") != "refund" {
         return Ok(Vec::new());
     }
@@ -1178,7 +1231,7 @@ fn submit_operation(s: &mut State, content: &Content, p: &Value) -> Result<Vec<P
         }
         targets.push(Value::map([("id", tid.as_str().into()), ("incarnation", inc.map_or(Value::Null, Value::from))]));
     }
-    // E5.2 stages 3-4: restrictions, then the modified cost, paid now from the submitter's account.
+    // E5.2 stages 3-4: restrictions, then the modified cost, paid or reserved now from the submitter's account.
     let rules = active_rules(s);
     let mut cost = Vec::new();
     for (r, q) in &class.cost {
@@ -1198,7 +1251,12 @@ fn submit_operation(s: &mut State, content: &Content, p: &Value) -> Result<Vec<P
             return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} cannot pay from {acct}, which is {owner}'s")));
         }
         for (r, q) in cost.iter().filter(|(_, q)| *q > 0) {
-            out.extend(crate::ops::apply_with_defs(s, &content.resources, &content.resource_defs, &crate::ops::Op::Consume { account: acct.clone(), resource: r.clone(), quantity: *q })?);
+            let (account, resource, quantity) = (acct.clone(), r.clone(), *q);
+            let ledger = match class.cost_policy {
+                CostPolicy::Pay => crate::ops::Op::Consume { account, resource, quantity },
+                CostPolicy::Reserve => crate::ops::Op::Reserve { account, resource, quantity },
+            };
+            out.extend(crate::ops::apply_with_defs(s, &content.resources, &content.resource_defs, &ledger)?);
         }
     }
     let status = match proc_.selection {
@@ -1222,6 +1280,7 @@ fn submit_operation(s: &mut State, content: &Content, p: &Value) -> Result<Vec<P
             ("account", account.map_or(Value::Null, Value::from)),
             ("cost", Value::List(cost.iter().map(|(r, q)| Value::map([("resource", r.as_str().into()), ("quantity", (*q).into())])).collect())),
             ("on_cancel", if class.on_cancel == Disposition::Refund { "refund" } else { "keep" }.into()),
+            ("cost_policy", if class.cost_policy == CostPolicy::Reserve { "reserve" } else { "pay" }.into()),
             ("status", status.into()),
             ("priority", opt_int(p, "priority")?.unwrap_or(0).into()),
             ("sequence", (s.recs(PENDING).count() as i64 + 1).into()),
@@ -1272,9 +1331,10 @@ pub fn close(s: &mut State, content: &Content, wid: &str, status: &str, reason: 
     let to = if status == "expired" { "expired" } else { "cancelled" };
     let open: Vec<(String, Value)> = s.recs(PENDING).filter(|(_, o)| text(o, "window") == wid && matches!(text(o, "status"), "waiting" | "proposed")).map(|(k, v)| (k.clone(), v.clone())).collect();
     for (id, op) in open {
-        out.extend(refund_if(s, content, &op, to)?);
+        out.extend(dispose_cost(s, content, &op)?);
         s.update(PENDING, &id, vec![("status", to.into())]);
-        out.push(ev(&format!("operation.{to}"), vec![id.clone()], Value::map([("id", id.as_str().into()), ("window", wid.into()), ("refunded", (text(&op, "on_cancel") == "refund").into())]), PUBLIC));
+        let refunded = reserves(&op) || text(&op, "on_cancel") == "refund";
+        out.push(ev(&format!("operation.{to}"), vec![id.clone()], Value::map([("id", id.as_str().into()), ("window", wid.into()), ("refunded", refunded.into())]), PUBLIC));
     }
     s.update(WINDOWS, wid, vec![("status", status.into())]);
     out.push(ev(if status == "expired" { "window.expired" } else { "window.closed" }, vec![wid.to_string()], Value::map([("window", wid.into()), ("reason", reason.into())]), PUBLIC));
@@ -1398,12 +1458,20 @@ pub fn advance(s: &mut State, wid: &str, step: &str) -> Vec<Pending> {
 }
 
 /// Ends a pending operation's resolution: `completed` with the events its operation committed, or `failed` with why.
-/// A failure is not an unfavourable outcome: an operation that ran and achieved little is completed.
-pub fn finish(s: &mut State, id: &str, outcome: std::result::Result<Vec<String>, NexusError>) -> Result<Vec<Pending>> {
+/// A failure is not an unfavourable outcome: an operation that ran and achieved little is completed. A reserved cost
+/// is settled when the operation completes (its reservation consumed) and released when it fails.
+pub fn finish(s: &mut State, content: &Content, id: &str, outcome: std::result::Result<Vec<String>, NexusError>) -> Result<Vec<Pending>> {
     let op = s.rec(PENDING, id).cloned().ok_or_else(|| unknown(id))?;
     lifecycle(id, text(&op, "status"), "resolving")?;
     let wid = text(&op, "window").to_string();
-    Ok(match outcome {
+    let mut ledger = Vec::new();
+    if reserves(&op) {
+        ledger = on_cost(s, content, &op, |account, resource, quantity| match &outcome {
+            Ok(_) => vec![crate::ops::Op::Release { account: account.clone(), resource: resource.clone(), quantity }, crate::ops::Op::Consume { account, resource, quantity }],
+            Err(_) => vec![crate::ops::Op::Release { account, resource, quantity }],
+        })?;
+    }
+    Ok(ledger.into_iter().chain(match outcome {
         Ok(events) => {
             lifecycle(id, "resolving", "completed")?;
             s.update(PENDING, id, vec![("status", "completed".into())]);
@@ -1414,7 +1482,7 @@ pub fn finish(s: &mut State, id: &str, outcome: std::result::Result<Vec<String>,
             s.update(PENDING, id, vec![("status", "failed".into())]);
             vec![ev("operation.failed", vec![id.to_string()], Value::map([("id", id.into()), ("window", wid.as_str().into()), ("code", e.code.as_str().into()), ("message", e.message.as_str().into())]), PUBLIC)]
         }
-    })
+    }).collect())
 }
 
 /// Revalidates a pending operation before it resolves (E7.1: "Revalidate relevant conditions at resolution."): each

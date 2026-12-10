@@ -1020,3 +1020,114 @@ fn an_expiring_cost_is_paid_from_the_oldest_credit_and_its_refund_is_a_fresh_cre
     w.check_invariants().unwrap();
     payloads_match_the_catalog(&w);
 }
+
+// ------------------------------------------------------------------------------------------------ E7.1 reserved cost
+
+/// The duel package with a procedure whose strike reserves its cost: `duel:reserved` resolves first in first out and
+/// its window expires 4 ticks after it opens.
+fn reserved_package() -> WorldPackage {
+    package_with(|v| {
+        content_list(v, "procedures").push(
+            json::parse(
+                r#"{"id": "duel:reserved", "selection": "sequential", "order": "fifo", "deadline_ticks": 4,
+                    "steps": [{"id": "main", "operations": [
+                      {"action": "duel:strike", "cost": [{"resource": "duel:spark", "quantity": 2}], "cost_policy": "reserve"}
+                    ]}]}"#,
+            )
+            .unwrap(),
+        )
+    })
+    .unwrap()
+}
+
+/// (balance, reserved, available) of an account's spark.
+fn sparks(w: &World, acct: &str) -> (i64, i64, i64) {
+    let a = &w.state().accounts[acct];
+    (a.balance("duel:spark"), a.reserved.get("duel:spark").copied().unwrap_or(0), a.available("duel:spark"))
+}
+
+/// Addendum 01 E7.1: "Each operation shall contain ... cost and reservation disposition"; E5.2 stage 4: "Compute
+/// modified costs and reserve or pay them according to domain policy."; E7.4: "At an authorized boundary, commit a
+/// pending-operation record and its required resources, then release the transaction."; spec 12.2: "A settlement
+/// shall consume the associated reservation. Release unused reservations on cancellation or expiry." An operation
+/// class loaded from package JSON reserves its cost at acceptance, the reservation is settled when the operation
+/// resolves, released when it is cancelled and when its window expires, and a checkpoint taken while it is reserved
+/// restores and goes on to the same balances and state.
+#[test]
+fn a_reserved_cost_is_held_at_acceptance_settled_at_resolution_and_released_on_cancel_and_expiry() {
+    let mut w = reserved_package().instantiate(false).unwrap();
+    assert_eq!(sparks(&w, "acct:a"), (5, 0, 5));
+    w.resolve_boundary(&[open("win:r", "duel:reserved")], None).unwrap().receipts.iter().for_each(ok);
+
+    // Acceptance: the cost is reserved, not paid.
+    let r = w.resolve_boundary(&[strike("op:r1", "win:r", "player:a", "acct:a", "creature:x", 1, None)], None).unwrap();
+    r.receipts.iter().for_each(ok);
+    assert_eq!(sparks(&w, "acct:a"), (5, 2, 3), "balance unchanged, two reserved, three available");
+    let rec = w.state().rec("pending_ops", "op:r1").unwrap().clone();
+    assert_eq!((rec.get("cost_policy"), op_status(&w, "op:r1").as_str()), (Some(&s("reserve")), "waiting"));
+    assert!(event_types_since(&w, w.events().len() - r.events.len()).contains(&"resource.reserved".to_string()));
+    w.check_invariants().unwrap();
+
+    // A second strike reserves two more; a third would exceed what is available and is refused, reserving nothing.
+    w.resolve_boundary(&[strike("op:r2", "win:r", "player:a", "acct:a", "creature:y", 1, None)], None).unwrap().receipts.iter().for_each(ok);
+    assert_eq!(sparks(&w, "acct:a"), (5, 4, 1));
+    let refused = w.resolve_boundary(&[strike("op:r3", "win:r", "player:a", "acct:a", "creature:y", 1, None)], None).unwrap();
+    assert_eq!(refused.receipts[0].code, Some(ErrorCode::InsufficientResource), "{}", refused.receipts[0].message);
+    assert_eq!(sparks(&w, "acct:a"), (5, 4, 1));
+    assert!(w.state().rec("pending_ops", "op:r3").is_none());
+
+    // A checkpoint with two reserved costs pending; the restored world goes on beside the original.
+    let cfg = WorldConfig::new("duel", 41);
+    let mut cfg = cfg;
+    cfg.profile = DomainProfile::AbstractRules;
+    let mut restored = World::restore(cfg, w.content().clone(), &w.export_checkpoint()).unwrap();
+    assert_eq!((restored.state_hash(), sparks(&restored, "acct:a")), (w.state_hash(), (5, 4, 1)));
+
+    for world in [&mut w, &mut restored] {
+        // Cancellation releases the reservation: the balance is unchanged and the quantity is available again.
+        let c = world.resolve_boundary(&[cmd("c:r2", "core:cancel_operation", Value::map([("operation", s("op:r2"))]))], None).unwrap();
+        c.receipts.iter().for_each(ok);
+        assert_eq!(op_status(world, "op:r2"), "cancelled");
+        assert_eq!(sparks(world, "acct:a"), (5, 2, 3), "op:r2's reservation was released");
+        let cancelled = world.events().iter().rev().find(|e| e.event_type == "operation.cancelled").unwrap();
+        assert_eq!(cancelled.payload.get("refunded"), Some(&Value::Bool(true)));
+
+        // Resolution settles the reservation: the reserved quantity is consumed.
+        let res = world.resolve_boundary(&[pass("rp1", "win:r", "player:a"), pass("rp2", "win:r", "player:b")], None).unwrap();
+        res.receipts.iter().for_each(ok);
+        assert_eq!(op_status(world, "op:r1"), "completed");
+        assert_eq!(world.state().entities["creature:x"].attrs["endurance"], Value::Int(2), "the strike resolved");
+        assert_eq!(sparks(world, "acct:a"), (3, 0, 3), "two consumed from the reservation; nothing left reserved");
+        world.check_invariants().unwrap();
+
+        // Expiry releases: a strike reserved, then the window's deadline passes with it waiting.
+        world.resolve_boundary(&[strike("op:r4", "win:r", "player:a", "acct:a", "creature:y", 1, None)], None).unwrap().receipts.iter().for_each(ok);
+        assert_eq!(sparks(world, "acct:a"), (3, 2, 1));
+        let deadline = window_field(world, "win:r", "deadline_tick").as_int().unwrap();
+        world.advance_to(deadline, None).unwrap();
+        assert_eq!(window_field(world, "win:r", "status"), s("expired"));
+        assert_eq!(op_status(world, "op:r4"), "expired");
+        assert_eq!(sparks(world, "acct:a"), (3, 0, 3), "op:r4's reservation was released when its window expired");
+        assert_eq!(world.state().entities["creature:y"].attrs["endurance"], Value::Int(5), "the expired strike did nothing");
+        world.check_invariants().unwrap();
+    }
+    assert_eq!(restored.state_hash(), w.state_hash(), "the restored world settled and released the same way");
+    assert_eq!(restored.journal_hash(), w.journal_hash());
+}
+
+/// The cost policy is validated when the package loads: an unknown policy, and a refund policy on a reserved cost
+/// (released on cancellation by spec 12.2), are refused before the world runs.
+#[test]
+fn an_invalid_cost_policy_is_refused_when_the_package_loads() {
+    for (op, needle) in [
+        (r#"{"action": "duel:strike", "cost": [{"resource": "duel:spark", "quantity": 2}], "cost_policy": "borrow"}"#, "cost_policy is pay or reserve"),
+        (r#"{"action": "duel:strike", "cost": [{"resource": "duel:spark", "quantity": 2}], "cost_policy": "reserve", "on_cancel": "keep"}"#, "on_cancel applies to a paid cost"),
+    ] {
+        let e = package_with(|v| {
+            content_list(v, "procedures").push(json::parse(&format!(r#"{{"id": "duel:bad", "selection": "sequential", "order": "fifo", "steps": [{{"id": "main", "operations": [{op}]}}]}}"#)).unwrap())
+        })
+        .err()
+        .expect("refused");
+        assert!(e.message.contains(needle), "{}", e.message);
+    }
+}
