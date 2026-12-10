@@ -48,7 +48,8 @@ const fn c(collection: &'static str, command: &'static str, key: &'static [&'sta
 /// The names are spec 7's where it has them (`entities`, `places`, `place_links`, `institutions`, `offices`,
 /// `appointments`, `memberships`, `relationships`, `accounts`, `facts`, `beliefs`, `goals`, `commitments`,
 /// `external_tasks`), spec 8's `individuals`, and the engine's own collections for the rest: grants (10.4),
-/// dimension definitions and values (11.1), fact definitions (13.1), channels (13.3), offers and holds.
+/// dimension definitions and values (11.1), fact definitions (13.1), channels (13.3), offers and holds, and Addendum
+/// 01's collection instances, active rule instances and procedure windows.
 pub const INITIAL_COLLECTIONS: &[InitialCollection] = &[
     c("entities", "core:create_entity", &["id"]),
     c("places", "core:create_place", &["id"]),
@@ -72,6 +73,11 @@ pub const INITIAL_COLLECTIONS: &[InitialCollection] = &[
     c("offers", "core:offer_work", &["id"]),
     c("holds", "core:place_hold", &["id"]),
     c("external_tasks", "core:create_external_task", &["id"]),
+    // Addendum 01's general-purpose state (`crate::general`): collection instances after the records they hold,
+    // rule instances after their sources and targets, and windows last.
+    c("collections", "core:create_collection", &["id"]),
+    c("active_rules", "core:activate_rule", &["id"]),
+    c("windows", "core:open_window", &["id"]),
 ];
 
 /// Fields of an entry that are not a parameter of its command but say more about the record: an account's

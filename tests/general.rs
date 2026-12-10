@@ -805,6 +805,67 @@ fn the_sections_round_trip_and_content_without_them_is_unchanged() {
     assert_eq!(json::encode(&m), r#"{"resources":["duel:spark"],"rules":[]}"#);
 }
 
+/// The instances can be written as initial records, which say what exists (`initial_records`: `collections`,
+/// `active_rules`, `windows`, after the `entities` and `accounts` they name): the world is the one the setup
+/// commands build, and it runs the same.
+#[test]
+fn collection_instances_rule_instances_and_windows_load_as_initial_records() {
+    let ward = Value::map([("id", s("rule:ward")), ("kind", s("derived_modifier")), ("target", s("creature:x")), ("field", s("endurance")), ("value", 2.into())]);
+    let window = Value::map([("id", s("win:1")), ("procedure", s("duel:priority")), ("actors", Value::List(vec![s("player:a"), s("player:b")]))]);
+    let mut commands = package();
+    commands.setup.push(cmd("s:17", "core:activate_rule", ward.clone()));
+    commands.setup.push(cmd("s:18", "core:open_window", window.clone()));
+
+    let mut doc = json::parse(DUEL).unwrap();
+    if let Value::Map(m) = &mut doc {
+        let setup = m["setup"].as_list().unwrap().to_vec();
+        let of = |ty: &str| -> Vec<Value> { setup.iter().filter(|c| c.get("action_type") == Some(&s(ty))).map(|c| c.get("parameters").unwrap().clone()).collect() };
+        let accounts: Vec<Value> = of("core:create_account")
+            .into_iter()
+            .map(|mut a| {
+                if let Value::Map(am) = &mut a {
+                    am.insert("balances".into(), Value::map([("duel:spark", 5.into())]));
+                }
+                a
+            })
+            .collect();
+        m.insert(
+            "initial_records".into(),
+            Value::map([
+                ("entities", Value::List(of("core:create_entity"))),
+                ("accounts", Value::List(accounts)),
+                ("collections", Value::List(of("core:create_collection"))),
+                ("active_rules", Value::List(vec![ward])),
+                ("windows", Value::List(vec![window])),
+            ]),
+        );
+        m.insert("setup".into(), Value::List(vec![]));
+    }
+    let records = WorldPackage::from_value(&doc).unwrap();
+    let ids: Vec<String> = records.commands().iter().map(|c| c.operation_id.clone()).collect();
+    assert!(ids.contains(&"initial:collections:deck:a".to_string()) && ids.contains(&"initial:windows:win:1".to_string()));
+    let pos = |id: &str| ids.iter().position(|x| x == id).unwrap();
+    assert!(pos("initial:entities:card:1") < pos("initial:collections:deck:a") && pos("initial:collections:deck:a") < pos("initial:windows:win:1"));
+    let text = json::encode(&records.to_value());
+    assert_eq!(WorldPackage::from_value(&json::parse(&text).unwrap()).unwrap().package_hash(), records.package_hash());
+
+    let (mut a, mut b) = (commands.instantiate(false).unwrap(), records.instantiate(false).unwrap());
+    for coll in ["deck:a", "hand:a", "field:1", "discard:1"] {
+        assert_eq!(items(&a, coll), items(&b, coll), "{coll}");
+    }
+    assert_eq!(a.active_rules(), b.active_rules());
+    for f in ["procedure", "step", "actors", "status", "priority"] {
+        assert_eq!(window_field(&a, "win:1", f), window_field(&b, "win:1", f), "{f}");
+    }
+    assert_eq!((spark(&a, "acct:a"), spark(&b, "acct:a")), (5, 5));
+    // And it runs the same: a strike resolves against the derived endurance the rule instance gives.
+    for w in [&mut a, &mut b] {
+        w.resolve_boundary(&[strike("op:s", "win:1", "player:a", "acct:a", "creature:x", 4, None), pass("p1", "win:1", "player:a"), pass("p2", "win:1", "player:b")], None).unwrap();
+        assert_eq!(op_status(w, "op:s"), "completed");
+        assert_eq!(items(w, "field:1"), ["creature:x", "creature:y"], "3 - 4 + 2 = 1: it stays");
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ sparse time
 
 /// BA-CAR-001 ED-02.T2 and T3 with the new parts: an open window's deadline is a boundary sparse advancement stops

@@ -363,7 +363,10 @@ fn the_records_lower_to_a_fixed_command_list_that_setup_follows() {
     // Every collection is listed once, in the order the commands run, with the command it lowers to.
     let listed: Vec<(&str, &str)> = INITIAL_COLLECTIONS.iter().map(|c| (c.collection, c.command)).collect();
     let used: Vec<&str> = p.initial.collections().collect();
-    assert_eq!(used, listed.iter().map(|(c, _)| *c).collect::<Vec<_>>(), "the yard uses every collection");
+    // Addendum 01's collections, rule instances and windows need content definitions the yard does not have: the
+    // duel of tests/general.rs uses them.
+    let base: Vec<&str> = listed.iter().filter(|(_, cmd)| !edict::general::is_command(cmd)).map(|(c, _)| *c).collect();
+    assert_eq!(used, base, "the yard uses every base collection");
     for (collection, command) in listed {
         assert!(edict::schema::command(command).is_some(), "{collection} lowers to the known command {command}");
     }
