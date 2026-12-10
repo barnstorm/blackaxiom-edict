@@ -2141,6 +2141,10 @@ impl World {
         self.refuse_if_restricted(&act.id, Some(&ai.actor_id))?;
         let mut fields = ai.parameters.as_map().cloned().unwrap_or_default();
         fields.insert("actor_id".into(), ai.actor_id.as_str().into());
+        // The fields the action's expressions read are those the decision procedure read when it chose the action
+        // (`collect_declarative_intents`: `actor_id` and `tick`), with the intent's parameters.
+        let mut read = fields.clone();
+        read.entry("tick".into()).or_insert_with(|| self.state.tick.into());
         let ctx = Event {
             event_id: format!("intent:{}", ai.intent_id),
             source: self.instance_id(),
@@ -2149,7 +2153,7 @@ impl World {
             event_type: act.id.clone(),
             actor_id: Some(ai.actor_id.clone()),
             subject_ids: vec![ai.actor_id.clone()],
-            payload: Value::Map(fields.clone()),
+            payload: Value::Map(read),
             cause_event_ids: vec![],
             correlation_id: Some(ai.intent_id.clone()),
             visibility: "public".into(),
@@ -2227,7 +2231,7 @@ impl World {
                 visibility: "public".into(),
                 schema_version: 1,
             };
-            let mut best: Option<(i64, String, String, Value)> = None;
+            let mut best: Option<(i64, String, Value)> = None;
             let actions = self.content.actions.clone();
             for act in actions.iter().take(self.cfg.max_candidates_per_decision) {
                 if !act.required_capabilities.iter().all(|rc| caps.contains(rc)) {
@@ -2260,17 +2264,20 @@ impl World {
                 }
                 let take = match &best {
                     None => true,
-                    Some((bsc, bid, _, _)) => sc > *bsc || (sc == *bsc && act.id < *bid),
+                    Some((bsc, bid, _)) => sc > *bsc || (sc == *bsc && act.id < *bid),
                 };
                 if take {
-                    best = Some((sc, act.id.clone(), act.command.clone(), Value::Map(params)));
+                    best = Some((sc, act.id.clone(), Value::Map(params)));
                 }
             }
-            if let Some((sc, act_id, cmd_name, params)) = best {
+            // Spec 14.3 step 8: the intent names the chosen action, with its bindings. The resolver checks the
+            // action's eligibility and precondition again against the state at resolution (spec 15.3) and commits
+            // its command with its own effects (spec 14.2, 15.2 steps 5-8), as it does for any intent that names it.
+            if let Some((sc, act_id, params)) = best {
                 intents.push(AutonomousIntent {
                     intent_id: format!("auto:{tick}:{actor}:{act_id}"),
                     actor_id: actor,
-                    action_id: cmd_name,
+                    action_id: act_id,
                     parameters: params,
                     priority: sc,
                     due_tick: tick,
