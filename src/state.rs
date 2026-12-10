@@ -59,6 +59,11 @@ pub struct Account {
     pub owner: String,
     pub balances: BTreeMap<String, i64>,
     pub reserved: BTreeMap<String, i64>,
+    /// The credits of each resource type with `expiry_ticks` that have not yet been spent or expired, as
+    /// `(expires_tick, quantity)` in the order they expire (EDICT 12.1 "optional expiry rules"). A credit expires
+    /// `expiry_ticks` after the tick it was made; a debit takes the credit that expires first. The quantities add up
+    /// to the balance when it is positive, and to nothing otherwise. Empty for a type without expiry.
+    pub expiring: BTreeMap<String, Vec<(Tick, i64)>>,
     pub active: bool,
     pub created_tick: Tick,
     pub updated_tick: Tick,
@@ -72,6 +77,76 @@ impl Account {
 
     pub fn available(&self, resource: &str) -> i64 {
         self.balance(resource) - self.reserved.get(resource).copied().unwrap_or(0)
+    }
+
+    /// Sets `resource`'s balance at `tick`. For a type that expires `expiry` ticks after a credit, an increase of
+    /// the positive balance is a credit expiring at `tick + expiry`, and a decrease takes the credits that expire
+    /// first (EDICT 12.1). A credit to a balance in debt pays the debt first; only what it leaves above zero can
+    /// expire. For a type without expiry (`None`) only the balance changes.
+    pub fn set_balance(&mut self, resource: &str, balance: i64, tick: Tick, expiry: Option<Tick>) {
+        self.balances.insert(resource.to_string(), balance);
+        let Some(expiry) = expiry else { return };
+        let credits = self.expiring.entry(resource.to_string()).or_default();
+        let held: i64 = credits.iter().map(|(_, q)| q).sum();
+        let target = balance.max(0);
+        if target < held {
+            take_oldest(credits, held - target);
+        } else if target > held {
+            let due = tick.saturating_add(expiry);
+            let at = credits.partition_point(|(t, _)| *t <= due);
+            match credits.get_mut(at.wrapping_sub(1)) {
+                Some((t, q)) if *t == due => *q += target - held,
+                _ => credits.insert(at, (due, target - held)),
+            }
+        }
+        if credits.is_empty() {
+            self.expiring.remove(resource);
+        }
+    }
+
+    /// Removes, at `tick`, the quantity of `resource` whose credits have expired by then, and returns it. A reserved
+    /// quantity does not expire while it is reserved: at most the available quantity is removed, and an expired
+    /// credit held by a reservation stays due until the reservation is released.
+    pub fn expire_due(&mut self, resource: &str, tick: Tick) -> i64 {
+        let available = self.available(resource).max(0);
+        let Some(credits) = self.expiring.get_mut(resource) else { return 0 };
+        let due: i64 = credits.iter().take_while(|(t, _)| *t <= tick).map(|(_, q)| q).sum();
+        let quantity = due.min(available);
+        if quantity > 0 {
+            take_oldest(credits, quantity);
+            if credits.is_empty() {
+                self.expiring.remove(resource);
+            }
+            let b = self.balance(resource) - quantity;
+            self.balances.insert(resource.to_string(), b);
+        }
+        quantity
+    }
+
+    /// The tick after `now` at which some credit of this account can next expire: the earliest credit's expiry, or
+    /// the next tick for an expired credit that is no longer held by a reservation. `None` when nothing can.
+    pub fn next_expiry(&self, now: Tick) -> Option<Tick> {
+        self.expiring
+            .iter()
+            .filter_map(|(r, credits)| match credits.first() {
+                Some((t, _)) if *t > now => Some(*t),
+                Some(_) if self.available(r) > 0 => Some(now + 1),
+                _ => None,
+            })
+            .min()
+    }
+}
+
+/// Removes `quantity` from the credits that expire first.
+fn take_oldest(credits: &mut Vec<(Tick, i64)>, mut quantity: i64) {
+    while quantity > 0 {
+        let Some(first) = credits.first_mut() else { return };
+        let q = first.1.min(quantity);
+        first.1 -= q;
+        quantity -= q;
+        if first.1 == 0 {
+            credits.remove(0);
+        }
     }
 }
 
@@ -371,6 +446,17 @@ impl State {
                     return Err(bad("reservation exceeds balance"));
                 }
             }
+            for (r, credits) in &a.expiring {
+                if credits.iter().any(|(_, q)| *q <= 0) || credits.windows(2).any(|w| w[0].0 > w[1].0) {
+                    return Err(bad(&format!("expiring credits of {r} in {} must be positive and in the order they expire", a.id)));
+                }
+                if credits.iter().map(|(_, q)| q).sum::<i64>() != a.balance(r).max(0) {
+                    return Err(bad(&format!("expiring credits of {r} in {} do not add up to its balance {}", a.id, a.balance(r))));
+                }
+                if defs.get(r).is_some_and(|d| d.expiry_ticks.is_none()) {
+                    return Err(bad(&format!("{} holds expiring credits of {r}, which does not expire", a.id)));
+                }
+            }
         }
         for r in self.relationships.values() {
             for e in [&r.from, &r.to] {
@@ -470,7 +556,7 @@ fn entity_from(v: &Value) -> Result<Entity> {
 }
 
 fn account_value(a: &Account) -> Value {
-    Value::map([
+    let mut v = Value::map([
         ("id", a.id.as_str().into()),
         ("owner", a.owner.as_str().into()),
         ("balances", ints(&a.balances)),
@@ -479,7 +565,31 @@ fn account_value(a: &Account) -> Value {
         ("created_tick", a.created_tick.into()),
         ("updated_tick", a.updated_tick.into()),
         ("revision", (a.revision as i64).into()),
-    ])
+    ]);
+    // Only an account holding credits of a type that expires has the field, so the record (and the state hash)
+    // of every other account is what it was before expiry existed.
+    if !a.expiring.is_empty() {
+        let credits = a.expiring.iter().map(|(r, l)| {
+            let l = l.iter().map(|(t, q)| Value::map([("expires_tick", (*t).into()), ("quantity", (*q).into())]));
+            (r.clone(), Value::List(l.collect()))
+        });
+        if let Value::Map(m) = &mut v {
+            m.insert("expiring".to_string(), Value::Map(credits.collect()));
+        }
+    }
+    v
+}
+
+fn expiring_from(v: &Value) -> Result<BTreeMap<String, Vec<(Tick, i64)>>> {
+    let Some(m) = v.get("expiring") else { return Ok(BTreeMap::new()) };
+    let m = m.as_map().ok_or_else(|| bad("expiring must be an object of resource to credits"))?;
+    m.iter()
+        .map(|(r, l)| {
+            let l = l.as_list().ok_or_else(|| bad("expiring credits must be a list"))?;
+            let credits = l.iter().map(|c| Ok((req_int(c, "expires_tick")?, req_int(c, "quantity")?))).collect::<Result<Vec<_>>>()?;
+            Ok((r.clone(), credits))
+        })
+        .collect()
 }
 
 fn account_from(v: &Value) -> Result<Account> {
@@ -488,6 +598,7 @@ fn account_from(v: &Value) -> Result<Account> {
         owner: req_str(v, "owner")?,
         balances: ints_from(v, "balances")?,
         reserved: ints_from(v, "reserved")?,
+        expiring: expiring_from(v)?,
         active: req(v, "active")?.as_bool().ok_or_else(|| bad("active must be bool"))?,
         created_tick: req_int(v, "created_tick")?,
         updated_tick: req_int(v, "updated_tick")?,

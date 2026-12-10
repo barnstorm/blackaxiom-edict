@@ -247,6 +247,31 @@ fn known_resource(res: &BTreeSet<String>, r: &str) -> Result<()> {
     }
 }
 
+/// The ticks after its credit at which a quantity of `resource` expires, if its type declares expiry (EDICT 12.1).
+pub(crate) fn expiry(defs: &BTreeMap<String, crate::rules::ResourceDef>, resource: &str) -> Option<nexus::Tick> {
+    defs.get(resource).and_then(|d| d.expiry_ticks)
+}
+
+/// Phase 3 (spec 17, "Resolve due scheduled actions and expirations"): every quantity whose credit has reached its
+/// expiry tick, and is not held by a reservation, is removed from its account, and each removal commits
+/// `resource.expired` with the quantity and the balance it leaves (EDICT 12.1). Accounts and resource types in
+/// canonical order.
+pub fn expire_resources(s: &mut State) -> Vec<Pending> {
+    let tick = s.tick;
+    let mut out = Vec::new();
+    for a in s.accounts.values_mut() {
+        let types: Vec<String> = a.expiring.keys().cloned().collect();
+        for r in types {
+            let quantity = a.expire_due(&r, tick);
+            if quantity > 0 {
+                touch(a, tick);
+                out.push(pending("resource.expired", &[&a.id], ledger_payload(&a.id, &r, quantity, a.balance(&r))));
+            }
+        }
+    }
+    out
+}
+
 fn touch(a: &mut Account, tick: i64) {
     a.updated_tick = tick;
     a.revision += 1;
@@ -371,10 +396,10 @@ pub fn apply_from(
                 for (aid, r, q) in moves {
                     let to = s.accounts.get_mut(&dest).unwrap();
                     let nb = to.balance(&r).checked_add(q).ok_or_else(|| precondition("balance overflow".into()))?;
-                    to.balances.insert(r.clone(), nb);
+                    to.set_balance(&r, nb, tick, expiry(defs, &r));
                     touch(to, tick);
                     let from = s.accounts.get_mut(&aid).unwrap();
-                    from.balances.insert(r.clone(), 0);
+                    from.set_balance(&r, 0, tick, expiry(defs, &r));
                     touch(from, tick);
                     events.push(pending(
                         "resource.transferred",
@@ -421,6 +446,7 @@ pub fn apply_from(
                     balances: BTreeMap::new(),
                     reserved: BTreeMap::new(),
                     active: true,
+                    expiring: BTreeMap::new(),
                     created_tick: tick,
                     updated_tick: tick,
                     revision: 1,
@@ -440,7 +466,7 @@ pub fn apply_from(
                 }
             }
             let a = s.accounts.get_mut(account).unwrap();
-            a.balances.insert(resource.clone(), nb);
+            a.set_balance(resource, nb, tick, expiry(defs, resource));
             touch(a, tick);
             Ok(vec![pending("resource.produced", &[account], ledger_payload(account, resource, *quantity, nb))])
         }
@@ -453,7 +479,7 @@ pub fn apply_from(
             }
             let nb = a.balance(resource).checked_sub(*quantity).ok_or_else(|| precondition("balance underflow".into()))?;
             let a = s.accounts.get_mut(account).unwrap();
-            a.balances.insert(resource.clone(), nb);
+            a.set_balance(resource, nb, tick, expiry(defs, resource));
             touch(a, tick);
             Ok(vec![pending("resource.consumed", &[account], ledger_payload(account, resource, *quantity, nb))])
         }
@@ -520,7 +546,7 @@ pub fn apply_from(
                 Value::map([("id", id.as_str().into()), ("kind", r.kind.as_str().into()), ("reason", "unrelate".into())]),
             )])
         }
-        Op::Domain { command, params } => crate::domain::apply(s, resources, command, params, reason),
+        Op::Domain { command, params } => crate::domain::apply(s, resources, defs, command, params, reason),
         Op::General { command, .. } => Err(NexusError::new(ErrorCode::Internal, format!("{command} reads the content's definitions: apply it with ops::apply_in"))),
         Op::Emit { event_type, payload, subjects, visibility } => Ok(vec![Pending {
             event_type: event_type.clone(),
@@ -559,10 +585,10 @@ fn apply_transfer_leg(
     }
     let fb = f.balance(resource).checked_sub(quantity).ok_or_else(|| precondition("balance underflow".into()))?;
     let fa = s.accounts.get_mut(from).unwrap();
-    fa.balances.insert(resource.to_string(), fb);
+    fa.set_balance(resource, fb, tick, expiry(defs, resource));
     touch(fa, tick);
     let ta = s.accounts.get_mut(to).unwrap();
-    ta.balances.insert(resource.to_string(), tb);
+    ta.set_balance(resource, tb, tick, expiry(defs, resource));
     touch(ta, tick);
     Ok(pending(
         "resource.transferred",

@@ -645,7 +645,14 @@ fn clamp(v: i64, lo: i64, hi: i64) -> i64 {
 
 /// Applies a domain command on behalf of `reason` (see the `REASON_*` constants): the events of the
 /// changes it makes say who made them.
-pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, reason: &str) -> Result<Vec<Pending>> {
+pub fn apply(
+    s: &mut State,
+    resources: &BTreeSet<String>,
+    defs: &BTreeMap<String, crate::rules::ResourceDef>,
+    cmd: &str,
+    p: &Value,
+    reason: &str,
+) -> Result<Vec<Pending>> {
     check(cmd, p)?;
     let tick = s.tick;
     if cmd != "core:place_hold" && cmd != "core:release_hold" {
@@ -868,12 +875,12 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
             let mut out = Vec::new();
             if field_str(&r, "status") != "inactive" {
                 if p.get("deactivate").and_then(Value::as_bool) == Some(true) {
-                    out.extend(apply(s, resources, "core:deactivate_individual", &Value::map([("individual", id.as_str().into())]), reason)?);
+                    out.extend(apply(s, resources, defs, "core:deactivate_individual", &Value::map([("individual", id.as_str().into())]), reason)?);
                 } else {
                     return Err(transition_err(format!("{id} must be inactive before it is archived")));
                 }
             }
-            out.extend(apply_op(s, resources, &Op::ArchiveEntity { entity: id.clone(), transfer_to: s_opt(p, "transfer_to")? })?);
+            out.extend(crate::ops::apply_with_defs(s, resources, defs, &Op::ArchiveEntity { entity: id.clone(), transfer_to: s_opt(p, "transfer_to")? })?);
             s.update("individuals", &id, vec![("status", "archived".into())]);
             out.push(ev("individual.archived", vec![id.clone()], Value::map([("id", id.as_str().into())])));
             Ok(out)
@@ -1089,7 +1096,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
             if owner(&fa)? != field_str(&c, "debtor") || owner(&ta)? != field_str(&c, "creditor") {
                 return Err(precondition("accounts must belong to the debtor and creditor".into()));
             }
-            let mut out = apply_op(s, resources, &Op::Transfer { from: fa, to: ta, resource: field_str(&c, "resource").to_string(), quantity: c.get("quantity").and_then(Value::as_int).unwrap_or(0) })?;
+            let mut out = crate::ops::apply_with_defs(s, resources, defs, &Op::Transfer { from: fa, to: ta, resource: field_str(&c, "resource").to_string(), quantity: c.get("quantity").and_then(Value::as_int).unwrap_or(0) })?;
             s.update("commitments", &id, vec![("status", "fulfilled".into())]);
             out.push(ev("commitment.fulfilled", vec![id.clone()], Value::map([("id", id.as_str().into())])));
             Ok(out)

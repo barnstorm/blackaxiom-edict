@@ -134,6 +134,7 @@ pub const CORE_EVENTS: &[EventSpec] = &[
     },
     EventSpec { event_type: "resource.reserved", summary: "A quantity was put on hold (balance = total held)", fields: LEDGER_FIELDS },
     EventSpec { event_type: "resource.released", summary: "A held quantity was released (balance = total held)", fields: LEDGER_FIELDS },
+    EventSpec { event_type: "resource.expired", summary: "A quantity reached its expiry and left the account (balance = what is left)", fields: LEDGER_FIELDS },
     EventSpec {
         event_type: "relationship.created",
         summary: "A relationship was created",

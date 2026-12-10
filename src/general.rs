@@ -1034,7 +1034,7 @@ pub fn apply(s: &mut State, content: &Content, cmd: &str, p: &Value) -> Result<V
             let op = s.rec(PENDING, &id).cloned().ok_or_else(|| unknown(&id))?;
             let status = text(&op, "status").to_string();
             lifecycle(&id, &status, "cancelled")?;
-            let mut out = refund_if(s, &op, "cancelled")?;
+            let mut out = refund_if(s, content, &op, "cancelled")?;
             s.update(PENDING, &id, vec![("status", "cancelled".into())]);
             out.push(ev(
                 "operation.cancelled",
@@ -1063,7 +1063,7 @@ pub fn apply(s: &mut State, content: &Content, cmd: &str, p: &Value) -> Result<V
         "core:close_window" => {
             let wid = req("window")?;
             open_window(s, content, &wid)?;
-            close(s, &wid, "closed", opt_str(p, "reason")?.as_deref().unwrap_or("closed"))
+            close(s, content, &wid, "closed", opt_str(p, "reason")?.as_deref().unwrap_or("closed"))
         }
         other => Err(bad(&format!("unknown command type {other:?}"))),
     }
@@ -1119,7 +1119,7 @@ pub fn lifecycle(id: &str, from: &str, to: &str) -> Result<()> {
 }
 
 /// The paid cost of a pending operation returned to its account when its class refunds on cancellation.
-fn refund_if(s: &mut State, op: &Value, _why: &str) -> Result<Vec<Pending>> {
+fn refund_if(s: &mut State, content: &Content, op: &Value, _why: &str) -> Result<Vec<Pending>> {
     if text(op, "on_cancel") != "refund" {
         return Ok(Vec::new());
     }
@@ -1131,9 +1131,9 @@ fn refund_if(s: &mut State, op: &Value, _why: &str) -> Result<Vec<Pending>> {
             continue;
         }
         let a = s.accounts.get_mut(&account).ok_or_else(|| unknown(&account))?;
-        let bal = a.balances.entry(r.clone()).or_insert(0);
-        *bal = bal.checked_add(q).ok_or_else(|| bad("balance overflow"))?;
-        let balance = *bal;
+        // A refund is a credit: of a type that expires, it expires `expiry_ticks` from now (EDICT 12.1).
+        let balance = a.balance(&r).checked_add(q).ok_or_else(|| bad("balance overflow"))?;
+        a.set_balance(&r, balance, s.tick, crate::ops::expiry(&content.resource_defs, &r));
         a.updated_tick = s.tick;
         a.revision += 1;
         out.push(ev("resource.produced", vec![account.clone()], Value::map([("account", account.as_str().into()), ("resource", r.as_str().into()), ("quantity", q.into()), ("balance", balance.into())]), PUBLIC));
@@ -1198,7 +1198,7 @@ fn submit_operation(s: &mut State, content: &Content, p: &Value) -> Result<Vec<P
             return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} cannot pay from {acct}, which is {owner}'s")));
         }
         for (r, q) in cost.iter().filter(|(_, q)| *q > 0) {
-            out.extend(crate::ops::apply(s, &content.resources, &crate::ops::Op::Consume { account: acct.clone(), resource: r.clone(), quantity: *q })?);
+            out.extend(crate::ops::apply_with_defs(s, &content.resources, &content.resource_defs, &crate::ops::Op::Consume { account: acct.clone(), resource: r.clone(), quantity: *q })?);
         }
     }
     let status = match proc_.selection {
@@ -1267,12 +1267,12 @@ fn submit_operation(s: &mut State, content: &Content, p: &Value) -> Result<Vec<P
 }
 
 /// Closes a window: its open operations are cancelled (or expire), each with its cost's disposition.
-pub fn close(s: &mut State, wid: &str, status: &str, reason: &str) -> Result<Vec<Pending>> {
+pub fn close(s: &mut State, content: &Content, wid: &str, status: &str, reason: &str) -> Result<Vec<Pending>> {
     let mut out = Vec::new();
     let to = if status == "expired" { "expired" } else { "cancelled" };
     let open: Vec<(String, Value)> = s.recs(PENDING).filter(|(_, o)| text(o, "window") == wid && matches!(text(o, "status"), "waiting" | "proposed")).map(|(k, v)| (k.clone(), v.clone())).collect();
     for (id, op) in open {
-        out.extend(refund_if(s, &op, to)?);
+        out.extend(refund_if(s, content, &op, to)?);
         s.update(PENDING, &id, vec![("status", to.into())]);
         out.push(ev(&format!("operation.{to}"), vec![id.clone()], Value::map([("id", id.as_str().into()), ("window", wid.into()), ("refunded", (text(&op, "on_cancel") == "refund").into())]), PUBLIC));
     }
@@ -1282,12 +1282,12 @@ pub fn close(s: &mut State, wid: &str, status: &str, reason: &str) -> Result<Vec
 }
 
 /// Phase 3 work: windows whose deadline has come expire, and so do their open operations.
-pub fn expire_windows(s: &mut State) -> Result<Vec<Pending>> {
+pub fn expire_windows(s: &mut State, content: &Content) -> Result<Vec<Pending>> {
     let tick = s.tick;
     let due: Vec<String> = s.recs(WINDOWS).filter(|(_, w)| text(w, "status") == "open" && w.get("deadline_tick").and_then(Value::as_int).is_some_and(|d| d <= tick)).map(|(k, _)| k.clone()).collect();
     let mut out = Vec::new();
     for wid in due {
-        out.extend(close(s, &wid, "expired", "deadline")?);
+        out.extend(close(s, content, &wid, "expired", "deadline")?);
     }
     Ok(out)
 }
@@ -1386,7 +1386,7 @@ pub fn after_resolution(s: &mut State, content: &Content, wid: &str) -> Result<V
     let resolved = w.get("resolved").and_then(Value::as_int).unwrap_or(0) + 1;
     s.update(WINDOWS, wid, vec![("passes", Value::List(vec![])), ("priority", 0.into()), ("selected", Value::Null), ("resolved", resolved.into())]);
     if proc_.work_limit.is_some_and(|l| resolved >= l) {
-        return close(s, wid, "closed", "work_limit");
+        return close(s, content, wid, "closed", "work_limit");
     }
     Ok(Vec::new())
 }

@@ -986,3 +986,37 @@ fn sparse_advancement_stops_at_a_window_deadline_and_falls_back_for_a_stabilizat
         assert_eq!(w.tick(), 8, "sparse {sparse}: the tick that breaks it is refused, not crossed");
     }
 }
+
+/// EDICT 12.1 under a procedure: with `duel:spark` expiring 20 ticks after each credit, an operation's cost is a
+/// debit that takes the credit that expires first, and the refund of a declaration whose window expired is a fresh
+/// credit expiring 20 ticks after the refund. Each quantity expires at its own tick with `resource.expired`.
+#[test]
+fn an_expiring_cost_is_paid_from_the_oldest_credit_and_its_refund_is_a_fresh_credit() {
+    let mut w = package_with(|v| content_list(v, "resource_defs").push(json::parse(r#"{"id": "duel:spark", "expiry_ticks": 20}"#).unwrap()))
+        .unwrap()
+        .instantiate(false)
+        .unwrap();
+    let credited = w.events().iter().find(|e| e.event_type == "resource.produced" && e.payload.get("account") == Some(&s("acct:a"))).unwrap().tick;
+    let opened_at = w.tick();
+    let bid = cmd("bid:a", "core:submit_operation", Value::map([("id", s("bid:a")), ("window", s("win:s")), ("actor", s("player:a")), ("operation", s("duel:bid")), ("account", s("acct:a")), ("parameters", Value::map([("amount", 7.into())]))]));
+    w.resolve_boundary(&[open("win:s", "duel:sealed"), bid], None).unwrap().receipts.iter().for_each(ok);
+    assert_eq!(spark(&w, "acct:a"), 4);
+    assert_eq!(w.state().accounts["acct:a"].expiring["duel:spark"], vec![(credited + 20, 4)]);
+    w.advance_to(opened_at + 5, None).unwrap();
+    assert_eq!(op_status(&w, "bid:a"), "expired");
+    assert_eq!(spark(&w, "acct:a"), 5, "the cost came back");
+    assert_eq!(w.state().accounts["acct:a"].expiring["duel:spark"], vec![(credited + 20, 4), (opened_at + 25, 1)]);
+    w.advance_to(credited + 20, None).unwrap();
+    assert_eq!((spark(&w, "acct:a"), spark(&w, "acct:b")), (1, 0));
+    w.advance_to(opened_at + 25, None).unwrap();
+    assert_eq!(spark(&w, "acct:a"), 0);
+    let expired: Vec<(i64, String, i64)> = w
+        .events()
+        .iter()
+        .filter(|e| e.event_type == "resource.expired")
+        .map(|e| (e.tick, e.payload.get("account").and_then(Value::as_str).unwrap().to_string(), e.payload.get("quantity").and_then(Value::as_int).unwrap()))
+        .collect();
+    assert_eq!(expired, vec![(credited + 20, "acct:a".to_string(), 4), (credited + 20, "acct:b".to_string(), 5), (opened_at + 25, "acct:a".to_string(), 1)]);
+    w.check_invariants().unwrap();
+    payloads_match_the_catalog(&w);
+}

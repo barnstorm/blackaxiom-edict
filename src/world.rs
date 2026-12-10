@@ -630,7 +630,7 @@ impl World {
             Settlement::Wait => return Ok(Vec::new()),
             Settlement::Reveal(ids) => crate::general::reveal(&mut self.state, wid, &ids),
             Settlement::Advance(step) => crate::general::advance(&mut self.state, wid, &step),
-            Settlement::Close => crate::general::close(&mut self.state, wid, "closed", "procedure_complete")?,
+            Settlement::Close => crate::general::close(&mut self.state, &self.content, wid, "closed", "procedure_complete")?,
             Settlement::Resolve(id) => return self.resolve_pending(wid, &id),
         };
         self.state.revision += 1;
@@ -1355,7 +1355,8 @@ impl World {
 
     /// The earliest tick after the current one at which scheduled work is due: a queued command or phase work, a
     /// task's expiry, a commitment falling overdue (the tick after its due tick), a delivery, a goal's deadline,
-    /// or an interval rule's next tick. `None` when nothing is scheduled after now.
+    /// an interval rule's next tick, a window's deadline, or a credited quantity's expiry
+    /// ([`crate::state::Account::next_expiry`]). `None` when nothing is scheduled after now.
     fn next_scheduled_due(&self) -> Option<Tick> {
         let now = self.state.tick;
         let mut next: Option<Tick> = None;
@@ -1408,6 +1409,12 @@ impl World {
         if let Some(d) = crate::general::next_deadline(&self.state) {
             consider(d);
         }
+        // EDICT 12.1: the next tick at which a credited quantity expires (phase 3 removes it).
+        for a in self.state.accounts.values() {
+            if let Some(t) = a.next_expiry(now) {
+                consider(t);
+            }
+        }
         next
     }
 
@@ -1456,7 +1463,9 @@ impl World {
         self.current_phase = Phase::Scheduled as u8;
         let mut exp = domain::expire(&mut self.state, &self.content.resources);
         // Addendum 01 E7.2: a window whose deadline has come expires, and its open operations with it.
-        exp.extend(crate::general::expire_windows(&mut self.state)?);
+        exp.extend(crate::general::expire_windows(&mut self.state, &self.content)?);
+        // EDICT 12.1: quantities whose credits have reached their expiry tick, after the releases above.
+        exp.extend(ops::expire_resources(&mut self.state));
         if !exp.is_empty() {
             self.state.revision += 1;
             for e in self.commit(exp, &[], None, None)? {
@@ -2529,7 +2538,9 @@ impl World {
                 }
             }
         }
-        // Ledger conservation for resources declaring `conserved` or `conserved_total` (EDICT 12.2; BA-CAR-001 ED-03.T1)
+        // Ledger conservation for resources declaring `conserved` or `conserved_total` (EDICT 12.2; BA-CAR-001 ED-03.T1).
+        // An expired quantity (EDICT 12.1) leaves the accounts through its own sink, `resource.expired`: it is
+        // accounted beside consumption, and a declared total is what the accounts hold plus what has expired.
         for (res, def) in &self.content.resource_defs {
             if !def.conserved && def.conserved_total.is_none() {
                 continue;
@@ -2540,33 +2551,35 @@ impl World {
                     .checked_add(acct.balance(res))
                     .ok_or_else(|| bad(&format!("conservation total overflow for {res}")))?;
             }
-            if def.conserved {
-                let mut net: i64 = 0;
-                for e in &self.journal {
-                    if e.payload.get("resource").and_then(Value::as_str) != Some(res.as_str()) {
-                        continue;
-                    }
-                    let qty = e.payload.get("quantity").and_then(Value::as_int).unwrap_or(0);
-                    match e.event_type.as_str() {
-                        "resource.produced" => {
-                            net = net.checked_add(qty).ok_or_else(|| bad(&format!("conservation produced overflow for {res}")))?;
-                        }
-                        "resource.consumed" => {
-                            net = net.checked_sub(qty).ok_or_else(|| bad(&format!("conservation consumed underflow for {res}")))?;
-                        }
-                        _ => {}
-                    }
+            let (mut net, mut expired): (i64, i64) = (0, 0);
+            for e in &self.journal {
+                if e.payload.get("resource").and_then(Value::as_str) != Some(res.as_str()) {
+                    continue;
                 }
-                if actual != net {
-                    return Err(bad(&format!(
-                        "conservation violated for {res}: account total {actual} differs from produced-minus-consumed {net}"
-                    )));
+                let qty = e.payload.get("quantity").and_then(Value::as_int).unwrap_or(0);
+                match e.event_type.as_str() {
+                    "resource.produced" => {
+                        net = net.checked_add(qty).ok_or_else(|| bad(&format!("conservation produced overflow for {res}")))?;
+                    }
+                    "resource.consumed" => {
+                        net = net.checked_sub(qty).ok_or_else(|| bad(&format!("conservation consumed underflow for {res}")))?;
+                    }
+                    "resource.expired" => {
+                        net = net.checked_sub(qty).ok_or_else(|| bad(&format!("conservation expired underflow for {res}")))?;
+                        expired = expired.checked_add(qty).ok_or_else(|| bad(&format!("conservation expired overflow for {res}")))?;
+                    }
+                    _ => {}
                 }
             }
+            if def.conserved && actual != net {
+                return Err(bad(&format!(
+                    "conservation violated for {res}: account total {actual} differs from produced-minus-consumed-minus-expired {net}"
+                )));
+            }
             if let Some(expected) = def.conserved_total {
-                if actual != expected {
+                if actual.checked_add(expired) != Some(expected) {
                     return Err(bad(&format!(
-                        "conservation violated for {res}: account total {actual} differs from declared conserved total {expected}"
+                        "conservation violated for {res}: account total {actual} (with {expired} expired) differs from declared conserved total {expected}"
                     )));
                 }
             }

@@ -573,6 +573,11 @@ pub struct ResourceDef {
     pub precision: i64,
     pub allow_debt: bool,
     pub max_per_account: Option<i64>,
+    /// EDICT 12.1's "optional expiry rules": a quantity credited to an account (produced, received by a transfer
+    /// or a settlement, refunded) expires this many ticks after the tick of its credit. In phase 3 of that tick the
+    /// world removes it from the balance and commits `resource.expired` (`account`, `resource`, `quantity`,
+    /// `balance` left). A debit takes the credit that expires first; a reserved quantity does not expire while it
+    /// is reserved. `None`: the type never expires and its accounts are what they were before expiry existed.
     pub expiry_ticks: Option<nexus::Tick>,
     /// Whether `check_invariants` enforces that account balances sum to produced minus consumed (EDICT 12.2; BA-CAR-001 ED-03.T1).
     pub conserved: bool,
