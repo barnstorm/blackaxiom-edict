@@ -916,4 +916,20 @@ fn sparse_advancement_stops_at_a_window_deadline_and_falls_back_for_a_stabilizat
     let r = w.advance_to(21, None).unwrap();
     assert_eq!((r.steps, r.executed), (20, 20));
     assert_eq!(w.state().rng["duel:omen"].draws, 2 * 21, "two creatures, one draw each, every tick");
+
+    // A content invariant that reads the tick: the reference path refuses the tick at which it stops holding, and
+    // so does the sparse path, which does not cross it.
+    let p = package_with(|v| content_list(v, "invariants").push(json::parse(r#"{"id": "duel:curfew", "condition": {"op": "lt", "args": [{"event_field": "$tick"}, 9]}}"#).unwrap())).unwrap();
+    for sparse in [true, false] {
+        let mut cfg = p.config();
+        cfg.sparse_advancement = sparse;
+        let mut w = World::create(cfg, p.content.clone()).unwrap();
+        for c in p.commands() {
+            w.submit_command(&c).unwrap();
+        }
+        w.step().unwrap();
+        let e = w.advance_to(20, None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidTransition, "{}", e.message);
+        assert_eq!(w.tick(), 8, "sparse {sparse}: the tick that breaks it is refused, not crossed");
+    }
 }

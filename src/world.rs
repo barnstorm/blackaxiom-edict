@@ -1276,6 +1276,11 @@ impl World {
         if self.content.projections.iter().any(|p| p.expr.depends_on_event()) || self.content.conditions.iter().any(|c| c.when.depends_on_event()) {
             return true;
         }
+        // A content invariant that reads the tick or draws can stop holding at a tick at which nothing else happens,
+        // and the reference path refuses that tick.
+        if self.content.invariants.iter().any(|i| i.condition.depends_on_tick()) {
+            return true;
+        }
         // A tick-boundary stabilization rule whose condition reads the tick or draws can apply at a tick that
         // follows a tick at which it did not; one that reads state alone cannot (`Self::settled`).
         if self
