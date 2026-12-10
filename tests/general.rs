@@ -647,6 +647,59 @@ fn a_boundary_accepts_only_procedure_requests_and_needs_a_procedure() {
     assert_eq!(b.resolve_boundary(&[], None).unwrap_err().code, ErrorCode::MissingCapability);
 }
 
+/// ED-AT-21: "Graph request cannot bypass authoritative operation restrictions." (ED-A018: OMEN "shall not
+/// independently authorize a world operation that fails the EDICT rule evaluator"; E5.2 stage 3: "Evaluate
+/// authoritative preconditions and applicable restrictions.") A request issued by a narrative graph meets the same
+/// active restriction rules as any other, whether it asks for a content action, a core command or a procedure
+/// operation, and is let through once the restriction is withdrawn.
+#[test]
+fn an_active_restriction_refuses_a_graph_request_by_every_route() {
+    let mut w = package().instantiate(false).unwrap();
+    let rule = |id: &str, ty: &str, target: Option<&str>| {
+        let mut p = vec![("id", s(id)), ("kind", s("restriction")), ("event_type", s(ty))];
+        if let Some(t) = target {
+            p.push(("target", s(t)));
+        }
+        cmd(&format!("on:{id}"), "core:activate_rule", Value::map(p))
+    };
+    let graph = |mut i: Intent, actor: &str| {
+        i.issuer_id = "omen:graph".into();
+        i.actor_ref = Some(actor.into());
+        i
+    };
+    let direct_strike = |n: &str, actor: &str| graph(cmd(n, "duel:strike", Value::map([("target", s("creature:x")), ("amount", 1.into())])), actor);
+    let set = |n: &str, actor: &str| graph(cmd(n, "core:set_attr", Value::map([("entity", s("creature:y")), ("key", s("endurance")), ("value", 4.into())])), actor);
+    let endurance = |w: &World, e: &str| w.state().entities[e].attrs["endurance"].clone();
+    for i in [rule("rule:truce", "duel:strike", None), rule("rule:bound", "core:set_attr", Some("player:a"))] {
+        w.submit_command(&i).unwrap();
+    }
+    w.step().unwrap();
+
+    // A content action and a core command, each asked for by the graph on an actor's behalf.
+    w.submit_command(&direct_strike("g1", "player:a")).unwrap();
+    w.submit_command(&set("g2", "player:a")).unwrap();
+    w.submit_command(&set("g3", "player:b")).unwrap();
+    w.step().unwrap();
+    let code = |w: &World, id: &str| w.command_status(id).unwrap().code;
+    assert_eq!((code(&w, "g1"), code(&w, "g2")), (Some(ErrorCode::PreconditionFailed), Some(ErrorCode::PreconditionFailed)));
+    ok(&w.command_status("g3").unwrap());
+    assert_eq!((endurance(&w, "creature:x"), endurance(&w, "creature:y")), (Value::Int(3), Value::Int(4)), "only the unrestricted actor's write landed");
+
+    // A procedure operation the graph submits at a boundary.
+    let r = w.resolve_boundary(&[graph(open("win:1", "duel:priority"), "player:a"), graph(strike("op:g4", "win:1", "player:a", "acct:a", "creature:x", 1, None), "player:a")], None).unwrap();
+    ok(&r.receipts[0]);
+    assert_eq!(r.receipts[1].code, Some(ErrorCode::PreconditionFailed), "{}", r.receipts[1].message);
+    assert_eq!((op_status(&w, "op:g4"), spark(&w, "acct:a")), (String::new(), 5), "nothing was accepted or paid");
+
+    // Withdrawn, the restriction no longer refuses the same request.
+    w.submit_command(&cmd("off", "core:deactivate_rule", Value::map([("id", s("rule:truce"))]))).unwrap();
+    w.step().unwrap();
+    w.submit_command(&direct_strike("g5", "player:a")).unwrap();
+    w.step().unwrap();
+    ok(&w.command_status("g5").unwrap());
+    assert_eq!(endurance(&w, "creature:x"), Value::Int(2));
+}
+
 // ------------------------------------------------------------------------------------------------ E6
 
 /// ED-A015: "A stabilization rule shall specify its evaluation boundary, condition, effects, priority or

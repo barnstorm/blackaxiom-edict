@@ -1676,6 +1676,7 @@ impl World {
                 })
             }
             None => auth_check
+                .and_then(|_| self.refuse_if_restricted(&intent.action_type, intent.actor_ref.as_deref()))
                 .and_then(|_| Op::parse(&intent.action_type, &intent.parameters))
                 .and_then(|op| self.transact(&[op], &causes, Some(intent.operation_id.clone()), intent.actor_ref.clone(), domain::REASON_COMMAND)),
         });
@@ -1696,6 +1697,18 @@ impl World {
         receipt.authority_revision = Some(self.revision());
         self.state.receipts.get_mut(&intent.operation_id).expect("receipt stored at submission").receipt = receipt;
         Ok(events)
+    }
+
+    /// Refuses an operation an active restriction rule prohibits, whoever requests it: a host, an actor, a
+    /// narrative graph or a procedure (Addendum 01 E5.2 stage 3, "Evaluate authoritative preconditions and
+    /// applicable restrictions."; ED-A018: OMEN "shall not independently authorize a world operation that fails the
+    /// EDICT rule evaluator").
+    fn refuse_if_restricted(&self, op_type: &str, actor: Option<&str>) -> Result<()> {
+        let rules = self.active_rules();
+        if rules.is_empty() {
+            return Ok(());
+        }
+        crate::ext::evaluate_cost_and_restrictions(&self.state, op_type, actor, 0, &rules).map(|_| ())
     }
 
     /// Runs `f`, an effect group whose arguments may draw before its transaction begins; if it fails (other than
@@ -1954,6 +1967,7 @@ impl World {
         }
         domain::refuse_params_if_held(&self.state, &act.id, &ai.parameters)?;
         domain::require_offer_slot(&self.state, &act.id, &ai.actor_id)?;
+        self.refuse_if_restricted(&act.id, Some(&ai.actor_id))?;
         let mut fields = ai.parameters.as_map().cloned().unwrap_or_default();
         fields.insert("actor_id".into(), ai.actor_id.as_str().into());
         let ctx = Event {
