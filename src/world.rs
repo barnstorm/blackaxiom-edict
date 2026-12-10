@@ -3167,6 +3167,10 @@ impl World {
     }
 }
 
+/// `budget` bounds the ticks the clock moves, executed or crossed (`World::advance_to`'s work limit). An advance the
+/// budget stops short answers the frontier it reached, whose tick is before `target`: that is how the contract,
+/// which returns a frontier and nothing else, carries `AdvanceResult::complete == false` (the composition reads it
+/// so: NEXUS `compose.rs`, "the world stopped short of the authorized tick").
 impl nexus::Advance for World {
     fn advance_to(&mut self, target: Tick, budget: usize) -> Result<Frontier> {
         World::advance_to(self, target, Some(budget as u64))?;

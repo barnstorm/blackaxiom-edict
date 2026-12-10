@@ -75,6 +75,14 @@ impl<'a> ModuleContext<'a> {
     }
 }
 
+/// An executable extension module (spec 24.2). The coordinator calls it in dependency and priority order, and it
+/// changes the world only through the effects it returns.
+///
+/// A module's own in-memory state is part of the tick: each tick takes a copy of every module (`boxed_clone`) with
+/// its backup, and a tick that fails puts that copy back, as it puts back the world's state and random streams
+/// (spec 17: "If a tick fails, restore its initial state and random stream positions"; BA-CAR-001 ED-01.T2). So
+/// anything a module keeps in its own fields is as it was before the failed tick: a flag meant to survive a failure
+/// (fail once, then succeed) cannot live there; it lives outside the module, in something its clones share.
 pub trait Module {
     fn manifest(&self) -> ModuleManifest;
     fn validate_config(&self, _config: &Value) -> Result<()> {

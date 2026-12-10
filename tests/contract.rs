@@ -109,3 +109,22 @@ fn edict_answers_shared_queries_declares_family_scopes_and_runs_in_composition()
     let rep = comp.step_tick(&mut w, None, None, &obs, 2, 100).unwrap();
     assert_eq!(rep.tick, 2);
 }
+
+/// An advance the budget stops short answers, through the contract, the frontier it reached, before the target:
+/// what `AdvanceResult::complete == false` says natively. A world asked again with budget enough reaches the target.
+#[test]
+fn an_advance_the_budget_stops_short_answers_the_frontier_it_reached() {
+    for sparse in [false, true] {
+        let mut cfg = WorldConfig::new("short", 1);
+        cfg.sparse_advancement = sparse;
+        let mut w = World::create(cfg, Content::new()).unwrap();
+        let native = w.clone().advance_to(10, Some(3)).unwrap();
+        assert_eq!((native.tick, native.complete), (3, false));
+        let f = Advance::advance_to(&mut w, 10, 3).unwrap();
+        assert_eq!(f.tick, 3, "sparse {sparse}");
+        assert_eq!(f, w.frontier());
+        assert!(f.tick < 10);
+        let f = Advance::advance_to(&mut w, 10, 100).unwrap();
+        assert_eq!(f.tick, 10);
+    }
+}
