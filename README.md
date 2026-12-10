@@ -27,6 +27,35 @@ Facts follow spec 13.1: `core:define_fact` gives a predicate its cardinality (`o
 
 - **Addendum 01 (`edict::ext`, `edict::abi`, `include/edict_sdk.h`)**: Domain profiles (`Minimal`, `PersistentSociety`, `SpatialGameplay`, `StrategicSimulation`, `AbstractRules`), ordered/unordered/keyed collections with observer-scoped visibility and deterministic shuffle, incarnation identity renewal, active rules & continuous derived state with cycle rejection, proposed-event replacement/prevention lineage, simultaneous write conflict detection, mandatory stabilization loops, deferred pending operations (`FIFO`/`LIFO`/`Priority`), procedure windows advancing revisions within a tick, decision authority epoch fencing, reversible `LightweightModel`, and the `edict_*` C ABI.
 
+## Hypothetical execution (Addendum 01 E10)
+
+Two capabilities, apart from each other and from the live world, which stays the authority for what happens.
+
+**A full branch** (`World::create_branch(source, policy) -> Branch`, `World::close_branch`; E10.1, ED-A021). The
+source is the world as it stands, a committed checkpoint of it (same world id and content hash, or the branch is
+refused) or the frontier of a past tick the world can reconstruct. The branch keeps its baseline frontier and state
+hash, the content hash and the policy's model version. Its state, identifiers, random streams (continued from the
+source, or restarted from `BranchPolicy::seed`), receipts, journal and command log are its own: nothing the branch
+runs and nothing done to it reaches its source, and the source goes on as a world that never had a branch. A branch
+dispatches nothing live: the source's decision hook is not carried over, and `Branch::advance_to` answers an open
+external task from the results the policy declares (`SimulatedTaskResult`: one kind, subject and request; never
+reused for another). What it could not stand in for it reports in `Branch::incomplete`. A branch holds the whole
+world, so it is not a decision context for an actor who may not read all of it. `World::branch_clone` is the bare
+copy it always was; it shares a `CollectorHook`'s collector with its source.
+
+**A lightweight model** (`edict::LightweightModel`; E10.2, E10.3, ED-A022). `create_root(provider, observer,
+frontier, spec)` builds the root through the provider contract alone: the facts that observer may read at that
+frontier (`SharedQuery::Facts` through `Provider::query_at`, the current frontier or a recorded one). A fact the
+observer may not read is not in the root; the model can only suppose it, from the values its `ModelSpec` declares it
+could have, with the model's own stream (`sample`), kept apart from what was read. The rest of the E10.2 table:
+`describe_model` (operations, integer numbers, version, what the model omits and approximates and for how long it
+holds), `enumerate_actions` (the declared actions legal in the model, bounded), `fork` (an independent child with
+a stream of its own), `apply` (a transition, or a rejection that leaves the model as it was), `undo` (stream
+counters included), `observe`, `evaluate`, `terminal`, `hash`, `release`. No model operation reads or changes a
+world. ORACLE's own model is built from the same contract calls; EDICT links neither ORACLE nor any other engine.
+`tests/hypothetical.rs` holds both, with a world that differs in a concealed fact alone giving a restricted observer
+the same root, samples and results.
+
 ## Benchmarks (spec 26)
 
 `edict bench <individuals> [--degree N] [--frequency P] [--ticks N]` runs the workload of `edict::benchmark` in

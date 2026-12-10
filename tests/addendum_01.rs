@@ -222,10 +222,10 @@ fn e14_2_infrastructure_network_and_active_rules() {
     assert_eq!(w.evaluate_cost("op:banned", Some("shop:1"), 1).unwrap_err().code, ErrorCode::PreconditionFailed);
 }
 
-/// E14.3 Abstract Card Game + ED-AT-10, ED-AT-11, ED-AT-13, ED-AT-14, ED-AT-15, ED-AT-17, ED-AT-18, ED-AT-19, ED-AT-20, ED-AT-27, ED-AT-28, ED-AT-30:
+/// E14.3 Abstract Card Game + ED-AT-10, ED-AT-11, ED-AT-13, ED-AT-14, ED-AT-15, ED-AT-17, ED-AT-18, ED-AT-19, ED-AT-20, ED-AT-30:
 /// Priority window, LIFO stack response cancelling damage, replacement/prevention lineage,
-/// stabilization removal at endurance <= 0, simultaneous write conflict detection, checkpoint mid-stack,
-/// and reversible lightweight model with hidden-state sampling.
+/// stabilization removal at endurance <= 0, simultaneous write conflict detection and checkpoint mid-stack.
+/// (The lightweight model and hidden-state sampling, ED-AT-27 and ED-AT-28, are `tests/hypothetical.rs`.)
 #[test]
 fn e14_3_abstract_card_game_procedures_replacement_stabilization_and_model() {
     let mut cfg = WorldConfig::new("card_match", 11);
@@ -358,26 +358,6 @@ fn e14_3_abstract_card_game_procedures_replacement_stabilization_and_model() {
     let removed = restored.stabilize_threshold("endurance", 0, 4).unwrap();
     assert_eq!(removed, vec!["unit:1".to_string()]);
     assert!(!restored.state().entities["unit:1"].active);
-
-    // 6. ED-AT-27 & ED-AT-28: Lightweight model undo restores hash + RNG counter; hidden-state sampling uses only permitted observations
-    let mut model = LightweightModel::from_permitted_observations(
-        BTreeMap::from([("life".into(), 10)]),
-        vec!["card:a".into(), "card:b".into(), "card:c".into()],
-        42,
-    );
-    let h0 = model.hash();
-    // Invalid op leaves model completely unchanged (ED-A022)
-    assert_eq!(model.apply_delta("life", -20).unwrap_err().code, ErrorCode::InsufficientResource);
-    assert_eq!(model.hash(), h0);
-
-    model.apply_delta("life", -3).unwrap();
-    let drawn = model.sample_hidden();
-    assert!(drawn.is_some());
-    assert_ne!(model.hash(), h0);
-    model.undo().unwrap();
-    model.undo().unwrap();
-    assert_eq!(model.hash(), h0);
-    assert_eq!(model.rng_draws, 0);
 }
 
 /// E14.4 + ED-AT-24, ED-AT-26, ED-AT-34: Decision authority transfer with epoch fencing,

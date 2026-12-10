@@ -597,76 +597,262 @@ impl ProcedureWindow {
 }
 
 // ============================================================================
-// E10.2 & E10.3: Lightweight Hypothetical Model with Undo & Hidden-State Sampling (ED-AT-27, ED-AT-28)
+// E10.2 & E10.3: Lightweight Hypothetical Model (ED-A022, ED-AT-27, ED-AT-28)
 // ============================================================================
 
-/// Compact reversible hypothetical model supporting undo (restoring hash + RNG counter)
-/// and belief-based hidden-state sampling without reading concealed truth (E10.2, E10.3).
+/// The operations of the lightweight model interface (Addendum 01 E10.2), as [`LightweightModel::describe_model`]
+/// lists them.
+pub const MODEL_OPERATIONS: [&str; 12] =
+    ["describe_model", "create_root", "enumerate_actions", "fork", "apply", "undo", "sample", "observe", "evaluate", "terminal", "hash", "release"];
+
+/// One declared candidate operation of a model: it applies when every `requires` bound holds, and adds each
+/// `changes` amount to the integer it names. A key is `subject|predicate`, the fact it models.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelAction {
+    pub id: String,
+    /// `(key, least value)`: the action is legal while the key's value is at least this.
+    pub requires: Vec<(String, i64)>,
+    /// `(key, amount)` added when the action is applied. A result below zero rejects the action.
+    pub changes: Vec<(String, i64)>,
+}
+
+/// What a model is declared to be: the caller's assumptions, never read from concealed state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelSpec {
+    pub version: String,
+    /// The candidate operations, in the order they are enumerated.
+    pub actions: Vec<ModelAction>,
+    /// `(key, weight)`: [`LightweightModel::evaluate`] is the weighted sum of these values.
+    pub objective: Vec<(String, i64)>,
+    /// `(key, bound)`: the model is terminal when a key's value is at or below its bound.
+    pub terminal_at_or_below: Vec<(String, i64)>,
+    /// What the observer cannot read and the model may suppose: for each key, the values it could have. Sampling
+    /// picks among these with the model's own stream (E10.3); a key the observer can read is never sampled.
+    pub unknowns: BTreeMap<String, Vec<Value>>,
+    /// The seed of the model's own random stream.
+    pub seed: u64,
+    /// What the model leaves out, where it approximates, and for how long it holds (ED-A022).
+    pub omitted_rules: Vec<String>,
+    pub approximations: Vec<String>,
+    pub valid_for_ticks: Option<i64>,
+}
+
+/// The key of a modelled fact.
+pub fn model_key(subject: &str, predicate: &str) -> String {
+    format!("{subject}|{predicate}")
+}
+
+type ModelUndo = (BTreeMap<String, Value>, BTreeMap<String, Value>, u64, u64, u64);
+
+/// A compact, reversible hypothetical model (Addendum 01 E10.2). Its root is built through the provider contract
+/// from the facts one observer may read at one frontier, so it holds nothing that observer could not have asked
+/// for, and it is a value of its own: no model operation reads or changes a world, writes a journal or a receipt,
+/// or draws from a world's streams. A result of a model is not a prediction the world is bound by (ED-A022).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LightweightModel {
-    pub values: BTreeMap<String, i64>,
-    pub hidden_pool: Vec<String>,
-    pub rng_state: u64,
-    pub rng_draws: u64,
-    undo_log: Vec<(BTreeMap<String, i64>, Vec<String>, u64, u64)>,
+    spec: ModelSpec,
+    observer: String,
+    frontier: nexus::Frontier,
+    /// What the observer read: `subject|predicate` to value.
+    facts: BTreeMap<String, Value>,
+    /// What was supposed about what the observer cannot read. Never a reading of the world.
+    sampled: BTreeMap<String, Value>,
+    rng_state: u64,
+    rng_draws: u64,
+    transitions: u64,
+    undo_log: Vec<ModelUndo>,
 }
 
 impl LightweightModel {
-    /// Constructs a model root purely from permitted observations (never copies concealed truth; ED-AT-28).
-    pub fn from_permitted_observations(known_values: BTreeMap<String, i64>, unknown_candidates: Vec<String>, seed: u64) -> Self {
-        LightweightModel {
-            values: known_values,
-            hidden_pool: unknown_candidates,
-            rng_state: seed,
-            rng_draws: 0,
-            undo_log: Vec::new(),
-        }
+    /// `describe_model`: the operations this model supports, its numbers, its version and what it declares about
+    /// itself. Read before a decision job begins.
+    pub fn describe(spec: &ModelSpec) -> Value {
+        let strs = |l: &[String]| Value::List(l.iter().map(|s| s.as_str().into()).collect());
+        Value::map([
+            ("operations", Value::List(MODEL_OPERATIONS.iter().map(|s| Value::from(*s)).collect())),
+            ("numeric_semantics", "integer".into()),
+            ("model_version", spec.version.as_str().into()),
+            ("undo", true.into()),
+            ("sample", (!spec.unknowns.is_empty()).into()),
+            ("omitted_rules", strs(&spec.omitted_rules)),
+            ("approximations", strs(&spec.approximations)),
+            ("valid_for_ticks", spec.valid_for_ticks.map_or(Value::Null, Value::from)),
+        ])
     }
 
+    pub fn describe_model(&self) -> Value {
+        Self::describe(&self.spec)
+    }
+
+    /// `create_root`: an isolated model from an authorized context. The context is the provider contract alone:
+    /// the facts `observer` may read at `frontier` (`SharedQuery::Facts` through `Provider::query_at`). A fact the
+    /// observer may not read is not in the answer, so it is not in the model; the model may only suppose it
+    /// ([`Self::sample`]).
+    pub fn create_root(provider: &dyn nexus::Provider, observer: &Observer, frontier: &nexus::Frontier, spec: ModelSpec) -> Result<LightweightModel> {
+        if spec.actions.iter().map(|a| &a.id).collect::<BTreeSet<_>>().len() != spec.actions.len() {
+            return Err(bad("a model's actions have distinct ids"));
+        }
+        if let Some((k, _)) = spec.unknowns.iter().find(|(_, pool)| pool.is_empty()) {
+            return Err(bad(&format!("the unknown {k} has no value it could have")));
+        }
+        let query = nexus::SharedQuery::Facts { subject: None, predicate: None }.to_value();
+        let page = provider.query_at(Some(frontier), &query, observer)?;
+        let mut facts = BTreeMap::new();
+        for item in &page.items {
+            let fact = nexus::Fact::from_value(item)?;
+            facts.insert(model_key(&fact.subject, &fact.predicate), fact.value);
+        }
+        Ok(LightweightModel {
+            rng_state: spec.seed,
+            spec,
+            observer: observer.id.clone(),
+            frontier: frontier.clone(),
+            facts,
+            sampled: BTreeMap::new(),
+            rng_draws: 0,
+            transitions: 0,
+            undo_log: Vec::new(),
+        })
+    }
+
+    /// The frontier the root was read at.
+    pub fn frontier(&self) -> &nexus::Frontier {
+        &self.frontier
+    }
+
+    /// The model's value for a key: what was read, else what was supposed.
+    pub fn value(&self, key: &str) -> Option<&Value> {
+        self.facts.get(key).or_else(|| self.sampled.get(key))
+    }
+
+    fn int(&self, key: &str) -> Option<i64> {
+        self.value(key).and_then(Value::as_int)
+    }
+
+    fn legal(&self, a: &ModelAction) -> bool {
+        a.requires.iter().all(|(k, least)| self.int(k).is_some_and(|v| v >= *least))
+    }
+
+    /// `enumerate_actions`: the ids of the declared actions that are legal in this model, at most `limit`.
+    pub fn enumerate_actions(&self, limit: usize) -> Vec<String> {
+        self.spec.actions.iter().filter(|a| self.legal(a)).take(limit).map(|a| a.id.clone()).collect()
+    }
+
+    /// `fork`: an independent child. It starts as this model stands, draws from a stream of its own derived from
+    /// `tag`, and has nothing to undo; neither model changes the other.
+    pub fn fork(&self, tag: &str) -> LightweightModel {
+        let mut child = self.clone();
+        let h = json::sha256_hex(format!("{}:{}:{tag}", self.rng_state, self.rng_draws).as_bytes());
+        child.rng_state = u64::from_str_radix(&h[..16], 16).unwrap_or(self.rng_state);
+        child.rng_draws = 0;
+        child.undo_log.clear();
+        child
+    }
+
+    fn remember(&mut self) {
+        self.undo_log.push((self.facts.clone(), self.sampled.clone(), self.rng_state, self.rng_draws, self.transitions));
+    }
+
+    /// `apply`: a model-local transition, or a rejection that leaves the model as it was (ED-A022).
+    pub fn apply(&mut self, action: &str) -> Result<()> {
+        let a = self.spec.actions.iter().find(|a| a.id == action).cloned().ok_or_else(|| unknown(action))?;
+        if !self.legal(&a) {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{action} is not legal in this model")));
+        }
+        let mut next: Vec<(String, i64, bool)> = Vec::new();
+        for (key, amount) in &a.changes {
+            let read = self.facts.contains_key(key);
+            let cur = next.iter().rev().find(|(k, ..)| k == key).map(|(_, v, _)| *v).or_else(|| self.int(key)).ok_or_else(|| unknown(key))?;
+            let value = cur.checked_add(*amount).ok_or_else(|| bad("model overflow"))?;
+            if value < 0 {
+                return Err(NexusError::new(ErrorCode::InsufficientResource, format!("{action} would take {key} below zero")));
+            }
+            next.push((key.clone(), value, read));
+        }
+        self.remember();
+        for (key, value, read) in next {
+            if read { &mut self.facts } else { &mut self.sampled }.insert(key, Value::Int(value));
+        }
+        self.transitions += 1;
+        Ok(())
+    }
+
+    /// `undo`: the model as it was before the last apply or sample, its stream and counters included (ED-A022).
+    pub fn undo(&mut self) -> Result<()> {
+        let (facts, sampled, state, draws, transitions) = self.undo_log.pop().ok_or_else(|| NexusError::new(ErrorCode::InvalidTransition, "nothing to undo"))?;
+        (self.facts, self.sampled, self.rng_state, self.rng_draws, self.transitions) = (facts, sampled, state, draws, transitions);
+        Ok(())
+    }
+
+    fn draw(&mut self, bound: u64) -> u64 {
+        let mut s = crate::state::RngStream { state: self.rng_state, draws: self.rng_draws };
+        let x = s.below(bound);
+        (self.rng_state, self.rng_draws) = (s.state, s.draws);
+        x
+    }
+
+    /// `sample`: supposes a value for each declared unknown the observer could not read, drawn from the values it
+    /// could have with the model's own stream (E10.3). What is supposed is kept apart from what was read, and is
+    /// never an observation of the world. Returns what was supposed, in key order.
+    pub fn sample(&mut self) -> Result<Vec<(String, Value)>> {
+        let open: Vec<(String, Vec<Value>)> = self.spec.unknowns.iter().filter(|(k, _)| !self.facts.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if open.is_empty() {
+            return Err(NexusError::new(ErrorCode::Unsupported, "the model declares nothing the observer cannot read"));
+        }
+        self.remember();
+        let mut out = Vec::new();
+        for (key, pool) in open {
+            let v = pool[self.draw(pool.len() as u64) as usize].clone();
+            self.sampled.insert(key.clone(), v.clone());
+            out.push((key, v));
+        }
+        Ok(out)
+    }
+
+    /// `observe`: the model as its observer may see it: whose it is, the frontier it was read at, what was read
+    /// and what was supposed.
+    pub fn observe(&self) -> Value {
+        Value::map([
+            ("observer", self.observer.as_str().into()),
+            ("tick", self.frontier.tick.into()),
+            ("revision", self.frontier.revision.0.as_str().into()),
+            ("cursor", (self.frontier.cursor as i64).into()),
+            ("facts", Value::Map(self.facts.clone())),
+            ("sampled", Value::Map(self.sampled.clone())),
+        ])
+    }
+
+    /// `evaluate`: the declared objective, a weighted sum of the model's integers. A key the model has no integer
+    /// for counts nothing.
+    pub fn evaluate(&self) -> i64 {
+        self.spec.objective.iter().map(|(k, w)| self.int(k).unwrap_or(0).saturating_mul(*w)).fold(0i64, i64::saturating_add)
+    }
+
+    /// `terminal`: the first declared terminal condition that holds, with the modelled result, or `None`.
+    pub fn terminal(&self) -> Option<Value> {
+        self.spec.terminal_at_or_below.iter().find(|(k, bound)| self.int(k).is_some_and(|v| v <= *bound)).map(|(k, bound)| {
+            Value::map([("key", k.as_str().into()), ("bound", (*bound).into()), ("value", self.int(k).unwrap_or(0).into()), ("result", self.evaluate().into())])
+        })
+    }
+
+    /// `hash`: the canonical identity of the model: what it holds and where its stream stands.
     pub fn hash(&self) -> String {
         let v = Value::map([
-            ("values", Value::Map(self.values.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
-            ("hidden_pool", Value::List(self.hidden_pool.iter().map(|s| s.as_str().into()).collect())),
+            ("model_version", self.spec.version.as_str().into()),
+            ("observation", self.observe()),
             ("rng_state", (self.rng_state as i64).into()),
             ("rng_draws", (self.rng_draws as i64).into()),
         ]);
         json::hash(&v)
     }
 
-    /// Applies a reversible delta; invalid operations leave the model completely unchanged (ED-A022, ED-AT-27).
-    pub fn apply_delta(&mut self, key: &str, delta: i64) -> Result<()> {
-        let cur = self.values.get(key).copied().ok_or_else(|| unknown(key))?;
-        let next = cur.checked_add(delta).ok_or_else(|| bad("model overflow"))?;
-        if next < 0 {
-            return Err(NexusError::new(ErrorCode::InsufficientResource, "model value cannot be negative"));
-        }
-        self.undo_log.push((self.values.clone(), self.hidden_pool.clone(), self.rng_state, self.rng_draws));
-        self.values.insert(key.into(), next);
-        Ok(())
+    /// The draws taken from the model's own stream.
+    pub fn rng_draws(&self) -> u64 {
+        self.rng_draws
     }
 
-    /// Samples a hypothetical hidden element from the permitted candidate pool using the model's isolated RNG (ED-AT-28).
-    pub fn sample_hidden(&mut self) -> Option<String> {
-        if self.hidden_pool.is_empty() {
-            return None;
-        }
-        self.undo_log.push((self.values.clone(), self.hidden_pool.clone(), self.rng_state, self.rng_draws));
-        self.rng_draws += 1;
-        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let idx = (self.rng_state % self.hidden_pool.len() as u64) as usize;
-        Some(self.hidden_pool.remove(idx))
-    }
-
-    /// Undoes the last operation, restoring all state including RNG counters and exact model hash (ED-AT-27).
-    pub fn undo(&mut self) -> Result<()> {
-        let (vals, pool, rs, rd) = self
-            .undo_log
-            .pop()
-            .ok_or_else(|| NexusError::new(ErrorCode::InvalidTransition, "nothing to undo"))?;
-        self.values = vals;
-        self.hidden_pool = pool;
-        self.rng_state = rs;
-        self.rng_draws = rd;
-        Ok(())
+    /// `release`: gives the model up and says what it did.
+    pub fn release(self) -> Value {
+        Value::map([("model_version", self.spec.version.as_str().into()), ("transitions", (self.transitions as i64).into()), ("draws", (self.rng_draws as i64).into())])
     }
 }

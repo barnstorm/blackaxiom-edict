@@ -645,9 +645,55 @@ impl World {
         }
     }
 
-    /// Creates an isolated hypothetical branch without affecting the parent world (NEXUS branch.clone).
+    /// A copy of this world that shares nothing with it but a decision collector a hook was built on
+    /// ([`CollectorHook`]): state, random streams, receipts, journal and log are the copy's own. An analysis
+    /// branch, which also drops the live hook, keeps its baseline and stands in for external tasks, is
+    /// [`World::create_branch`] (NEXUS branch.clone; Addendum 01 E10.1).
     pub fn branch_clone(&self) -> World {
         self.clone()
+    }
+
+    /// The world a branch runs: this one, or its reconstruction at a recorded tick, with no live decision hook,
+    /// optionally reseeded (`crate::branch`).
+    pub(crate) fn branch_world(&self, at: Option<Tick>, seed: Option<u64>, issuer: &str) -> Result<World> {
+        let mut w = match at {
+            Some(t) if t != self.state.tick => self.reconstruct(t)?,
+            _ => self.clone(),
+        };
+        w.detach_for_branch(seed, issuer);
+        Ok(w)
+    }
+
+    /// Makes this world a branch's: no live decision hook, its own streams when a seed is given, and the branch's
+    /// issuer admitted where issuers are restricted. The history it holds is a copy of its source's, so a past
+    /// frontier of the branch is answered as the source would answer it; a reseeded branch records its baseline,
+    /// because the ticks after it no longer follow from the world's first seed.
+    pub(crate) fn detach_for_branch(&mut self, seed: Option<u64>, issuer: &str) {
+        self.decision_hook = None;
+        *self.history_cache.borrow_mut() = None;
+        self.settled = None;
+        if let Some(seed) = seed {
+            self.state.seed = seed;
+            self.state.rng.clear();
+            self.record_checkpoint();
+        }
+        if !self.cfg.authorised_issuers.is_empty() {
+            self.cfg.authorised_issuers.insert(issuer.to_string());
+        }
+    }
+
+    /// A copy of the installed modules, each with its own state (a branch attaches them to its own world).
+    pub(crate) fn modules_clone(&self) -> ModuleRegistry {
+        self.modules.clone()
+    }
+
+    /// Whether a live decision hook is installed (a branch reports its absence).
+    pub fn has_decision_hook(&self) -> bool {
+        self.decision_hook.is_some()
+    }
+
+    pub fn config(&self) -> &WorldConfig {
+        &self.cfg
     }
 
     /// Closes the world and returns a final summary envelope (spec 21).
@@ -2474,11 +2520,34 @@ impl World {
                 });
             }
         }
-        // The frontier of a tick is the state that tick committed: the commands the world had accepted before it
-        // reached `target_tick`, each submitted at the tick it was accepted at, so the reconstruction's schedule
-        // and receipts are that frontier's as well as its records. What was accepted while the world stood at
-        // `target_tick` came after its frontier. (A command cancelled later is gone from the log and from the
-        // reconstruction.)
+        let reconstructed = self.reconstruct(target_tick)?;
+        let page = reconstructed.query(query, observer)?;
+        let lineage = lineage_for_query(&reconstructed.journal, query, &page, observer);
+        let res = HistoricalQueryResult {
+            tick: reconstructed.state.tick,
+            revision: reconstructed.state.revision,
+            state_hash: reconstructed.state.hash(),
+            page,
+            lineage,
+        };
+        *self.history_cache.borrow_mut() = Some((target_tick, Box::new(reconstructed)));
+        Ok(res)
+    }
+
+    /// The world as it stood at the frontier of `target_tick`, at or before the current tick: restored from the
+    /// nearest recorded checkpoint at or before it (or created from genesis by a world never restored) and
+    /// brought forward by the accepted commands. The frontier of a tick is the state that tick committed: the
+    /// commands the world had accepted before it reached `target_tick`, each submitted at the tick it was accepted
+    /// at, so the reconstruction's schedule and receipts are that frontier's as well as its records. What was
+    /// accepted while the world stood at `target_tick` came after its frontier. (A command cancelled later is gone
+    /// from the log and from the reconstruction.) No decision hook is installed: a reconstruction asks nobody.
+    pub(crate) fn reconstruct(&self, target_tick: Tick) -> Result<World> {
+        if target_tick > self.state.tick {
+            return Err(NexusError::new(
+                ErrorCode::PreconditionFailed,
+                format!("frontier tick {target_tick} is in the future (world at {})", self.state.tick),
+            ));
+        }
         let mut reconstructed = match self.history_checkpoints.range(..=target_tick).next_back() {
             Some((_, cp_val)) => {
                 let mut w = World::restore(self.cfg.clone(), self.content.clone(), cp_val)?;
@@ -2511,17 +2580,7 @@ impl World {
             }
         }
         reconstructed.advance_to(target_tick, None)?;
-        let page = reconstructed.query(query, observer)?;
-        let lineage = lineage_for_query(&reconstructed.journal, query, &page, observer);
-        let res = HistoricalQueryResult {
-            tick: reconstructed.state.tick,
-            revision: reconstructed.state.revision,
-            state_hash: reconstructed.state.hash(),
-            page,
-            lineage,
-        };
-        *self.history_cache.borrow_mut() = Some((target_tick, Box::new(reconstructed)));
-        Ok(res)
+        Ok(reconstructed)
     }
 
     /// Installs modules in dependency order. Modules with persisted state (after `restore`) have it restored,

@@ -2,6 +2,7 @@
 
 pub mod abi;
 pub mod benchmark;
+pub mod branch;
 pub mod diagnostics;
 pub mod domain;
 pub mod ext;
@@ -16,10 +17,11 @@ pub mod state;
 pub mod vocabulary;
 pub mod world;
 
+pub use branch::{Branch, BranchPolicy, BranchSource, SimulatedTaskResult, BRANCH_ISSUER};
 pub use diagnostics::{DecisionTrace, Report, RuleTrace};
 pub use ext::{
     ActiveRule, ActiveRuleKind, CollectionDef, CollectionKind, CollectionVisibility, CombineOp,
-    DomainProfile, LightweightModel, PendingOp, PendingOrder, PrecedenceGroup, ProcedureWindow,
+    DomainProfile, LightweightModel, ModelAction, ModelSpec, PendingOp, PendingOrder, PrecedenceGroup, ProcedureWindow,
     ProposedEvent,
 };
 pub use initial::{InitialCollection, InitialRecords, INITIAL_COLLECTIONS, INITIAL_ISSUER};
