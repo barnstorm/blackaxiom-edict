@@ -155,6 +155,54 @@ fn ed_at10_at11_at13_replacement_prevention_and_simultaneous_writes() {
     );
 }
 
+/// ED-AT-12: "Failed required effect restores the group's uncommitted state and random counters." (ED-A014: "If a
+/// required effect fails before the commitment boundary, restore transaction-local state, reservations, random
+/// counters, and provisional event IDs.") A rule's first effect draws from a stream for its quantity and its second
+/// asks for more than the account holds; the group fails as one, the draw is not on the stream, and a later group
+/// that succeeds draws the same value a world that never failed draws.
+#[test]
+fn ed_at12_a_failed_effect_group_restores_its_random_counters() {
+    let content = || {
+        let mut c = Content::new();
+        c.add_resource("res:ore").unwrap();
+        for (id, spend) in [("ore:dig_and_overspend", 1000), ("ore:dig", 1)] {
+            c.add_rule(&json::parse(&format!(
+                r#"{{"id":"{id}","trigger":"{id}",
+                    "effects":[{{"type":"core:produce","args":{{"account":"acct:pit","resource":"res:ore",
+                                  "quantity":{{"op":"add","args":[{{"rand":{{"stream":"ore","bound":1000}}}},1]}}}}}},
+                               {{"type":"core:consume","args":{{"account":"acct:pit","resource":"res:ore","quantity":{spend}}}}}]}}"#
+            )).unwrap()).unwrap();
+        }
+        c
+    };
+    let world = || {
+        let mut w = World::create(WorldConfig::new("pit", 12), content()).unwrap();
+        w.submit_command(&cmd("c0", "core:create_entity", Value::map([("id", s("site:pit")), ("type", s("site"))]))).unwrap();
+        w.step().unwrap();
+        w.submit_command(&cmd("c1", "core:create_account", Value::map([("id", s("acct:pit")), ("owner", s("site:pit"))]))).unwrap();
+        w.step().unwrap();
+        w
+    };
+    let emit = |w: &mut World, id: &str, ty: &str| {
+        w.submit_command(&cmd(id, "core:emit", Value::map([("event_type", s(ty)), ("payload", Value::map([]))]))).unwrap();
+        w.step().unwrap();
+    };
+    let ore = |w: &World| w.state().accounts["acct:pit"].balances.get("res:ore").copied().unwrap_or(0);
+
+    let mut w = world();
+    let before = (w.state().rng.get("ore").cloned(), ore(&w));
+    emit(&mut w, "c2", "ore:dig_and_overspend");
+    let failed: Vec<_> = w.events().iter().filter(|e| e.event_type == "rule.failed").collect();
+    assert_eq!(failed.len(), 1, "the overspending group failed");
+    assert_eq!((w.state().rng.get("ore").cloned(), ore(&w)), before, "the failed group left neither its draw nor its ore");
+
+    emit(&mut w, "c3", "ore:dig");
+    let mut control = world();
+    emit(&mut control, "c2", "ore:dig");
+    assert_eq!(ore(&w), ore(&control), "the next group draws what it would have drawn had nothing failed");
+    assert_eq!((w.state().rng["ore"].draws, control.state().rng["ore"].draws), (1, 1));
+}
+
 /// E14.4 + ED-AT-24, ED-AT-26, ED-AT-34: Decision authority transfer with epoch fencing,
 /// analysis branch isolation, and native C ABI (`include/edict_sdk.h`).
 #[test]

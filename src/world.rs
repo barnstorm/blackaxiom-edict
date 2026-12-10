@@ -657,7 +657,7 @@ impl World {
             Some(mut act) => {
                 act.required_capabilities.clear();
                 let ai = AutonomousIntent { intent_id: id.to_string(), actor_id: actor.clone(), action_id: action.clone(), parameters: params.clone(), priority: 0, due_tick: self.state.tick };
-                self.content_action_ops(&act, &ai).and_then(|ops| self.transact(&ops, &cause, Some(id.to_string()), Some(actor.clone()), domain::REASON_COMMAND))
+                self.with_streams_restored_on_failure(|w| w.content_action_ops(&act, &ai).and_then(|ops| w.transact(&ops, &cause, Some(id.to_string()), Some(actor.clone()), domain::REASON_COMMAND)))
             }
             None => Op::parse(&action, &params).and_then(|o| self.transact(&[o], &cause, Some(id.to_string()), Some(actor.clone()), domain::REASON_COMMAND)),
         });
@@ -1554,8 +1554,9 @@ impl World {
                 // Spec 14.2-14.3: an intent may name a content action definition. Its eligibility and precondition
                 // are checked against authoritative state now, after every earlier intent this tick, so an intent
                 // whose conditions an earlier one removed is rejected.
-                self.content_action_ops(&act, &ai)
-                    .and_then(|ops| self.transact(&ops, causes.as_deref().unwrap(), Some(ai.intent_id.clone()), Some(ai.actor_id.clone()), domain::REASON_INTENT))
+                self.with_streams_restored_on_failure(|w| {
+                    w.content_action_ops(&act, &ai).and_then(|ops| w.transact(&ops, causes.as_deref().unwrap(), Some(ai.intent_id.clone()), Some(ai.actor_id.clone()), domain::REASON_INTENT))
+                })
             } else {
                 Op::parse(&ai.action_id, &ai.parameters)
                     .and_then(|op| self.transact(&[op], causes.as_deref().unwrap(), Some(ai.intent_id.clone()), Some(ai.actor_id.clone()), domain::REASON_INTENT))
@@ -1668,9 +1669,11 @@ impl World {
                 };
                 let mut act = act;
                 act.required_capabilities.clear();
-                auth_check
-                    .and_then(|_| self.content_action_ops(&act, &ai))
-                    .and_then(|ops| self.transact(&ops, &causes, Some(intent.operation_id.clone()), Some(ai.actor_id.clone()), domain::REASON_COMMAND))
+                auth_check.and_then(|_| {
+                    self.with_streams_restored_on_failure(|w| {
+                        w.content_action_ops(&act, &ai).and_then(|ops| w.transact(&ops, &causes, Some(intent.operation_id.clone()), Some(ai.actor_id.clone()), domain::REASON_COMMAND))
+                    })
+                })
             }
             None => auth_check
                 .and_then(|_| Op::parse(&intent.action_type, &intent.parameters))
@@ -1693,6 +1696,18 @@ impl World {
         receipt.authority_revision = Some(self.revision());
         self.state.receipts.get_mut(&intent.operation_id).expect("receipt stored at submission").receipt = receipt;
         Ok(events)
+    }
+
+    /// Runs `f`, an effect group whose arguments may draw before its transaction begins; if it fails (other than
+    /// internally, which fails the whole unit), the random counters are those before it (Addendum 01 ED-A014:
+    /// "restore transaction-local state, reservations, random counters, and provisional event IDs").
+    fn with_streams_restored_on_failure(&mut self, f: impl FnOnce(&mut World) -> Result<Vec<Event>>) -> Result<Vec<Event>> {
+        let streams = self.state.rng.clone();
+        let out = f(self);
+        if out.as_ref().is_err_and(|e| e.code != ErrorCode::Internal) {
+            self.state.rng = streams;
+        }
+        out
     }
 
     /// The events a command or an intent names as its cause, from its `cause_event_id` parameter (the intent
@@ -1842,12 +1857,17 @@ impl World {
         if rule.cooldown.is_some() {
             self.record_rule_fired(&rule.id);
         }
+        // Addendum 01 ED-A014: an effect group that fails restores the random counters its arguments drew.
+        let streams = self.state.rng.clone();
         let applied = rule
             .effects
             .iter()
             .map(|f| f.instantiate(&mut self.state, ev))
             .collect::<Result<Vec<Op>>>()
             .and_then(|ops| self.transact(&ops, causes, ev.correlation_id.clone(), None, domain::REASON_RULE));
+        if applied.as_ref().is_err_and(|e| e.code != ErrorCode::Internal) {
+            self.state.rng = streams;
+        }
         match applied {
             Ok(events) => {
                 self.trace_rule(&rule.id, ev, "fired", "", &events);
