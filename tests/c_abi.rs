@@ -267,14 +267,28 @@ fn library_name() -> &'static str {
     }
 }
 
-/// The directory that holds the EDICT library this test was built with: the nearest ancestor of this test's
-/// executable that holds it (`target/<profile>`, whatever the build directory's layout), or `EDICT_LIB_DIR`.
+/// The directory that holds the EDICT library this test was built with, or `EDICT_LIB_DIR`.
+///
+/// `cargo test` builds the library's cdylib with the test but does not copy it up to `target/<profile>`; only
+/// `cargo build` does. So the library is looked for where the build itself leaves it, under the nearest ancestor of
+/// this test's executable that holds one: `deps/` (the classic layout), `build/blackaxiom-edict/<unit>/out/` (the
+/// build-directory layout), and the profile directory itself. Of those, the most recently built is the one this
+/// test run built; an older copy a past `cargo build` left in the profile directory is not preferred over it.
 fn library_dir() -> PathBuf {
     if let Ok(d) = std::env::var("EDICT_LIB_DIR") {
         return PathBuf::from(d);
     }
     let exe = std::env::current_exe().unwrap();
-    exe.ancestors().skip(1).find(|d| d.join(library_name()).is_file()).unwrap_or_else(|| panic!("no {} above {}", library_name(), exe.display())).to_path_buf()
+    for d in exe.ancestors().skip(1) {
+        let mut found: Vec<PathBuf> = [d.to_path_buf(), d.join("deps")].into_iter().map(|p| p.join(library_name())).filter(|p| p.is_file()).collect();
+        if let Ok(units) = std::fs::read_dir(d.join("build").join(env!("CARGO_PKG_NAME"))) {
+            found.extend(units.flatten().map(|u| u.path().join("out").join(library_name())).filter(|p| p.is_file()));
+        }
+        if let Some(newest) = found.into_iter().max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()) {
+            return newest.parent().unwrap().to_path_buf();
+        }
+    }
+    panic!("no {} built under any ancestor of {}", library_name(), exe.display())
 }
 
 /// Compiles the C client against the header and the library, beside a copy of the library, and returns its path.
