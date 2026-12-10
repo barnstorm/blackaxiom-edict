@@ -199,19 +199,23 @@ fn a_transfer_debits_the_oldest_credit_and_credits_the_recipient_afresh() {
 }
 
 /// The other routes a quantity moves by are debits and credits too: an archived entity's balance moved to
-/// another account, and a commitment's settlement.
+/// another account (`core:archive_entity`, and `core:archive_individual` through the society commands), and a
+/// commitment's settlement.
 #[test]
 fn archiving_and_settling_a_commitment_move_expiring_quantities_as_transfers() {
     let mut w = world(content(5, ""));
-    for (n, i) in [("ind:1", "person:1"), ("ind:2", "person:2")] {
+    for (n, i) in [("ind:1", "person:1"), ("ind:2", "person:2"), ("ind:3", "person:3")] {
         submit(&mut w, cmd(n, "core:create_individual", Value::map([("id", i.into()), ("display_name", i.into())])));
     }
     w.step().unwrap(); // tick 2
     submit(&mut w, cmd("ca:1", "core:create_account", Value::map([("id", "acct:1".into()), ("owner", "person:1".into())])));
     submit(&mut w, cmd("ca:2", "core:create_account", Value::map([("id", "acct:2".into()), ("owner", "person:2".into())])));
+    submit(&mut w, cmd("ca:3", "core:create_account", Value::map([("id", "acct:3".into()), ("owner", "person:3".into())])));
     w.step().unwrap(); // tick 3
     submit(&mut w, ledger("p:b", "core:produce", "acct:b", 4, 4)); // b: 4 at 9
     submit(&mut w, ledger("p:1", "core:produce", "acct:1", 6, 4)); // 1: 6 at 9
+    submit(&mut w, ledger("p:3", "core:produce", "acct:3", 3, 4)); // 3: 3 at 9
+    submit(&mut w, at(cmd("arch:3", "core:archive_individual", Value::map([("individual", "person:3".into()), ("deactivate", true.into()), ("transfer_to", "acct:2".into())])), 8)); // 2: 3 at 13
     submit(&mut w, at(cmd("arch", "core:archive_entity", Value::map([("entity", "store:b".into()), ("transfer_to", "acct:a".into())])), 6)); // a: 4 at 11
     submit(&mut w, at(
         cmd("cc", "core:create_commitment", Value::map([("id", "commitment:1".into()), ("debtor", "person:1".into()), ("creditor", "person:2".into()), ("resource", FOOD.into()), ("quantity", 2.into()), ("due_tick", 20.into())])),
@@ -224,11 +228,13 @@ fn archiving_and_settling_a_commitment_move_expiring_quantities_as_transfers() {
     assert_eq!(w.command_status("arch").unwrap().status, Status::Completed);
     assert_eq!(expiring(&w, "acct:a"), vec![(11, 4)]);
     assert_eq!(expiring(&w, "acct:1"), vec![(9, 4)]);
-    assert_eq!(expiring(&w, "acct:2"), vec![(12, 2)]);
+    assert_eq!(expiring(&w, "acct:2"), vec![(12, 2), (13, 3)]);
+    assert_eq!(w.command_status("arch:3").unwrap().status, Status::Completed);
+    assert!(expiring(&w, "acct:3").is_empty());
     w.check_invariants().unwrap();
-    w.advance_to(12, None).unwrap();
-    assert_eq!(expired(&w), vec![ex(9, "acct:1", 4, 0), ex(11, "acct:a", 4, 0), ex(12, "acct:2", 2, 0)]);
-    assert_eq!((bal(&w, "acct:a"), bal(&w, "acct:b"), bal(&w, "acct:1"), bal(&w, "acct:2")), (0, 0, 0, 0));
+    w.advance_to(13, None).unwrap();
+    assert_eq!(expired(&w), vec![ex(9, "acct:1", 4, 0), ex(11, "acct:a", 4, 0), ex(12, "acct:2", 2, 3), ex(13, "acct:2", 3, 0)]);
+    assert_eq!((bal(&w, "acct:a"), bal(&w, "acct:b"), bal(&w, "acct:1"), bal(&w, "acct:2"), bal(&w, "acct:3")), (0, 0, 0, 0, 0));
     w.check_invariants().unwrap();
 }
 
