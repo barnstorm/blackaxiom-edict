@@ -242,6 +242,9 @@ pub struct World {
     state: State,
     journal: Vec<Event>,
     log: Vec<Intent>,
+    /// The tick the world was at when it accepted each entry of `log`, in the same order: what a reconstruction of
+    /// a past frontier needs to know which commands the world already held there (`query_at_frontier`).
+    log_accepted: Vec<Tick>,
     tick_events: usize,
     modules: ModuleRegistry,
     traces: Vec<DecisionTrace>,
@@ -280,6 +283,7 @@ impl Clone for World {
             state: self.state.clone(),
             journal: self.journal.clone(),
             log: self.log.clone(),
+            log_accepted: self.log_accepted.clone(),
             tick_events: self.tick_events,
             modules: self.modules.clone(),
             traces: self.traces.clone(),
@@ -347,6 +351,7 @@ impl World {
             state,
             journal: Vec::new(),
             log: Vec::new(),
+            log_accepted: Vec::new(),
             tick_events: 0,
             modules: ModuleRegistry::default(),
             traces: Vec::new(),
@@ -789,6 +794,7 @@ impl World {
                 let mut logged = intent.clone();
                 logged.effective_tick = Some(tick);
                 self.log.push(logged.clone());
+                self.log_accepted.push(self.state.tick);
                 let seq = self.state.next_sched;
                 self.state.next_sched += 1;
                 self.state.scheduled.insert((tick, seq), logged);
@@ -854,7 +860,10 @@ impl World {
         match key {
             Some(k) => {
                 self.state.scheduled.remove(&k);
-                self.log.retain(|i| i.operation_id != operation_id);
+                if let Some(at) = self.log.iter().position(|i| i.operation_id == operation_id) {
+                    self.log.remove(at);
+                    self.log_accepted.remove(at);
+                }
                 let st = self.state.receipts.get_mut(operation_id).unwrap();
                 st.receipt.status = Status::Cancelled;
                 st.receipt.message = reason.to_string();
@@ -916,6 +925,7 @@ impl World {
                 self.state = backup.0;
                 self.journal.truncate(backup.1);
                 self.log.truncate(backup.2);
+                self.log_accepted.truncate(backup.2);
                 self.modules = backup.3;
                 self.traces.truncate(backup.4);
                 self.rule_traces.truncate(backup.5);
@@ -2261,11 +2271,21 @@ impl World {
         body.insert("state".into(), self.state.to_value());
         body.insert("state_hash".into(), self.state.hash().into());
         body.insert("journal".into(), Value::List(self.journal.iter().map(Event::to_value).collect()));
-        let log_entries: Vec<Value> = if self.cfg.checkpoint_full_log {
-            self.log.iter().map(Intent::to_value).collect()
-        } else {
-            self.command_log_after(self.state.tick).iter().map(Intent::to_value).collect()
-        };
+        // Each entry is the accepted command with the tick it was accepted at (`accepted_tick`).
+        let tick = self.state.tick;
+        let log_entries: Vec<Value> = self
+            .log
+            .iter()
+            .zip(&self.log_accepted)
+            .filter(|(i, _)| self.cfg.checkpoint_full_log || i.effective_tick.map_or(true, |t| t > tick))
+            .map(|(i, accepted)| {
+                let mut v = i.to_value();
+                if let Value::Map(m) = &mut v {
+                    m.insert("accepted_tick".into(), (*accepted).into());
+                }
+                v
+            })
+            .collect();
         body.insert("command_log".into(), Value::List(log_entries));
         let checksum = json::hash(&Value::Map(body.clone()));
         body.insert("checksum".into(), checksum.into());
@@ -2327,23 +2347,29 @@ impl World {
             }
         }
         // v1 checkpoints (and legacy v2 checkpoints) carry no `command_log`; migration supplies an empty log.
-        let log = match checkpoint.get("command_log") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(v) => v
-                .as_list()
-                .ok_or_else(|| bad("command_log must be a list"))?
-                .iter()
-                .map(Intent::from_value)
-                .collect::<Result<Vec<_>>>()?,
-        };
         let restored_tick = st.tick;
+        let (mut log, mut log_accepted) = (Vec::new(), Vec::new());
+        match checkpoint.get("command_log") {
+            None | Some(Value::Null) => {}
+            Some(v) => {
+                for entry in v.as_list().ok_or_else(|| bad("command_log must be a list"))? {
+                    log.push(Intent::from_value(entry)?);
+                    // An entry written before the field existed was accepted by the checkpoint's tick at the latest.
+                    log_accepted.push(entry.get("accepted_tick").and_then(Value::as_int).unwrap_or(restored_tick).min(restored_tick));
+                }
+            }
+        }
         let rules_by_event = index_rules(&content);
+        // The checkpoint a world is restored from is a recorded frontier of it: a later historical query replays
+        // from it with the log after it. What lies before it is not retained here (`query_at_frontier`).
+        let history_checkpoints = BTreeMap::from([(restored_tick, checkpoint.clone())]);
         Ok(World {
             cfg,
             content,
             state: st,
             journal,
             log,
+            log_accepted,
             tick_events: 0,
             modules: ModuleRegistry::default(),
             traces: Vec::new(),
@@ -2355,7 +2381,7 @@ impl World {
             decision_leases: nexus::LeaseManager::new(),
             next_pending_seq: 1,
             rules_by_event,
-            history_checkpoints: BTreeMap::new(),
+            history_checkpoints,
             history_cache: std::cell::RefCell::new(None),
             restored_from_tick: Some(restored_tick),
             settled: None,
@@ -2409,7 +2435,10 @@ impl World {
     /// Queries authoritative state at a recorded frontier `target_tick`, reconstructing past frontiers by replay
     /// from the nearest recorded checkpoint (or genesis) and caching one reconstruction (EDICT 20, 21.3; BA-CAR-001 ED-04.T1).
     /// Returns the projection page alongside observer-readable causal lineage references. `nexus::Provider::query_at`
-    /// delegates past-frontier reads here.
+    /// delegates past-frontier reads here. The recorded checkpoints are those of [`Self::record_checkpoint`] and,
+    /// for a restored world, the checkpoint it was restored from: a frontier before that one is `STALE_CURSOR`
+    /// (spec 21.3: "Return a stale-cursor error if the requested revision is no longer available"), because the
+    /// world holds the log after its checkpoint and not the history that led to it.
     pub fn query_at_frontier(&self, target_tick: Tick, query: &Value, observer: &Observer) -> Result<HistoricalQueryResult> {
         if target_tick > self.state.tick {
             return Err(NexusError::new(
@@ -2441,32 +2470,43 @@ impl World {
                 });
             }
         }
-        let reconstructed = match self.history_checkpoints.range(..=target_tick).next_back() {
-            Some((&cp_tick, cp_val)) => {
-                let suffix: Vec<Intent> = self
-                    .log
-                    .iter()
-                    .filter(|i| i.effective_tick.map_or(true, |t| t > cp_tick && t <= target_tick))
-                    .cloned()
-                    .collect();
-                World::replay_from_with(self.cfg.clone(), self.content.clone(), self.modules.clone(), cp_val, &suffix, target_tick)?
+        // The frontier of a tick is the state that tick committed: the commands the world had accepted before it
+        // reached `target_tick`, each submitted at the tick it was accepted at, so the reconstruction's schedule
+        // and receipts are that frontier's as well as its records. What was accepted while the world stood at
+        // `target_tick` came after its frontier. (A command cancelled later is gone from the log and from the
+        // reconstruction.)
+        let mut reconstructed = match self.history_checkpoints.range(..=target_tick).next_back() {
+            Some((_, cp_val)) => {
+                let mut w = World::restore(self.cfg.clone(), self.content.clone(), cp_val)?;
+                w.attach_modules(self.modules.clone())?;
+                w
             }
             None => {
-                if self.restored_from_tick.is_some_and(|t| t > target_tick) {
+                if self.restored_from_tick.is_some() {
                     return Err(NexusError::new(
                         ErrorCode::StaleCursor,
                         format!("no checkpoint available at or before frontier tick {target_tick}"),
                     ));
                 }
-                let prefix: Vec<Intent> = self
-                    .log
-                    .iter()
-                    .filter(|i| i.effective_tick.map_or(true, |t| t <= target_tick))
-                    .cloned()
-                    .collect();
-                World::replay_with(self.cfg.clone(), self.content.clone(), self.modules.clone(), &prefix, target_tick)?
+                let mut w = World::create(self.cfg.clone(), self.content.clone())?;
+                w.attach_modules(self.modules.clone())?;
+                w
             }
         };
+        let from_tick = reconstructed.state.tick;
+        for (i, accepted) in self.log.iter().zip(&self.log_accepted) {
+            // What the checkpoint's world had already run is in its state; what it still held queued is answered
+            // from its receipt and not queued twice.
+            if *accepted >= target_tick || i.effective_tick.is_some_and(|t| t <= from_tick) {
+                continue;
+            }
+            reconstructed.advance_to((*accepted).max(from_tick), None)?;
+            let r = reconstructed.submit_command(i).map_err(|e| NexusError::new(e.code, format!("replayed command {} rejected: {}", i.operation_id, e.message)))?;
+            if r.status == Status::Rejected {
+                return Err(NexusError::new(ErrorCode::Internal, format!("replayed command {} rejected: {}", i.operation_id, r.message)));
+            }
+        }
+        reconstructed.advance_to(target_tick, None)?;
         let page = reconstructed.query(query, observer)?;
         let lineage = lineage_for_query(&reconstructed.journal, query, &page, observer);
         let res = HistoricalQueryResult {

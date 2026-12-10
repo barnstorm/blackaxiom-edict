@@ -258,3 +258,118 @@ fn a_history_query_meets_its_budget() {
     assert!(growth_per_50 <= 7_500, "storage growth {growth_per_50} B/50 ticks exceeds 7500 B budget");
     assert!(suffix_bytes < full_bytes, "suffix checkpoint must be smaller than full-log checkpoint");
 }
+
+/// ED-04.T1 after a restore: the checkpoint a world was restored from is a recorded frontier. A query at a frontier
+/// after it is reconstructed from that checkpoint and the log after it, with its lineage; a frontier before it is no
+/// longer available and is refused as stale, never answered from a world rebuilt without its history.
+#[test]
+fn a_restored_world_answers_a_frontier_after_its_checkpoint_and_refuses_one_before_it() {
+    let c = food_content();
+    let cfg = WorldConfig::new("hist-r", 7);
+    let mut w = setup_world(cfg.clone(), c.clone());
+    w.submit_command(&at(cmd("p:8", "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 2.into())])), 8)).unwrap();
+    w.advance_to(15, None).unwrap();
+    let cp15 = w.export_checkpoint();
+
+    let mut r = World::restore(cfg, c, &cp15).unwrap();
+    r.submit_command(&at(cmd("p:20", "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 5.into())])), 20)).unwrap();
+    r.submit_command(&at(cmd("p:28", "core:consume", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 3.into())])), 28)).unwrap();
+    r.advance_to(22, None).unwrap();
+    let (hash_22, frontier_22) = (r.state_hash(), r.frontier());
+    r.advance_to(30, None).unwrap();
+    assert_eq!(r.state().accounts["account:a"].balance("example:food"), 8, "4 + 2 + 5 - 3");
+
+    let obs = Observer::unrestricted("test:observer");
+    let q = Value::map([("kind", "balance".into()), ("account", "account:a".into()), ("resource", "example:food".into())]);
+    // Tick 22 lies after the checkpoint: its state is the checkpoint's with the log after it.
+    let at_22 = r.query_at_frontier(22, &q, &obs).unwrap();
+    assert_eq!((at_22.tick, at_22.state_hash.as_str()), (22, hash_22.as_str()));
+    assert_eq!(at_22.page.items[0].get("balance"), Some(&Value::Int(11)), "4 + 2 + 5, before the consume at 28");
+    let produced = at_22.lineage.iter().find(|l| l.tick == 20 && l.event_type == "resource.produced").expect("the produce at 20 in the lineage");
+    assert_eq!(produced.correlation_id.as_deref(), Some("p:20"));
+    let high = at_22.lineage.iter().find(|l| l.tick == 20 && l.event_type == "example:stock_high").expect("the rule's event at 20");
+    assert_eq!(high.cause_event_ids, vec![produced.event_id.clone()]);
+    // The history before the checkpoint came with it: the produce at 8 is in the lineage too.
+    assert!(at_22.lineage.iter().any(|l| l.tick == 8 && l.correlation_id.as_deref() == Some("p:8")));
+    assert_eq!(r.query_at(Some(&frontier_22), &q, &obs).unwrap(), at_22.page);
+    // The checkpoint's own tick is answered from it.
+    let at_15 = r.query_at_frontier(15, &q, &obs).unwrap();
+    assert_eq!(at_15.page.items[0].get("balance"), Some(&Value::Int(6)));
+    // A frontier before the checkpoint is not retained by this world: stale, not a wrong answer.
+    let err = r.query_at_frontier(10, &q, &obs).unwrap_err();
+    assert_eq!(err.code, nexus::ErrorCode::StaleCursor);
+    // The live world did not move.
+    assert_eq!((r.tick(), r.state().accounts["account:a"].balance("example:food")), (30, 8));
+}
+
+/// ED-04.T2: the only retention EDICT applies is the checkpoint's command log, which keeps the suffix after the
+/// checkpoint's tick and drops the commands that already ran. It keeps the whole journal, so every causal reference
+/// still resolves; an open commitment and its queued settlement survive; and replay from the checkpoint with the
+/// log after it reaches the uninterrupted run. A checkpoint whose journal has lost an event is refused: nothing is
+/// restored on top of a broken reference.
+#[test]
+fn the_suffix_log_checkpoint_keeps_causal_references_open_commitments_and_replay() {
+    let c = food_content();
+    let cfg = WorldConfig::new("hist-keep", 7);
+    let mut w = setup_world(cfg.clone(), c.clone());
+    for (id, ty, p) in [
+        ("i:a", "core:create_individual", Value::map([("id", "person:a".into()), ("display_name", "A".into())])),
+        ("i:b", "core:create_individual", Value::map([("id", "person:b".into()), ("display_name", "B".into())])),
+        ("a:a", "core:create_account", Value::map([("id", "account:pa".into()), ("owner", "person:a".into())])),
+        ("a:b", "core:create_account", Value::map([("id", "account:pb".into()), ("owner", "person:b".into())])),
+        ("p:a", "core:produce", Value::map([("account", "account:pa".into()), ("resource", "example:food".into()), ("quantity", 12.into())])),
+        ("owe", "core:create_commitment", Value::map([("id", "commitment:1".into()), ("debtor", "person:a".into()), ("creditor", "person:b".into()), ("resource", "example:food".into()), ("quantity", 3.into()), ("due_tick", 40.into())])),
+    ] {
+        assert_eq!(w.submit_command(&cmd(id, ty, p)).unwrap().status, Status::Queued, "{id}");
+    }
+    w.submit_command(&at(cmd("accept", "core:transition_commitment", Value::map([("commitment", "commitment:1".into()), ("to", "accepted".into())])), 6)).unwrap();
+    // Queued before the checkpoint, due after it: the settlement of the open commitment.
+    w.submit_command(&at(cmd("settle", "core:settle_commitment", Value::map([("commitment", "commitment:1".into()), ("from_account", "account:pa".into()), ("to_account", "account:pb".into())])), 25)).unwrap();
+    w.advance_to(15, None).unwrap();
+    assert_eq!(w.command_status("accept").unwrap().status, Status::Completed, "{}", w.command_status("accept").unwrap().message);
+    let cp = w.export_checkpoint();
+    assert_eq!(cp.get("command_log").and_then(Value::as_list).map(|l| l.len()), Some(1), "the nine commands that ran are dropped; the settlement due at 25 is kept");
+    assert!(w.command_log().len() > 1);
+
+    // The uninterrupted run.
+    w.submit_command(&at(cmd("p:20", "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 7.into())])), 20)).unwrap();
+    w.advance_to(30, None).unwrap();
+    assert_eq!(w.command_status("settle").unwrap().status, Status::Completed, "{}", w.command_status("settle").unwrap().message);
+    assert_eq!(w.state().rec("commitments", "commitment:1").and_then(|c| c.get("status")), Some(&Value::from("fulfilled")));
+
+    // Restored from the suffix-log checkpoint: every cause names an earlier event that is still there.
+    let mut r = World::restore(cfg.clone(), c.clone(), &cp).unwrap();
+    let ids: std::collections::BTreeSet<&str> = r.events().iter().map(|e| e.event_id.as_str()).collect();
+    let mut caused = 0;
+    for e in r.events() {
+        for cause in &e.cause_event_ids {
+            assert!(ids.contains(cause.as_str()), "{} names {cause}, which the checkpoint dropped", e.event_id);
+            caused += 1;
+        }
+    }
+    assert!(caused >= 1, "the fixture has caused events (the stock rule's)");
+    r.check_invariants().unwrap();
+    // The commitment is still open with its terms, and its queued settlement runs after the restore.
+    assert_eq!(r.state().rec("commitments", "commitment:1").and_then(|c| c.get("status")), Some(&Value::from("accepted")));
+    r.submit_command(&at(cmd("p:20", "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 7.into())])), 20)).unwrap();
+    r.advance_to(30, None).unwrap();
+    assert_eq!(r.state().rec("commitments", "commitment:1").and_then(|c| c.get("status")), Some(&Value::from("fulfilled")));
+    assert_eq!((r.state().accounts["account:pa"].balance("example:food"), r.state().accounts["account:pb"].balance("example:food")), (9, 3));
+    assert_eq!((r.state_hash(), r.journal_hash()), (w.state_hash(), w.journal_hash()), "the restored world goes on as the uninterrupted one");
+    // Replay from the checkpoint with the log after it: the same again.
+    let replayed = World::replay_from(cfg.clone(), c.clone(), &cp, &w.command_log_after(15), 30).unwrap();
+    assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()));
+
+    // A checkpoint that lost a journal event (a compaction that broke a reference) is refused.
+    let mut body = cp.as_map().unwrap().clone();
+    body.remove("checksum");
+    let mut journal = body["journal"].as_list().unwrap().to_vec();
+    let caused_at = journal.iter().position(|e| e.get("cause_event_ids").and_then(Value::as_list).is_some_and(|l| !l.is_empty())).unwrap();
+    let cause = journal[caused_at].get("cause_event_ids").and_then(Value::as_list).unwrap()[0].as_str().unwrap().to_string();
+    journal.retain(|e| e.get("event_id").and_then(Value::as_str) != Some(cause.as_str()));
+    body.insert("journal".into(), Value::List(journal));
+    let checksum = json::hash(&Value::Map(body.clone()));
+    body.insert("checksum".into(), checksum.into());
+    let err = World::restore(cfg, c, &Value::Map(body)).err().expect("a journal with a missing cause is refused");
+    assert!(err.message.contains("journal"), "{}", err.message);
+}
