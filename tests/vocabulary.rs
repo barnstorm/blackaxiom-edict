@@ -4,7 +4,7 @@
 //! against a vocabulary when it is loaded. Without a vocabulary the engine loads a package as it always did.
 
 use edict::ops::{COMMAND_TYPES, EMIT};
-use edict::vocabulary::{builtin_vocabulary, topology, OWNER, RECORD_FIELD_SYMBOLS, TOPOLOGY_OWNER};
+use edict::vocabulary::{builtin_vocabulary, OWNER, RECORD_FIELD_SYMBOLS, TOPOLOGY_OWNER};
 use edict::{scenario, schema, DomainProfile, ResourceDef, WorldPackage};
 use nexus::{json, ErrorCode, Intent, Reference, Symbol, SymbolKind, Value, Vocabulary};
 use std::collections::BTreeSet;
@@ -121,7 +121,7 @@ fn the_built_in_vocabulary_holds_the_catalog_and_nothing_invented() {
 
     // Every event the engine commits by itself is an event, with its fields.
     let events: BTreeSet<&str> = v.of_kind(SymbolKind::Event).map(|x| x.id.as_str()).collect();
-    let catalog: BTreeSet<&str> = schema::CORE_EVENTS.iter().chain(schema::SOCIETY_EVENTS.iter()).map(|e| e.event_type).collect();
+    let catalog: BTreeSet<&str> = schema::CORE_EVENTS.iter().chain(schema::SOCIETY_EVENTS.iter()).chain(schema::GENERAL_EVENTS.iter()).map(|e| e.event_type).collect();
     assert_eq!(events, catalog);
     for name in [
         "entity.created",

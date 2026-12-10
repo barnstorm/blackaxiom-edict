@@ -215,6 +215,52 @@ pub struct AdvanceResult {
     pub executed: u64,
 }
 
+/// The command type a procedure boundary is logged under: one accepted input holding the boundary's requests
+/// (`requests`), its work limit (`work_limit`) and the revision it started from (`revision_before`), at the tick
+/// it shared (`World::resolve_boundary`; Addendum 01 E12.3: "Record ordered accepted inputs").
+pub const RESOLVE_BOUNDARY: &str = "core:resolve_boundary";
+
+/// Settlement steps a procedure boundary takes when its request names no work limit.
+pub const DEFAULT_BOUNDARY_WORK: u64 = 1024;
+
+/// What a procedure boundary did (`World::resolve_boundary`; Addendum 01 E12.1: "Result and continuation status").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundaryResult {
+    /// The tick the boundary shared: the clock did not move.
+    pub tick: Tick,
+    pub revision_before: u64,
+    pub revision: u64,
+    /// One receipt per request, in order.
+    pub receipts: Vec<Receipt>,
+    /// The events the boundary committed, in sequence order.
+    pub events: Vec<String>,
+    /// The settlement steps taken (a reveal, a resolution, a step advance, a close).
+    pub steps: u64,
+    /// False when the work limit stopped settlement with a step still to take: the continuation is the windows'
+    /// state, and the next boundary takes it up.
+    pub complete: bool,
+    /// The windows still open, which wait for an actor or for the next boundary.
+    pub waiting: Vec<String>,
+}
+
+fn boundary_log_entry(requests: &[Intent], work_limit: Option<u64>, tick: Tick, revision_before: u64) -> Intent {
+    Intent {
+        operation_id: format!("boundary:r{revision_before}"),
+        issuer_id: "edict:boundary".into(),
+        actor_ref: None,
+        action_type: RESOLVE_BOUNDARY.into(),
+        schema_version: 1,
+        effective_tick: Some(tick),
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: Value::map([
+            ("requests", Value::List(requests.iter().map(Intent::to_value).collect())),
+            ("work_limit", work_limit.map_or(Value::Null, |l| (l as i64).into())),
+            ("revision_before", (revision_before as i64).into()),
+        ]),
+    }
+}
+
 /// Causal lineage entry returned alongside a historical query (`World::query_at`; EDICT 20; BA-CAR-001 ED-04.T1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineageRef {
@@ -255,10 +301,8 @@ pub struct World {
     /// composition sets the scope of the decision authority it registered (ED-A020).
     decision_observer: Observer,
     current_phase: u8,
-    /// Addendum 01: Active rule instances, decision authority leases, and pending op counter.
-    active_rules: Vec<crate::ext::ActiveRule>,
+    /// Addendum 01: decision authority leases (ED-A020).
     decision_leases: nexus::LeaseManager,
-    next_pending_seq: u64,
     /// The rules each event type triggers, by their position in the content (spec 16.3: reactions in stable
     /// order for each committed event). Built once from the content, which does not change under a world: a tick
     /// that commits hundreds of events no longer scans every rule for each of them.
@@ -291,9 +335,7 @@ impl Clone for World {
             decision_hook: self.decision_hook.as_ref().map(|h| h.boxed_clone()),
             decision_observer: self.decision_observer.clone(),
             current_phase: self.current_phase,
-            active_rules: self.active_rules.clone(),
             decision_leases: self.decision_leases.clone(),
-            next_pending_seq: self.next_pending_seq,
             rules_by_event: self.rules_by_event.clone(),
             history_checkpoints: self.history_checkpoints.clone(),
             history_cache: std::cell::RefCell::new(None),
@@ -359,9 +401,7 @@ impl World {
             decision_hook: None,
             decision_observer: Observer::unrestricted("edict:decision"),
             current_phase: 0,
-            active_rules: Vec::new(),
             decision_leases: nexus::LeaseManager::new(),
-            next_pending_seq: 1,
             rules_by_event,
             history_checkpoints: BTreeMap::new(),
             history_cache: std::cell::RefCell::new(None),
@@ -370,200 +410,351 @@ impl World {
         })
     }
 
-    // ---------------------------------------------------------------- Addendum 01: Collections, Active Rules, Procedures, Stabilization & Decision Authority
+    // ---------------------------------------------------------------- Addendum 01: general-purpose state
+    //
+    // Collections, active rule instances, procedure windows and pending operations are state, changed only by the
+    // commands of `crate::general` through the transaction manager (ED-A004): a command queued for a tick, a rule
+    // or action effect, or a request at a procedure boundary (`Self::resolve_boundary`). What follows reads them.
 
-    pub fn create_collection(&mut self, def: crate::ext::CollectionDef) -> Result<()> {
-        crate::ext::create_collection(&mut self.state, def)?;
-        self.state.revision += 1;
-        Ok(())
+    /// The current incarnation of a record (E3.3): 1 until a collection it enters renews it.
+    pub fn incarnation_of(&self, entity_id: &str) -> u64 {
+        crate::ext::incarnation_of(&self.state, entity_id)
     }
 
-    pub fn collection_insert(&mut self, coll_id: &str, item_id: &str) -> Result<()> {
-        crate::ext::collection_insert(&mut self.state, coll_id, item_id)?;
-        self.state.revision += 1;
-        Ok(())
+    /// Whether `entity_id` is still the incarnation a reference names (E3.3, ED-AT-05).
+    pub fn validate_incarnation(&self, entity_id: &str, expected: u64) -> Result<()> {
+        crate::ext::validate_incarnation(&self.state, entity_id, expected)
     }
 
-    pub fn collection_move(&mut self, from_coll: &str, to_coll: &str, item_id: &str) -> Result<u64> {
-        let backup = self.state.clone();
-        match crate::ext::collection_move(&mut self.state, from_coll, to_coll, item_id) {
-            Ok(inc) => {
-                self.state.revision += 1;
-                Ok(inc)
+    /// The active rule instances, in the order they were activated (`core:activate_rule`; E4.2).
+    pub fn active_rules(&self) -> Vec<crate::ext::ActiveRule> {
+        crate::general::active_rules(&self.state)
+    }
+
+    /// A derived value: `base_value` with the active rule instances that modify `field` of `entity_id` applied in
+    /// precedence order (E4.3). Nothing is stored; a deactivated rule or an inactive source no longer counts.
+    pub fn compute_derived(&self, entity_id: &str, field: &str, base_value: i64) -> i64 {
+        crate::ext::compute_derived(&self.state, entity_id, field, base_value, &self.active_rules())
+    }
+
+    /// A cost after the active cost modifiers, or the restriction that forbids the operation (E5.2 stages 3-4).
+    pub fn evaluate_cost(&self, op_type: &str, actor: Option<&str>, base_cost: i64) -> Result<i64> {
+        crate::ext::evaluate_cost_and_restrictions(&self.state, op_type, actor, base_cost, &self.active_rules())
+    }
+
+    /// A proposed event after the active replacement and prevention rules (E5.3).
+    pub fn resolve_proposed(&self, proposal: crate::ext::ProposedEvent) -> crate::ext::ProposedEvent {
+        crate::ext::resolve_proposed_event(&self.state, proposal, &self.active_rules())
+    }
+
+    /// `read_windows` (E12.1): the procedure windows, each as `observer` may read it (windows are public).
+    pub fn read_windows(&self, _observer: &Observer) -> Vec<Value> {
+        self.state.recs(crate::general::WINDOWS).map(|(_, w)| w.clone()).collect()
+    }
+
+    /// `read_pending_operations` (E12.1): the pending operations, a concealed declaration showing `observer` who
+    /// declared it and nothing of what, unless the observer is its actor (E8).
+    pub fn read_pending_operations(&self, observer: &Observer) -> Vec<Value> {
+        self.state.recs(crate::general::PENDING).map(|(_, o)| crate::general::pending_view(o, observer)).collect()
+    }
+
+    /// A collection instance as `observer` may see it (E3.2): in full under its definition's policy, else what the
+    /// definition shows others (its size, or its members in canonical order), else `NOT_AUTHORISED` without
+    /// saying whether it exists.
+    pub fn read_collection(&self, id: &str, observer: &Observer) -> Result<Value> {
+        crate::general::collection_view(&self.state, &self.content, id, observer)
+            .ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("{id} is not readable by {}", observer.id)))
+    }
+
+    /// `resolve_boundary` (Addendum 01 E7.2, E12.1): a procedure boundary between ticks. The clock does not move
+    /// (ED-A017: "Several operation boundaries may share a logical tick"); the committed revision and the event
+    /// sequence increase. One atomic unit:
+    /// 1. each request, in order, is admitted like a command (issuer, schema, epoch, expected revision, an actor
+    ///    acting for itself) and applied at once through the transaction manager; it must be one of
+    ///    [`crate::general::BOUNDARY_COMMANDS`]. Each gets its receipt; a rejected or failed request changes
+    ///    nothing and does not stop the others (ED-AT-18). An identical retry returns the recorded receipt;
+    /// 2. every open window then settles, as far as `work_limit` settlement steps allow: concealed declarations
+    ///    are revealed when every actor has declared or passed, the next pending operation resolves in the
+    ///    procedure's order (revalidated first: its targets' incarnations and its class's resume condition), a
+    ///    step with nothing pending advances, and a window past its last step closes;
+    /// 3. after the requests and after each settlement step, the stabilization rules declared for the procedure
+    ///    boundary run to quiescence and the reactions to what was committed are processed (E5.2 stages 8-9);
+    /// 4. the content invariants are checked at the end.
+    ///
+    /// A stabilization that does not settle within its limit, a broken invariant or an internal error aborts the
+    /// whole unit: state, journal, streams and receipts are as they were (ED-A027). The boundary is logged as one
+    /// accepted input (`core:resolve_boundary` with its requests and limit) so a replay reproduces it at its tick.
+    /// A world whose content declares no procedure refuses it with `MISSING_CAPABILITY`.
+    pub fn resolve_boundary(&mut self, requests: &[Intent], work_limit: Option<u64>) -> Result<BoundaryResult> {
+        if self.content.procedures.is_empty() {
+            return Err(NexusError::new(ErrorCode::MissingCapability, "this world's content declares no procedure: there is no procedure boundary"));
+        }
+        let backup = (self.state.clone(), self.journal.len(), self.modules.clone(), self.rule_traces.len(), self.tick_events, self.current_phase);
+        let revision_before = self.state.revision;
+        let first_event = self.state.next_event_seq;
+        match self.boundary_inner(requests, work_limit) {
+            Ok((receipts, steps, complete)) => {
+                let events: Vec<String> = (first_event..self.state.next_event_seq).map(|n| format!("event:{n}")).collect();
+                if self.state.revision != revision_before || !requests.is_empty() {
+                    self.log.push(boundary_log_entry(requests, work_limit, self.state.tick, revision_before));
+                    self.log_accepted.push(self.state.tick);
+                }
+                self.settled = None;
+                self.current_phase = backup.5;
+                self.tick_events = backup.4;
+                let waiting = self.state.recs(crate::general::WINDOWS).filter(|(_, w)| s_of(w, "status") == "open").map(|(k, _)| k.clone()).collect();
+                Ok(BoundaryResult { tick: self.state.tick, revision_before, revision: self.state.revision, receipts, events, steps, complete, waiting })
             }
             Err(e) => {
-                self.state = backup;
+                self.state = backup.0;
+                self.journal.truncate(backup.1);
+                self.modules = backup.2;
+                self.rule_traces.truncate(backup.3);
+                self.tick_events = backup.4;
+                self.current_phase = backup.5;
                 Err(e)
             }
         }
     }
 
-    pub fn collection_shuffle(&mut self, coll_id: &str) -> Result<()> {
-        crate::ext::collection_shuffle(&mut self.state, coll_id)?;
-        self.state.revision += 1;
-        Ok(())
-    }
-
-    pub fn read_collection(&self, coll_id: &str, observer: &Observer) -> Result<Value> {
-        crate::ext::read_collection(&self.state, coll_id, observer)
-    }
-
-    pub fn incarnation_of(&self, entity_id: &str) -> u64 {
-        crate::ext::incarnation_of(&self.state, entity_id)
-    }
-
-    pub fn validate_incarnation(&self, entity_id: &str, expected: u64) -> Result<()> {
-        crate::ext::validate_incarnation(&self.state, entity_id, expected)
-    }
-
-    pub fn add_active_rule(&mut self, rule: crate::ext::ActiveRule) -> Result<()> {
-        let mut next = self.active_rules.clone();
-        next.push(rule);
-        crate::ext::validate_derived_dependencies(&next)?;
-        self.active_rules = next;
-        Ok(())
-    }
-
-    pub fn compute_derived(&self, entity_id: &str, field: &str, base_value: i64) -> i64 {
-        crate::ext::compute_derived(&self.state, entity_id, field, base_value, &self.active_rules)
-    }
-
-    pub fn evaluate_cost(&self, op_type: &str, actor: Option<&str>, base_cost: i64) -> Result<i64> {
-        crate::ext::evaluate_cost_and_restrictions(&self.state, op_type, actor, base_cost, &self.active_rules)
-    }
-
-    pub fn resolve_proposed(&self, proposal: crate::ext::ProposedEvent) -> crate::ext::ProposedEvent {
-        crate::ext::resolve_proposed_event(&self.state, proposal, &self.active_rules)
-    }
-
-    /// Mandatory stabilization loop (E6, ED-AT-14, ED-AT-15): deactivates active entities whose
-    /// derived `field <= threshold` until quiescent. Aborts uncommitted changes if `max_iterations` is exceeded.
-    pub fn stabilize_threshold(&mut self, field: &str, threshold: i64, max_iterations: usize) -> Result<Vec<String>> {
-        let backup = self.state.clone();
-        let mut removed = Vec::new();
-        for _ in 0..max_iterations {
-            let failing: Vec<String> = self
-                .state
-                .entities
-                .values()
-                .filter(|e| {
-                    if !e.active {
-                        return false;
+    fn boundary_inner(&mut self, requests: &[Intent], work_limit: Option<u64>) -> Result<(Vec<Receipt>, u64, bool)> {
+        self.tick_events = 0;
+        self.current_phase = 0;
+        let mut queue: VecDeque<(String, u32)> = VecDeque::new();
+        let mut receipts = Vec::new();
+        for r in requests {
+            let hash = r.payload_hash();
+            if let Some(st) = self.state.receipts.get(&r.operation_id) {
+                receipts.push(if st.payload_hash == hash {
+                    st.receipt.clone()
+                } else {
+                    Receipt::rejected(&r.operation_id, &NexusError::new(ErrorCode::DuplicateConflict, format!("{} reused with a different payload", r.operation_id)))
+                });
+                continue;
+            }
+            let receipt = match self.admit_boundary(r) {
+                Err(e) => Receipt::rejected(&r.operation_id, &e),
+                Ok(actor) => {
+                    let outcome = self.causes_of(&r.parameters).and_then(|causes| {
+                        let op = Op::parse(&r.action_type, &r.parameters)?;
+                        self.transact(&[op], &causes, Some(r.operation_id.clone()), actor, domain::REASON_COMMAND)
+                    });
+                    let mut receipt = Receipt::new(&r.operation_id, Status::Completed);
+                    match outcome {
+                        Ok(events) => {
+                            receipt.event_refs = events.iter().map(|e| e.event_id.clone()).collect();
+                            queue.extend(events.into_iter().map(|e| (e.event_id, 0)));
+                        }
+                        Err(e) if e.code == ErrorCode::Internal => return Err(e),
+                        Err(e) => {
+                            receipt.status = Status::Failed;
+                            receipt.code = Some(e.code);
+                            receipt.message = e.message;
+                        }
                     }
-                    let Some(base) = e.attrs.get(field).and_then(Value::as_int) else { return false };
-                    crate::ext::compute_derived(&self.state, &e.id, field, base, &self.active_rules) <= threshold
-                })
-                .map(|e| e.id.clone())
-                .collect();
-            if failing.is_empty() {
-                if !removed.is_empty() {
-                    self.state.revision += 1;
+                    receipt.authority_revision = Some(self.revision());
+                    receipt
                 }
-                return Ok(removed);
-            }
-            for id in failing {
-                if let Some(e) = self.state.entities.get_mut(&id) {
-                    e.active = false;
-                    e.revision += 1;
-                }
-                removed.push(id);
-            }
+            };
+            self.state.receipts.insert(r.operation_id.clone(), state::StoredReceipt { payload_hash: hash, receipt: receipt.clone() });
+            receipts.push(receipt);
         }
-        self.state = backup;
-        Err(NexusError::new(ErrorCode::WorkLimitReached, "stabilization limit exceeded; aborted uncommitted unit"))
+        self.settle_unit(crate::general::Boundary::Procedure, queue)?;
+        let limit = work_limit.unwrap_or(DEFAULT_BOUNDARY_WORK);
+        let mut steps = 0u64;
+        let mut complete = true;
+        'settle: loop {
+            let open: Vec<String> = self.state.recs(crate::general::WINDOWS).filter(|(_, w)| s_of(w, "status") == "open").map(|(k, _)| k.clone()).collect();
+            for wid in open {
+                let next = crate::general::settlement(&self.state, &self.content, &wid)?;
+                if next == crate::general::Settlement::Wait {
+                    continue;
+                }
+                if steps >= limit {
+                    complete = false;
+                    break 'settle;
+                }
+                let events = self.settle_window(&wid, next)?;
+                steps += 1;
+                self.settle_unit(crate::general::Boundary::Procedure, events.into_iter().map(|e| (e, 0)).collect())?;
+                continue 'settle;
+            }
+            break;
+        }
+        self.check_content_invariants()?;
+        Ok((receipts, steps, complete))
     }
 
-    /// Opens an authoritative procedure window without advancing the logical tick (E7.2, ED-AT-20).
-    pub fn open_window(&mut self, window: crate::ext::ProcedureWindow) -> Result<()> {
-        let wid = window.window_id.clone();
-        let val = window.to_value();
-        self.state.collection_mut("windows").insert(wid, std::sync::Arc::new(val));
-        self.state.revision += 1;
-        Ok(())
+    /// Admits a request at a procedure boundary: what [`Self::admit`] checks of a command, except that it applies
+    /// now (an effective tick, if named, is this one), and an actor named by the request acts for itself.
+    fn admit_boundary(&self, r: &Intent) -> Result<Option<String>> {
+        if !crate::general::BOUNDARY_COMMANDS.contains(&r.action_type.as_str()) {
+            return Err(bad(&format!("a procedure boundary accepts {}, not {}", crate::general::BOUNDARY_COMMANDS.join(", "), r.action_type)));
+        }
+        if !self.cfg.authorised_issuers.is_empty() && !self.cfg.authorised_issuers.contains(&r.issuer_id) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("issuer {} is not authorised", r.issuer_id)));
+        }
+        if r.schema_version != 1 {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, "unsupported command schema version"));
+        }
+        if let Some(t) = r.effective_tick {
+            if t != self.state.tick {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("a boundary request applies at tick {}, not {t}", self.state.tick)));
+            }
+        }
+        if let Some(rev) = r.expected_revisions.get(&self.instance_id()) {
+            if rev != &self.revision() {
+                return Err(NexusError::new(ErrorCode::RevisionConflict, format!("expected {rev}, world is at {}", self.revision())));
+            }
+        }
+        if let (Some(epoch), Some(actor)) = (r.execution_epoch, r.actor_ref.as_deref()) {
+            if self.decision_leases.current(actor).is_some() {
+                self.decision_leases.validate(actor, &r.issuer_id, epoch)?;
+            }
+        }
+        Op::parse(&r.action_type, &r.parameters)?;
+        let named = r.parameters.get("actor").and_then(Value::as_str);
+        if let (Some(by), Some(named)) = (r.actor_ref.as_deref(), named) {
+            if by != named {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{by} cannot act as {named}")));
+            }
+        }
+        Ok(r.actor_ref.clone().or_else(|| named.map(str::to_string)))
     }
 
-    /// Submits an operation to an open procedure window (checking active_actor and permitted_ops; ED-AT-18, ED-AT-20).
-    pub fn submit_window_op(
-        &mut self,
-        window_id: &str,
-        actor: &str,
-        op_id: &str,
-        op_type: &str,
-        parameters: Value,
-        base_cost: i64,
-        priority: i64,
-    ) -> Result<crate::ext::PendingOp> {
-        let wv = self.state.rec("windows", window_id).ok_or_else(|| state::unknown(window_id))?.clone();
-        let mut win = crate::ext::ProcedureWindow::from_value(&wv).ok_or_else(|| bad("corrupt window"))?;
-        if !win.open {
-            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("window {window_id} is closed")));
-        }
-        if win.active_actor != actor {
-            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} does not have priority in {window_id}")));
-        }
-        if !win.permitted_ops.is_empty() && !win.permitted_ops.contains(op_type) {
-            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{op_type} not permitted in {window_id}")));
-        }
-        let cost = self.evaluate_cost(op_type, Some(actor), base_cost)?;
-        let seq = self.next_pending_seq;
-        self.next_pending_seq += 1;
-        let pop = crate::ext::PendingOp {
-            op_id: op_id.into(),
-            actor: actor.into(),
-            op_type: op_type.into(),
-            parameters,
-            cost_paid: cost,
-            priority,
-            seq,
-            cancelled: false,
+    /// Takes one settlement step of an open window and commits it; returns the events committed.
+    fn settle_window(&mut self, wid: &str, next: crate::general::Settlement) -> Result<Vec<String>> {
+        use crate::general::Settlement;
+        let corr = Some(wid.to_string());
+        let pend = match next {
+            Settlement::Wait => return Ok(Vec::new()),
+            Settlement::Reveal(ids) => crate::general::reveal(&mut self.state, wid, &ids),
+            Settlement::Advance(step) => crate::general::advance(&mut self.state, wid, &step),
+            Settlement::Close => crate::general::close(&mut self.state, wid, "closed", "procedure_complete")?,
+            Settlement::Resolve(id) => return self.resolve_pending(wid, &id),
         };
-        win.passes.clear();
-        self.state.collection_mut("windows").insert(window_id.into(), std::sync::Arc::new(win.to_value()));
-        self.state.collection_mut("pending_ops").insert(op_id.into(), std::sync::Arc::new(pop.to_value()));
         self.state.revision += 1;
-        Ok(pop)
+        Ok(self.commit(pend, &[], corr, None)?.into_iter().map(|e| e.event_id).collect())
     }
 
-    /// Cancels a pending operation on the stack without refunding legally paid costs (E5.2, ED-AT-17).
-    pub fn cancel_pending_op(&mut self, op_id: &str) -> Result<()> {
-        let pv = self.state.rec("pending_ops", op_id).ok_or_else(|| state::unknown(op_id))?.clone();
-        let mut pop = crate::ext::PendingOp::from_value(&pv).ok_or_else(|| bad("corrupt pending op"))?;
-        pop.cancelled = true;
-        self.state.collection_mut("pending_ops").insert(op_id.into(), std::sync::Arc::new(pop.to_value()));
+    /// Resolves one pending operation (E7.1): revalidated, then its operation (a content action or a command) runs
+    /// as the operation's actor in a transaction of its own. Completed with the events it committed, or failed with
+    /// why: a failed operation changes nothing, and its paid cost stays paid (E5.2). Its outcome is caused by the
+    /// event that accepted or revealed it.
+    fn resolve_pending(&mut self, wid: &str, id: &str) -> Result<Vec<String>> {
+        let op = self.state.rec(crate::general::PENDING, id).cloned().ok_or_else(|| state::unknown(id))?;
+        let actor = s_of(&op, "actor").to_string();
+        let action = s_of(&op, "definition").to_string();
+        let params = op.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new()));
+        let cause: Vec<String> = self
+            .journal
+            .iter()
+            .rev()
+            .find(|e| matches!(e.event_type.as_str(), "operation.accepted" | "operation.revealed") && e.subject_ids.first().map(String::as_str) == Some(id))
+            .map(|e| vec![e.event_id.clone()])
+            .unwrap_or_default();
+        let outcome = crate::general::revalidate(&mut self.state, &self.content, id).and_then(|_| match self.content.actions.iter().find(|a| a.id == action).cloned() {
+            Some(mut act) => {
+                act.required_capabilities.clear();
+                let ai = AutonomousIntent { intent_id: id.to_string(), actor_id: actor.clone(), action_id: action.clone(), parameters: params.clone(), priority: 0, due_tick: self.state.tick };
+                self.content_action_ops(&act, &ai).and_then(|ops| self.transact(&ops, &cause, Some(id.to_string()), Some(actor.clone()), domain::REASON_COMMAND))
+            }
+            None => Op::parse(&action, &params).and_then(|o| self.transact(&[o], &cause, Some(id.to_string()), Some(actor.clone()), domain::REASON_COMMAND)),
+        });
+        if let Err(e) = &outcome {
+            if e.code == ErrorCode::Internal {
+                return Err(e.clone());
+            }
+        }
+        let mut committed: Vec<String> = outcome.as_ref().map(|evs| evs.iter().map(|e| e.event_id.clone()).collect()).unwrap_or_default();
+        let mut pend = crate::general::finish(&mut self.state, id, outcome.map(|evs| evs.into_iter().map(|e| e.event_id).collect()))?;
+        pend.extend(crate::general::after_resolution(&mut self.state, &self.content, wid)?);
         self.state.revision += 1;
-        Ok(())
+        committed.extend(self.commit(pend, &cause, Some(id.to_string()), Some(actor))?.into_iter().map(|e| e.event_id));
+        Ok(committed)
     }
 
-    /// Resolves the next pending operation according to `order` (FIFO, LIFO stack, or Priority; ED-AT-17, ED-AT-20).
-    /// Increments revision without advancing logical tick.
-    pub fn resolve_boundary(&mut self, order: crate::ext::PendingOrder) -> Result<Option<crate::ext::PendingOp>> {
-        let mut ops: Vec<crate::ext::PendingOp> = self
-            .state
-            .recs("pending_ops")
-            .filter_map(|(_, v)| crate::ext::PendingOp::from_value(v))
-            .collect();
-        if ops.is_empty() {
-            return Ok(None);
+    /// The end of a unit's resolution (E5.2 stages 8-9; E6): the stabilization rules declared for `at` run until
+    /// none applies, and the reactions to what was committed (and to what stabilization commits) are processed,
+    /// until neither has work. Bounded: the stabilization limits of each rule, and the reaction limits.
+    fn settle_unit(&mut self, at: crate::general::Boundary, mut queue: VecDeque<(String, u32)>) -> Result<()> {
+        loop {
+            if !queue.is_empty() {
+                self.react(std::mem::take(&mut queue))?;
+            }
+            let stabilized = self.stabilize(at)?;
+            if stabilized.is_empty() {
+                return Ok(());
+            }
+            queue.extend(stabilized.into_iter().map(|e| (e, 0)));
         }
-        match order {
-            crate::ext::PendingOrder::Fifo => ops.sort_by_key(|o| o.seq),
-            crate::ext::PendingOrder::Lifo => ops.sort_by_key(|o| Reverse(o.seq)),
-            crate::ext::PendingOrder::Priority => ops.sort_by_key(|o| (Reverse(o.priority), o.seq)),
-        }
-        let next = ops.remove(0);
-        if self.state.records.contains_key("pending_ops") {
-            self.state.collection_mut("pending_ops").remove(&next.op_id);
-        }
-        self.state.revision += 1;
-        Ok(Some(next))
     }
 
-    pub fn read_windows(&self) -> Vec<crate::ext::ProcedureWindow> {
-        self.state.recs("windows").filter_map(|(_, v)| crate::ext::ProcedureWindow::from_value(v)).collect()
+    /// Runs the stabilization rules declared for boundary `at` to quiescence (ED-A015). Each round evaluates every
+    /// condition from one snapshot, takes the lowest group with a rule that applies, and applies that group's
+    /// effects for each entity it applies to in one transaction, with a `stabilization.applied` event for each;
+    /// then every condition is evaluated again. A rule that applies in more rounds than its `max_iterations`
+    /// is `WORK_LIMIT_REACHED`, and the caller aborts the unit (ED-A027: no partial mandatory result).
+    fn stabilize(&mut self, at: crate::general::Boundary) -> Result<Vec<String>> {
+        let rules: Vec<crate::general::StabilizationRule> = self.content.stabilization.iter().filter(|r| r.boundary.applies_at(at)).cloned().collect();
+        if rules.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rounds: BTreeMap<String, i64> = BTreeMap::new();
+        let mut committed = Vec::new();
+        loop {
+            // One snapshot: no effect is applied until every condition is evaluated. A condition that draws draws
+            // from the world's stream, as any rule condition does, and the unit's rollback puts the draw back.
+            let mut group: Option<(i64, Vec<(usize, String)>)> = None;
+            for (ri, r) in rules.iter().enumerate() {
+                if group.as_ref().is_some_and(|(g, _)| r.group > *g) {
+                    break;
+                }
+                let subjects: Vec<String> = self.state.entities.values().filter(|e| e.active && e.etype == r.entity_type).map(|e| e.id.clone()).collect();
+                for who in subjects {
+                    let b = crate::general::binding(self.state.tick, "stabilization", Value::map([("entity", who.as_str().into()), ("rule", r.id.as_str().into())]), vec![who.clone()]);
+                    if r.condition.eval(&mut self.state, Some(&b)).map_err(|e| NexusError::new(e.code, format!("stabilization {}: {}", r.id, e.message)))? == Value::Bool(true) {
+                        group.get_or_insert_with(|| (r.group, Vec::new())).1.push((ri, who));
+                    }
+                }
+            }
+            let Some((_, applies)) = group else { return Ok(committed) };
+            let mut ops = Vec::new();
+            for (ri, who) in &applies {
+                let r = &rules[*ri];
+                let round = rounds.entry(r.id.clone()).or_insert(0);
+                if *round >= r.max_iterations {
+                    return Err(NexusError::new(
+                        ErrorCode::WorkLimitReached,
+                        format!("stabilization {} still applies after {} rounds; the unit is aborted and nothing of it is committed", r.id, r.max_iterations),
+                    ));
+                }
+                let b = crate::general::binding(self.state.tick, "stabilization", Value::map([("entity", who.as_str().into()), ("rule", r.id.as_str().into())]), vec![who.clone()]);
+                for f in &r.effects {
+                    ops.push(f.instantiate(&mut self.state, &b).map_err(|e| NexusError::new(e.code, format!("stabilization {}: {}", r.id, e.message)))?);
+                }
+                ops.push(Op::Emit {
+                    event_type: "stabilization.applied".into(),
+                    payload: Value::map([("rule", r.id.as_str().into()), ("entity", who.as_str().into()), ("round", (*round + 1).into())]),
+                    subjects: vec![who.clone()],
+                    visibility: PUBLIC.into(),
+                });
+            }
+            for (ri, _) in &applies {
+                *rounds.get_mut(&rules[*ri].id).unwrap() += 1;
+            }
+            // A failed mandatory effect fails the unit.
+            let evs = self.transact(&ops, &[], None, None, domain::REASON_RULE)?;
+            committed.extend(evs.into_iter().map(|e| e.event_id));
+        }
     }
 
-    pub fn read_pending_operations(&self) -> Vec<crate::ext::PendingOp> {
-        self.state.recs("pending_ops").filter_map(|(_, v)| crate::ext::PendingOp::from_value(v)).collect()
+    /// The content invariants hold now (Addendum 01 E6), evaluated on a copy so nothing is drawn or written.
+    fn check_content_invariants(&self) -> Result<()> {
+        if self.content.invariants.is_empty() {
+            return Ok(());
+        }
+        crate::general::check_content_invariants(&mut self.state.clone(), &self.content)
     }
 
     /// Registers a decision provider for `scope`, rejecting overlapping authority (E9, ED-A020).
@@ -1085,6 +1276,16 @@ impl World {
         if self.content.projections.iter().any(|p| p.expr.depends_on_event()) || self.content.conditions.iter().any(|c| c.when.depends_on_event()) {
             return true;
         }
+        // A tick-boundary stabilization rule whose condition reads the tick or draws can apply at a tick that
+        // follows a tick at which it did not; one that reads state alone cannot (`Self::settled`).
+        if self
+            .content
+            .stabilization
+            .iter()
+            .any(|r| r.boundary.applies_at(crate::general::Boundary::Tick) && (r.condition.depends_on_tick() || r.effects.iter().any(|f| f.args.values().any(crate::rules::Expr::depends_on_tick))))
+        {
+            return true;
+        }
         !self.content.actions.is_empty() && !self.decision_idle()
     }
 
@@ -1198,6 +1399,10 @@ impl World {
                 consider(now + (every - now % every));
             }
         }
+        // Addendum 01 E7.2: an open window's deadline (phase 3 expires it).
+        if let Some(d) = crate::general::next_deadline(&self.state) {
+            consider(d);
+        }
         next
     }
 
@@ -1244,7 +1449,9 @@ impl World {
 
         // Phase 3: due scheduled actions and expirations.
         self.current_phase = Phase::Scheduled as u8;
-        let exp = domain::expire(&mut self.state, &self.content.resources);
+        let mut exp = domain::expire(&mut self.state, &self.content.resources);
+        // Addendum 01 E7.2: a window whose deadline has come expires, and its open operations with it.
+        exp.extend(crate::general::expire_windows(&mut self.state)?);
         if !exp.is_empty() {
             self.state.revision += 1;
             for e in self.commit(exp, &[], None, None)? {
@@ -1399,13 +1606,19 @@ impl World {
         // Phase 8: reactions.
         self.current_phase = Phase::Reactions as u8;
         let deferred = self.react(queue)?;
+        // Addendum 01 E6: the stabilization rules declared for the tick boundary, and the reactions to what they
+        // commit, before the tick's projections and its commitment.
+        if !self.content.stabilization.is_empty() {
+            self.settle_unit(crate::general::Boundary::Tick, VecDeque::new())?;
+        }
 
         // Phase 9: terminal conditions and projections.
         self.current_phase = Phase::Projections as u8;
         executed += self.run_phase_work(tick, Phase::Projections, &mut VecDeque::new())?;
         self.update_projections()?;
 
-        // Phase 10: commit.
+        // Phase 10: commit. The content invariants hold at the tick's commitment boundary, or the tick is refused.
+        self.check_content_invariants()?;
         self.current_phase = 0;
         Ok(TickResult { tick, commands_executed: executed, events_committed: self.tick_events, reactions_deferred: deferred })
     }
@@ -1503,12 +1716,15 @@ impl World {
     /// `domain::REASON_*`), every event they commit caused by `causes`, grouped by `corr` and made by `actor`.
     fn transact(&mut self, ops: &[Op], causes: &[String], corr: Option<String>, actor: Option<String>, reason: &str) -> Result<Vec<Event>> {
         // Only multi-step commands can fail after mutating, so only they pay for a state backup.
+        // A general command can write before a later check of its own fails (a move, a submission that pays), and
+        // a transaction that breaks a content invariant is refused whole (Addendum 01 E6).
         let needs_backup = ops.len() > 1
-            || ops.iter().any(|o| matches!(o, Op::Domain { command, .. } if domain::MULTI_STEP.contains(&command.as_str())));
+            || !self.content.invariants.is_empty()
+            || ops.iter().any(|o| matches!(o, Op::General { .. }) || matches!(o, Op::Domain { command, .. } if domain::MULTI_STEP.contains(&command.as_str())));
         let backup = needs_backup.then(|| self.state.clone());
         let mut pend = Vec::new();
         for op in ops {
-            match ops::apply_from(&mut self.state, &self.content.resources, &self.content.resource_defs, op, reason) {
+            match ops::apply_in(&mut self.state, &self.content, op, reason) {
                 Ok(p) => pend.extend(p),
                 Err(e) => {
                     if let Some(b) = backup {
@@ -1517,6 +1733,12 @@ impl World {
                     return Err(e);
                 }
             }
+        }
+        if let Err(e) = self.check_content_invariants() {
+            if let Some(b) = backup {
+                self.state = b;
+            }
+            return Err(e);
         }
         self.state.revision += 1;
         self.commit(pend, causes, corr, actor)
@@ -1910,7 +2132,7 @@ impl World {
                 None,
                 None,
             )?;
-            self.state.deferred = deferred;
+            self.state.deferred.extend(deferred);
         }
         Ok(n)
     }
@@ -1981,6 +2203,23 @@ impl World {
                 let a = self.state.accounts.get(&id).ok_or_else(|| state::unknown(&id))?;
                 items.push(Value::map([("balance", a.balance(&res).into()), ("available", a.available(&res).into())]));
             }
+            // Addendum 01 E12.1 `read_windows` and `read_pending_operations`, and a collection instance (E3.2), as
+            // the observer may read them.
+            "windows" => {
+                for w in self.read_windows(observer) {
+                    if opt("procedure").map_or(true, |p| p == s_of(&w, "procedure")) && opt("status").map_or(true, |st| st == s_of(&w, "status")) {
+                        items.push(w);
+                    }
+                }
+            }
+            "pending_operations" => {
+                for o in self.read_pending_operations(observer) {
+                    if opt("window").map_or(true, |w| w == s_of(&o, "window")) && opt("status").map_or(true, |st| st == s_of(&o, "status")) {
+                        items.push(o);
+                    }
+                }
+            }
+            "collection" => items.push(self.read_collection(&req_str(query, "id")?, observer)?),
             "relationships" => {
                 for r in self.state.relationships.values() {
                     if opt("from").map_or(true, |f| f == r.from) && opt("to").map_or(true, |t| t == r.to) && opt("relation").map_or(true, |k| k == r.kind) {
@@ -2018,6 +2257,18 @@ impl World {
                         if holder != observer.id && !observer.may_read(&format!("belief:{holder}")) {
                             continue;
                         }
+                    }
+                    // A collection instance and a pending operation are read as the observer may see them (E3.2, E8):
+                    // a concealed order or declaration never leaves through the generic record read.
+                    if coll == crate::general::COLLECTIONS {
+                        if let Some(v) = crate::general::collection_view(&self.state, &self.content, id, observer) {
+                            items.push(v);
+                        }
+                        continue;
+                    }
+                    if coll == crate::general::PENDING {
+                        items.push(crate::general::pending_view(r, observer));
+                        continue;
                     }
                     items.push(r.clone());
                 }
@@ -2203,6 +2454,9 @@ impl World {
     /// and schedule consistency.
     pub fn check_invariants(&self) -> Result<()> {
         self.state.validate_references_with_defs(&self.content.resource_defs)?;
+        // Addendum 01: collections, windows and pending operations are well formed, and the content invariants hold.
+        crate::general::check_storage(&self.state, &self.content)?;
+        self.check_content_invariants()?;
         // Lifecycle states
         for (id, ind) in self.state.recs("individuals") {
             let st = ind.get("status").and_then(Value::as_str).unwrap_or("");
@@ -2427,9 +2681,7 @@ impl World {
             decision_hook: None,
             decision_observer: Observer::unrestricted("edict:decision"),
             current_phase: 0,
-            active_rules: Vec::new(),
             decision_leases: nexus::LeaseManager::new(),
-            next_pending_seq: 1,
             rules_by_event,
             history_checkpoints,
             history_cache: std::cell::RefCell::new(None),
@@ -2447,13 +2699,36 @@ impl World {
         let mut w = World::create(cfg, content)?;
         w.attach_modules(modules)?;
         for i in log {
-            let r = w.submit_command(i).map_err(|e| NexusError::new(e.code, format!("replayed command {} rejected: {}", i.operation_id, e.message)))?;
-            if r.status == Status::Rejected {
-                return Err(NexusError::new(ErrorCode::Internal, format!("replayed command {} rejected: {}", i.operation_id, r.message)));
-            }
+            w.replay_entry(i)?;
         }
         w.advance_to(to_tick, None)?;
         Ok(w)
+    }
+
+    /// Re-executes one accepted input of a log: a command is submitted again (it is queued for its tick); a
+    /// procedure boundary ([`RESOLVE_BOUNDARY`]) runs again at its tick, after the clock reaches it, unless the
+    /// world already holds it (its starting revision is behind the world's). A rejected command, or a boundary
+    /// that does not reach the revision it reached before, aborts and names the input.
+    fn replay_entry(&mut self, i: &Intent) -> Result<()> {
+        if i.action_type == RESOLVE_BOUNDARY {
+            let before = i.parameters.get("revision_before").and_then(Value::as_int).unwrap_or(0);
+            if before < self.state.revision as i64 {
+                return Ok(());
+            }
+            self.advance_to(i.effective_tick.unwrap_or(self.state.tick), None)?;
+            if before != self.state.revision as i64 {
+                return Err(NexusError::new(ErrorCode::Internal, format!("replayed boundary {} starts at r{before}; the world is at {}", i.operation_id, self.revision())));
+            }
+            let requests = i.parameters.get("requests").and_then(Value::as_list).map(|l| l.iter().map(Intent::from_value).collect::<Result<Vec<_>>>()).transpose()?.unwrap_or_default();
+            let limit = i.parameters.get("work_limit").and_then(Value::as_int).map(|l| l as u64);
+            self.resolve_boundary(&requests, limit).map_err(|e| NexusError::new(e.code, format!("replayed boundary {} failed: {}", i.operation_id, e.message)))?;
+            return Ok(());
+        }
+        let r = self.submit_command(i).map_err(|e| NexusError::new(e.code, format!("replayed command {} rejected: {}", i.operation_id, e.message)))?;
+        if r.status == Status::Rejected {
+            return Err(NexusError::new(ErrorCode::Internal, format!("replayed command {} rejected: {}", i.operation_id, r.message)));
+        }
+        Ok(())
     }
 
     /// Reconstructs a world from a checkpoint and the accepted command log after it up to `to_tick`
@@ -2473,10 +2748,7 @@ impl World {
         let mut w = World::restore(cfg, content, checkpoint)?;
         w.attach_modules(modules)?;
         for i in log {
-            let r = w.submit_command(i).map_err(|e| NexusError::new(e.code, format!("replayed command {} rejected: {}", i.operation_id, e.message)))?;
-            if r.status == Status::Rejected {
-                return Err(NexusError::new(ErrorCode::Internal, format!("replayed command {} rejected: {}", i.operation_id, r.message)));
-            }
+            w.replay_entry(i)?;
         }
         w.advance_to(to_tick, None)?;
         Ok(w)
@@ -2570,14 +2842,14 @@ impl World {
         for (i, accepted) in self.log.iter().zip(&self.log_accepted) {
             // What the checkpoint's world had already run is in its state; what it still held queued is answered
             // from its receipt and not queued twice.
-            if *accepted >= target_tick || i.effective_tick.is_some_and(|t| t <= from_tick) {
+            // A boundary shares the tick it ran at with the end of that tick; the frontier at a tick is the state its
+            // tick left, before any boundary that followed it. Whether the checkpoint holds a boundary is read off
+            // the revision it started from (`Self::replay_entry`).
+            if *accepted >= target_tick || (i.action_type != RESOLVE_BOUNDARY && i.effective_tick.is_some_and(|t| t <= from_tick)) {
                 continue;
             }
             reconstructed.advance_to((*accepted).max(from_tick), None)?;
-            let r = reconstructed.submit_command(i).map_err(|e| NexusError::new(e.code, format!("replayed command {} rejected: {}", i.operation_id, e.message)))?;
-            if r.status == Status::Rejected {
-                return Err(NexusError::new(ErrorCode::Internal, format!("replayed command {} rejected: {}", i.operation_id, r.message)));
-            }
+            reconstructed.replay_entry(i)?;
         }
         reconstructed.advance_to(target_tick, None)?;
         Ok(reconstructed)
@@ -3026,7 +3298,7 @@ impl Provider for World {
         let check = self.admit(intent).and_then(|_| {
             let op = Op::parse(&intent.action_type, &intent.parameters)?;
             let mut scratch = self.state.clone();
-            ops::apply_with_defs(&mut scratch, &self.content.resources, &self.content.resource_defs, &op).map(|_| ())
+            ops::apply_in(&mut scratch, &self.content, &op, domain::REASON_COMMAND).map(|_| ())
         });
         Ok(match check {
             Ok(()) => ValidationResult::ok(),

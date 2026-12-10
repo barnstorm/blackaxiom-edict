@@ -1,7 +1,7 @@
-//! EDICT Addendum 01: Domain profiles, collections, incarnation identity, active rules,
-//! continuous derived state, proposed-event replacement/prevention, simultaneous effect groups,
-//! stabilization, deferred pending operations, procedural windows, decision authority fencing,
-//! and lightweight hypothetical models (E2–E12).
+//! EDICT Addendum 01: domain profiles, incarnation identity, active rule evaluation (derived values, costs and
+//! restrictions), proposed-event replacement and prevention, simultaneous effect groups, and lightweight
+//! hypothetical models (E2-E12). Collections, procedures, windows, pending operations, stabilization, content
+//! invariants and the active rule instances themselves are declarative content and state: `crate::general`.
 
 use crate::state::{bad, unknown, State};
 use nexus::{json, ErrorCode, NexusError, Observer, Result, Value};
@@ -55,69 +55,14 @@ impl DomainProfile {
 }
 
 // ============================================================================
-// E3: Collections & Incarnation Identity (ED-A008, ED-AT-03, ED-AT-04, ED-AT-05)
+// E3.3: Incarnation identity (ED-A008, ED-AT-05). Collections, which renew an incarnation on entry, are
+// `crate::general`.
 // ============================================================================
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CollectionKind {
-    Ordered,
-    Unordered,
-    Keyed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CollectionVisibility {
-    Public,
-    /// Non-owners see size only, never membership or order (E3.2, ED-AT-22).
-    SizeOnly,
-    /// Non-owners see nothing.
-    OwnerOnly,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CollectionDef {
-    pub id: String,
-    pub kind: CollectionKind,
-    pub owner: Option<String>,
-    pub visibility: CollectionVisibility,
-    pub capacity: Option<usize>,
-    pub renew_incarnation_on_move: bool,
-}
-
-/// Creates a named collection inside `State.records["collections"]`.
-pub fn create_collection(s: &mut State, def: CollectionDef) -> Result<()> {
-    if s.rec("collections", &def.id).is_some() {
-        return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("collection {} already exists", def.id)));
-    }
-    let kind_s = match def.kind {
-        CollectionKind::Ordered => "ordered",
-        CollectionKind::Unordered => "unordered",
-        CollectionKind::Keyed => "keyed",
-    };
-    let vis_s = match def.visibility {
-        CollectionVisibility::Public => "public",
-        CollectionVisibility::SizeOnly => "size_only",
-        CollectionVisibility::OwnerOnly => "owner_only",
-    };
-    s.put_new(
-        "collections",
-        &def.id,
-        "collection",
-        vec![
-            ("kind", kind_s.into()),
-            ("owner", def.owner.as_deref().map_or(Value::Null, Value::from)),
-            ("visibility", vis_s.into()),
-            ("capacity", def.capacity.map_or(Value::Null, |c| (c as i64).into())),
-            ("renew_incarnation_on_move", def.renew_incarnation_on_move.into()),
-            ("items", Value::List(vec![])),
-        ],
-    );
-    Ok(())
-}
-
-/// Returns the current incarnation number of `entity_id` (defaults to 1).
+/// Returns the current incarnation number of `entity_id` (defaults to 1). `core:collection_insert` and
+/// `core:collection_move` renew it when the collection entered says so (`crate::general`).
 pub fn incarnation_of(s: &State, entity_id: &str) -> u64 {
-    s.rec("incarnations", entity_id)
+    s.rec(crate::general::INCARNATIONS, entity_id)
         .and_then(|r| r.get("incarnation"))
         .and_then(Value::as_int)
         .unwrap_or(1) as u64
@@ -133,109 +78,6 @@ pub fn validate_incarnation(s: &State, entity_id: &str, expected: u64) -> Result
         ));
     }
     Ok(())
-}
-
-fn bump_incarnation(s: &mut State, entity_id: &str) -> u64 {
-    let next = incarnation_of(s, entity_id) + 1;
-    if s.rec("incarnations", entity_id).is_some() {
-        s.update("incarnations", entity_id, vec![("incarnation", (next as i64).into())]);
-    } else {
-        s.put_new("incarnations", entity_id, "incarnation", vec![("incarnation", (next as i64).into())]);
-    }
-    next
-}
-
-/// Inserts an item into a collection, enforcing capacity and uniqueness.
-pub fn collection_insert(s: &mut State, coll_id: &str, item_id: &str) -> Result<()> {
-    let c = s.rec("collections", coll_id).ok_or_else(|| unknown(coll_id))?.clone();
-    let mut items: Vec<String> = c
-        .get("items")
-        .and_then(Value::as_list)
-        .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    if let Some(cap) = c.get("capacity").and_then(Value::as_int) {
-        if items.len() >= cap as usize {
-            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("collection {coll_id} at capacity {cap}")));
-        }
-    }
-    if items.iter().any(|x| x == item_id) {
-        return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{item_id} already in {coll_id}")));
-    }
-    items.push(item_id.to_string());
-    if c.get("kind").and_then(Value::as_str) == Some("unordered") {
-        items.sort();
-    }
-    s.update("collections", coll_id, vec![("items", Value::List(items.into_iter().map(Value::from).collect()))]);
-    Ok(())
-}
-
-/// Atomically moves `item_id` from `from_coll` to `to_coll` (ED-AT-03).
-/// If `to_coll` has `renew_incarnation_on_move == true`, bumps the entity's incarnation counter (ED-AT-05).
-pub fn collection_move(s: &mut State, from_coll: &str, to_coll: &str, item_id: &str) -> Result<u64> {
-    let from = s.rec("collections", from_coll).ok_or_else(|| unknown(from_coll))?.clone();
-    let to = s.rec("collections", to_coll).ok_or_else(|| unknown(to_coll))?.clone();
-    let mut from_items: Vec<String> = from
-        .get("items")
-        .and_then(Value::as_list)
-        .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    let Some(pos) = from_items.iter().position(|x| x == item_id) else {
-        return Err(NexusError::new(ErrorCode::UnknownReference, format!("{item_id} not in {from_coll}")));
-    };
-    let mut to_items: Vec<String> = to
-        .get("items")
-        .and_then(Value::as_list)
-        .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    if let Some(cap) = to.get("capacity").and_then(Value::as_int) {
-        if to_items.len() >= cap as usize {
-            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("collection {to_coll} at capacity {cap}")));
-        }
-    }
-    if to_items.iter().any(|x| x == item_id) {
-        return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{item_id} already in {to_coll}")));
-    }
-    from_items.remove(pos);
-    to_items.push(item_id.to_string());
-    if to.get("kind").and_then(Value::as_str) == Some("unordered") {
-        to_items.sort();
-    }
-    s.update("collections", from_coll, vec![("items", Value::List(from_items.into_iter().map(Value::from).collect()))]);
-    s.update("collections", to_coll, vec![("items", Value::List(to_items.into_iter().map(Value::from).collect()))]);
-    let renew = to.get("renew_incarnation_on_move").and_then(Value::as_bool).unwrap_or(false);
-    let inc = if renew { bump_incarnation(s, item_id) } else { incarnation_of(s, item_id) };
-    Ok(inc)
-}
-
-/// Deterministic Fisher-Yates shuffle using a named RNG stream (E3.2, ED-AT-04).
-pub fn collection_shuffle(s: &mut State, coll_id: &str) -> Result<()> {
-    let c = s.rec("collections", coll_id).ok_or_else(|| unknown(coll_id))?.clone();
-    let mut items: Vec<String> = c
-        .get("items")
-        .and_then(Value::as_list)
-        .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    let stream_name = format!("collection:{coll_id}");
-    for i in (1..items.len()).rev() {
-        let j = s.stream(&stream_name).below((i + 1) as u64) as usize;
-        items.swap(i, j);
-    }
-    s.update("collections", coll_id, vec![("items", Value::List(items.into_iter().map(Value::from).collect()))]);
-    Ok(())
-}
-
-/// Observer-scoped collection read: conceals membership and order for unauthorized observers (E3.2, ED-AT-22).
-pub fn read_collection(s: &State, coll_id: &str, observer: &Observer) -> Result<Value> {
-    let c = s.rec("collections", coll_id).ok_or_else(|| unknown(coll_id))?;
-    let owner = c.get("owner").and_then(Value::as_str).unwrap_or("");
-    let vis = c.get("visibility").and_then(Value::as_str).unwrap_or("public");
-    let items = c.get("items").and_then(Value::as_list).map(|l| l.len()).unwrap_or(0);
-    let authorized = observer.unrestricted || vis == "public" || (!owner.is_empty() && observer.id == owner);
-    match (vis, authorized) {
-        (_, true) => Ok(c.clone()),
-        ("size_only", false) => Ok(Value::map([("id", coll_id.into()), ("size", (items as i64).into())])),
-        _ => Err(NexusError::new(ErrorCode::NotAuthorised, format!("collection {coll_id} is concealed"))),
-    }
 }
 
 // ============================================================================
@@ -499,101 +341,6 @@ pub fn apply_simultaneous_attr_writes(s: &mut State, writes: &[(String, String, 
         e.revision += 1;
     }
     Ok(())
-}
-
-// ============================================================================
-// E7: Deferred Pending Operations & Procedure Windows (ED-AT-17..ED-AT-20)
-// ============================================================================
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PendingOrder {
-    Fifo,
-    Lifo,
-    Priority,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingOp {
-    pub op_id: String,
-    pub actor: String,
-    pub op_type: String,
-    pub parameters: Value,
-    pub cost_paid: i64,
-    pub priority: i64,
-    pub seq: u64,
-    pub cancelled: bool,
-}
-
-impl PendingOp {
-    pub fn to_value(&self) -> Value {
-        Value::map([
-            ("op_id", self.op_id.as_str().into()),
-            ("actor", self.actor.as_str().into()),
-            ("op_type", self.op_type.as_str().into()),
-            ("parameters", self.parameters.clone()),
-            ("cost_paid", self.cost_paid.into()),
-            ("priority", self.priority.into()),
-            ("seq", (self.seq as i64).into()),
-            ("cancelled", self.cancelled.into()),
-        ])
-    }
-
-    pub fn from_value(v: &Value) -> Option<Self> {
-        Some(PendingOp {
-            op_id: v.get("op_id")?.as_str()?.to_string(),
-            actor: v.get("actor")?.as_str()?.to_string(),
-            op_type: v.get("op_type")?.as_str()?.to_string(),
-            parameters: v.get("parameters").cloned().unwrap_or(Value::Null),
-            cost_paid: v.get("cost_paid").and_then(Value::as_int).unwrap_or(0),
-            priority: v.get("priority").and_then(Value::as_int).unwrap_or(0),
-            seq: v.get("seq").and_then(Value::as_int).unwrap_or(0) as u64,
-            cancelled: v.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
-        })
-    }
-}
-
-/// Authoritative procedure window governing priority, permitted ops, and passes (E7.2, ED-AT-18, ED-AT-20).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProcedureWindow {
-    pub window_id: String,
-    pub phase: String,
-    pub active_actor: String,
-    pub permitted_ops: BTreeSet<String>,
-    pub passes: BTreeSet<String>,
-    pub required_passes: usize,
-    pub open: bool,
-}
-
-impl ProcedureWindow {
-    pub fn to_value(&self) -> Value {
-        Value::map([
-            ("window_id", self.window_id.as_str().into()),
-            ("phase", self.phase.as_str().into()),
-            ("active_actor", self.active_actor.as_str().into()),
-            ("permitted_ops", Value::List(self.permitted_ops.iter().map(|s| s.as_str().into()).collect())),
-            ("passes", Value::List(self.passes.iter().map(|s| s.as_str().into()).collect())),
-            ("required_passes", (self.required_passes as i64).into()),
-            ("open", self.open.into()),
-        ])
-    }
-
-    pub fn from_value(v: &Value) -> Option<Self> {
-        let list = |k: &str| -> BTreeSet<String> {
-            v.get(k)
-                .and_then(Value::as_list)
-                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                .unwrap_or_default()
-        };
-        Some(ProcedureWindow {
-            window_id: v.get("window_id")?.as_str()?.to_string(),
-            phase: v.get("phase")?.as_str()?.to_string(),
-            active_actor: v.get("active_actor")?.as_str()?.to_string(),
-            permitted_ops: list("permitted_ops"),
-            passes: list("passes"),
-            required_passes: v.get("required_passes").and_then(Value::as_int).unwrap_or(2) as usize,
-            open: v.get("open").and_then(Value::as_bool).unwrap_or(true),
-        })
-    }
 }
 
 // ============================================================================

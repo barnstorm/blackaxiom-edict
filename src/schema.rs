@@ -165,9 +165,9 @@ pub const CORE_EVENTS: &[EventSpec] = &[
 pub const EVENT_METADATA: &[(&str, &str)] =
     &[("$type", "event_type"), ("$tick", "integer"), ("$event_id", "string"), ("$actor_id", "entity"), ("$subjects", "string_list")];
 
-/// The signature of a core or society command.
+/// The signature of a core, society or general command.
 pub fn command(command: &str) -> Option<&'static CommandSpec> {
-    CORE_COMMANDS.iter().chain(SOCIETY_COMMANDS.iter()).find(|c| c.command == command)
+    CORE_COMMANDS.iter().chain(SOCIETY_COMMANDS.iter()).chain(GENERAL_COMMANDS.iter()).find(|c| c.command == command)
 }
 
 const INDIVIDUAL: &[ParamSpec] = &[req("individual", "individual")];
@@ -430,6 +430,127 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
     },
 ];
 
+/// The commands of Addendum 01's general-purpose state (`crate::general`): collection instances (E3.2), active rule
+/// instances (E4.2, ED-A010), procedure windows (E7.2) and pending operations (E7.1). Active in every profile. The
+/// definitions they name are content (`collections`, `procedures`); the instances are state.
+pub const GENERAL_COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        command: "core:create_collection",
+        summary: "Create an instance of a content collection definition, optionally with its first members (and their keys)",
+        params: &[req("id", "new_id"), req("definition", "string"), opt("owner", "entity"), opt("items", "string_list"), opt("keys", "string_list")],
+        emits: &["collection.created", "incarnation.renewed"],
+    },
+    CommandSpec {
+        command: "core:collection_insert",
+        summary: "Put a record into a collection: at a position of a sequence, under a key of a keyed collection, else in canonical order",
+        params: &[req("collection", "record"), req("item", "entity"), opt("position", "integer"), opt("key", "string")],
+        emits: &["collection.inserted", "incarnation.renewed"],
+    },
+    CommandSpec { command: "core:collection_remove", summary: "Take a record out of a collection", params: &[req("collection", "record"), req("item", "entity")], emits: &["collection.removed"] },
+    CommandSpec {
+        command: "core:collection_move",
+        summary: "Move a record from one collection to another, removing and inserting it atomically",
+        params: &[req("from", "record"), req("to", "record"), req("item", "entity"), opt("position", "integer"), opt("key", "string")],
+        emits: &["collection.removed", "collection.inserted", "incarnation.renewed"],
+    },
+    CommandSpec { command: "core:collection_swap", summary: "Swap two members of a sequence", params: &[req("collection", "record"), req("a", "entity"), req("b", "entity")], emits: &["collection.reordered"] },
+    CommandSpec { command: "core:collection_reorder", summary: "Put the members of a sequence in a named order", params: &[req("collection", "record"), req("items", "string_list")], emits: &["collection.reordered"] },
+    CommandSpec { command: "core:collection_shuffle", summary: "Shuffle a sequence with its designated random stream", params: &[req("collection", "record")], emits: &["collection.shuffled"] },
+    CommandSpec {
+        command: "core:activate_rule",
+        summary: "Activate a rule instance (derived modifier, cost modifier, restriction, replacement, prevention) bound to a source and a target",
+        params: &[
+            req("id", "new_id"),
+            req("kind", "string"),
+            opt("source", "entity"),
+            opt("target", "entity"),
+            opt("field", "string"),
+            opt("precedence", "string"),
+            opt("combine", "string"),
+            opt("value", "integer"),
+            opt("event_type", "string"),
+            opt("suppress", "bool"),
+            opt("max_applications", "integer"),
+            opt("depends_on", "string_list"),
+        ],
+        emits: &["rule.activated"],
+    },
+    CommandSpec { command: "core:deactivate_rule", summary: "Deactivate a rule instance", params: &[req("id", "record")], emits: &["rule.deactivated"] },
+    CommandSpec {
+        command: "core:open_window",
+        summary: "Open a window of a content procedure for its eligible actors, at its first step or a named one, with an optional deadline",
+        params: &[req("id", "new_id"), req("procedure", "string"), req("actors", "string_list"), opt("step", "string"), opt("deadline_tick", "integer")],
+        emits: &["window.opened"],
+    },
+    CommandSpec {
+        command: "core:submit_operation",
+        summary: "Submit an operation the window's step permits: paid now, then waiting (or concealed until revealed) as a pending operation",
+        params: &[
+            req("id", "new_id"),
+            req("window", "record"),
+            req("actor", "entity"),
+            req("operation", "action"),
+            opt("parameters", "value"),
+            opt("targets", "value"),
+            opt("account", "account"),
+            opt("owner", "entity"),
+            opt("priority", "integer"),
+            opt("continuation", "value"),
+        ],
+        emits: &["resource.consumed", "operation.accepted", "operation.declared"],
+    },
+    CommandSpec { command: "core:pass_window", summary: "Pass priority (or declare nothing) in a window", params: &[req("window", "record"), req("actor", "entity")], emits: &["window.passed"] },
+    CommandSpec {
+        command: "core:cancel_operation",
+        summary: "Cancel a pending operation; its paid cost follows its class's disposition",
+        params: &[req("operation", "record")],
+        emits: &["resource.produced", "operation.cancelled"],
+    },
+    CommandSpec {
+        command: "core:resolve_operation",
+        summary: "Name the waiting operation a window in selected order resolves next",
+        params: &[req("window", "record"), req("operation", "record")],
+        emits: &["operation.selected"],
+    },
+    CommandSpec {
+        command: "core:close_window",
+        summary: "Close a window; its open operations are cancelled with their costs' dispositions",
+        params: &[req("window", "record"), opt("reason", "string")],
+        emits: &["resource.produced", "operation.cancelled", "window.closed"],
+    },
+];
+
+/// The events of Addendum 01's general-purpose state: those its commands commit, and those a procedure boundary
+/// (`World::resolve_boundary`), a deadline or a stabilization rule commits.
+pub const GENERAL_EVENTS: &[EventSpec] = &[
+    EventSpec { event_type: "collection.created", summary: "A collection instance was created", fields: &[("id", "value"), ("definition", "value"), ("owner", "value"), ("size", "integer")] },
+    EventSpec { event_type: "collection.inserted", summary: "A record entered a collection", fields: &[("collection", "value"), ("item", "value"), ("position", "integer"), ("key", "value"), ("size", "integer")] },
+    EventSpec { event_type: "collection.removed", summary: "A record left a collection", fields: &[("collection", "value"), ("item", "value"), ("size", "integer")] },
+    EventSpec { event_type: "collection.reordered", summary: "A sequence's members were swapped or put in a named order", fields: &[("collection", "value"), ("items", "value")] },
+    EventSpec { event_type: "collection.shuffled", summary: "A sequence was shuffled with its designated stream (its order is not in the event)", fields: &[("collection", "value"), ("stream", "value"), ("size", "integer")] },
+    EventSpec { event_type: "incarnation.renewed", summary: "A record became a new incarnation on entering a collection; references to the old one no longer resolve", fields: &[("item", "value"), ("incarnation", "integer"), ("collection", "value")] },
+    EventSpec { event_type: "rule.activated", summary: "A rule instance was activated", fields: &[("id", "value"), ("definition", "value")] },
+    EventSpec { event_type: "rule.deactivated", summary: "A rule instance was deactivated", fields: &[("id", "value")] },
+    EventSpec { event_type: "window.opened", summary: "A procedure window opened", fields: &[("id", "value"), ("procedure", "value"), ("step", "value"), ("actors", "value"), ("priority", "value")] },
+    EventSpec { event_type: "window.passed", summary: "An eligible actor passed in a window", fields: &[("window", "value"), ("actor", "value"), ("passes", "integer")] },
+    EventSpec { event_type: "window.advanced", summary: "A window moved to its procedure's next step", fields: &[("window", "value"), ("step", "value")] },
+    EventSpec { event_type: "window.closed", summary: "A window closed", fields: &[("window", "value"), ("reason", "value")] },
+    EventSpec { event_type: "window.expired", summary: "A window reached its deadline", fields: &[("window", "value"), ("reason", "value")] },
+    EventSpec {
+        event_type: "operation.accepted",
+        summary: "An operation was accepted into a window, its cost paid, and waits to resolve",
+        fields: &[("id", "value"), ("window", "value"), ("actor", "value"), ("operation", "value"), ("parameters", "value"), ("cost", "value")],
+    },
+    EventSpec { event_type: "operation.declared", summary: "An actor declared an operation that stays concealed until every actor has", fields: &[("id", "value"), ("window", "value"), ("actor", "value")] },
+    EventSpec { event_type: "operation.revealed", summary: "A concealed declaration was revealed and waits to resolve", fields: &[("id", "value"), ("window", "value"), ("actor", "value"), ("operation", "value"), ("parameters", "value")] },
+    EventSpec { event_type: "operation.selected", summary: "The operation a window resolves next was named", fields: &[("id", "value"), ("window", "value")] },
+    EventSpec { event_type: "operation.cancelled", summary: "A pending operation was cancelled", fields: &[("id", "value"), ("window", "value"), ("refunded", "bool")] },
+    EventSpec { event_type: "operation.expired", summary: "A pending operation expired with its window", fields: &[("id", "value"), ("window", "value"), ("refunded", "bool")] },
+    EventSpec { event_type: "operation.completed", summary: "A pending operation resolved; the events its operation committed", fields: &[("id", "value"), ("window", "value"), ("events", "value")] },
+    EventSpec { event_type: "operation.failed", summary: "A pending operation could not resolve, and why", fields: &[("id", "value"), ("window", "value"), ("code", "value"), ("message", "value")] },
+    EventSpec { event_type: "stabilization.applied", summary: "A stabilization rule applied to an entity in a round of a boundary", fields: &[("rule", "value"), ("entity", "value"), ("round", "integer")] },
+];
+
 /// How a parameter holds the names it gives: one name, a list of names, the keys of an object, or one field of
 /// each object in a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,7 +660,7 @@ pub const SOCIETY_EVENTS: &[EventSpec] = &[
 ];
 
 pub fn event(event_type: &str) -> Option<&'static EventSpec> {
-    CORE_EVENTS.iter().chain(SOCIETY_EVENTS.iter()).find(|e| e.event_type == event_type)
+    CORE_EVENTS.iter().chain(SOCIETY_EVENTS.iter()).chain(GENERAL_EVENTS.iter()).find(|e| e.event_type == event_type)
 }
 
 /// The whole catalog as a value: core command and event signatures, expression operators, the commands
@@ -548,6 +669,7 @@ pub fn catalog() -> Value {
     let strs = |l: &[&str]| Value::List(l.iter().map(|s| Value::from(*s)).collect());
     let commands = CORE_COMMANDS
         .iter()
+        .chain(GENERAL_COMMANDS.iter())
         .map(|c| {
             Value::map([
                 ("command", c.command.into()),
@@ -568,6 +690,7 @@ pub fn catalog() -> Value {
     let fields = |f: &[(&str, &str)]| Value::List(f.iter().map(|(n, k)| Value::map([("name", (*n).into()), ("kind", (*k).into())])).collect());
     let events = CORE_EVENTS
         .iter()
+        .chain(GENERAL_EVENTS.iter())
         .map(|e| Value::map([("type", e.event_type.into()), ("summary", e.summary.into()), ("fields", fields(e.fields))]))
         .collect();
     let society: Vec<&str> = COMMAND_TYPES.iter().copied().filter(|c| crate::domain::is_command(c)).collect();

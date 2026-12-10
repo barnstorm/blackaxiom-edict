@@ -25,7 +25,39 @@ Facts follow spec 13.1: `core:define_fact` gives a predicate its cardinality (`o
 - **Extension Modules (§5.1, §24.2)**: Executable modules (`edict::module`), dependency-ordered loader rejecting missing dependencies, cycles, and duplicates; manifest-restricted effects; module state persisted in checkpoints (`module_state`).
 - **Projections, Reports, Invariants & CLI (§21, §25, §27–29)**: Revision-bound paginated queries (`query_paged`, `StaleCursor`), observer-scoped projections (`entity_status`, `institution_structure`, `local_resources`, `commitments`, `active_goals`, `scheduled_work`, `pending_tasks`, `changes_since`), read-only reports (`generate_reports`), non-authoritative decision traces (`DecisionTrace`), full invariant verification (`check_invariants`), headless `edict` CLI (`validate|scenario|batch|inspect|history|compare|invariants|reports|bench`), and the `exchange_network` reference scenario.
 
-- **Addendum 01 (`edict::ext`, `edict::abi`, `include/edict_sdk.h`)**: Domain profiles (`Minimal`, `PersistentSociety`, `SpatialGameplay`, `StrategicSimulation`, `AbstractRules`), ordered/unordered/keyed collections with observer-scoped visibility and deterministic shuffle, incarnation identity renewal, active rules & continuous derived state with cycle rejection, proposed-event replacement/prevention lineage, simultaneous write conflict detection, mandatory stabilization loops, deferred pending operations (`FIFO`/`LIFO`/`Priority`), procedure windows advancing revisions within a tick, decision authority epoch fencing, reversible `LightweightModel`, and the `edict_*` C ABI.
+- **Addendum 01 (`edict::ext`, `edict::general`, `edict::abi`, `include/edict_sdk.h`)**: Domain profiles (`Minimal`, `PersistentSociety`, `SpatialGameplay`, `StrategicSimulation`, `AbstractRules`); incarnation identity; active rule evaluation (derived values, cost modifiers and restrictions with cycle rejection), proposed-event replacement/prevention lineage, simultaneous write conflict detection, decision authority epoch fencing, reversible `LightweightModel`, and the `edict_*` C ABI. See "General-purpose state" below for collections, procedures, pending operations, stabilization and content invariants.
+
+## General-purpose state (Addendum 01 E3.2, E4.2, E6, E7)
+
+Declarative content in four optional sections of the content manifest, so a package carries them and a world loads
+them without SCRIBE (`tests/general.rs` loads a package written as JSON):
+
+- `collections`: collection definitions (E3.2): `kind` (`set`, `sequence`, `multiset` with a `capacity`, `keyed`),
+  `members` (entity types), `capacity`, `exclusive`, `visibility` (the observer policy that reads an instance in full),
+  `others` (`none`, `size` or `members` in canonical order), `mutations`, `renew_incarnation` (E3.3) and the `stream`
+  a shuffle draws from.
+- `procedures`: procedure definitions (E7.2): ordered `steps`, each with the `operations` it permits (a content action
+  or a command, its `cost`, `on_cancel` `keep` or `refund`, a `resume_condition`), `selection` (`sequential` priority
+  with passes, or `simultaneous` concealed declarations), `order` (`lifo`, `fifo`, `priority`, `selected`),
+  `reset_passes_on_submit`, `work_limit` and `deadline_ticks`.
+- `stabilization`: rules (ED-A015) with a `boundary` (`tick`, `procedure`, `both`), a `group`, an `entity_type` and a
+  `condition` evaluated for each active entity of it (bound as the event field `entity`), `effects` (rule effect
+  templates) and `max_iterations`; a rule that has not settled within it aborts the unit (`on_limit` `abort`).
+- `invariants`: conditions (optionally per entity of a type) that hold at every commitment boundary: a transaction
+  that would break one is refused, and a tick or a boundary that ends with one broken is rolled back.
+
+What exists is state changed only through the transaction manager by the commands of `schema::GENERAL_COMMANDS`
+(`core:create_collection`, `core:collection_insert`/`_remove`/`_move`/`_swap`/`_reorder`/`_shuffle`,
+`core:activate_rule`/`core:deactivate_rule`, `core:open_window`, `core:submit_operation`, `core:pass_window`,
+`core:cancel_operation`, `core:resolve_operation`, `core:close_window`), active in every profile, hashed,
+checkpointed and replayed with the rest. `World::resolve_boundary(requests, work_limit)` is a procedure boundary
+(ED-A017): the clock does not move, the revision does; the requests apply at once, every open window settles
+(reveal, resolve in order with revalidation, advance a step, close), stabilization and reactions run, the invariants
+are checked, and the whole is one atomic unit logged as one accepted input (`core:resolve_boundary`) that replay
+reproduces. Reads are observer-scoped: `read_collection`, `read_windows`, `read_pending_operations` and the
+`collection`, `windows`, `pending_operations` and `records` queries never show a concealed order or declaration.
+The expression form `{"derived": {"entity": e, "field": "f"}}` reads an attribute with the active rule instances
+applied (E4.3).
 
 ## Hypothetical execution (Addendum 01 E10)
 

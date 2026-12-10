@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Typed expression. No source text is ever evaluated.
 ///
 /// JSON forms: scalars and lists are literals; `{"lit": v}`; `{"event_field": "a.b"}`;
-/// `{"attr": {"entity": e, "key": "k"}}`; `{"balance": {"account": e, "resource": "r"}}`;
+/// `{"attr": {"entity": e, "key": "k"}}`; `{"derived": {"entity": e, "field": "f"}}` (the attribute with the active
+/// rule instances applied, Addendum 01 E4.3); `{"balance": {"account": e, "resource": "r"}}`;
 /// `{"rand": {"stream": "s", "bound": 10}}`; `{"map": {"k": e}}`;
 /// `{"op": "lt", "args": [e, ...]}`.
 /// `event_field` reads payload keys (a dotted path; a numeric segment indexes a list); event metadata uses `$type`, `$tick`, `$event_id`, `$actor_id`, `$subjects`.
@@ -29,6 +30,9 @@ pub enum Expr {
     Lit(Value),
     EventField(Vec<String>),
     Attr(Box<Expr>, String),
+    /// `{"derived": {"entity": .., "field": ..}}`: an integer attribute of an entity with the active rule instances
+    /// that modify it applied in precedence order (Addendum 01 E4.3). The base attribute is not changed.
+    Derived(Box<Expr>, String),
     Balance(Box<Expr>, String),
     Rand(String, i64),
     MapOf(BTreeMap<String, Expr>),
@@ -136,6 +140,7 @@ impl Expr {
                 Ok(Expr::EventField(p.split('.').map(str::to_string).collect()))
             }
             "attr" => Ok(Expr::Attr(Box::new(Expr::parse(x.get("entity").ok_or_else(|| bad("attr.entity"))?)?), req_str(x, "key")?)),
+            "derived" => Ok(Expr::Derived(Box::new(Expr::parse(x.get("entity").ok_or_else(|| bad("derived.entity"))?)?), req_str(x, "field")?)),
             "balance" => Ok(Expr::Balance(
                 Box::new(Expr::parse(x.get("account").ok_or_else(|| bad("balance.account"))?)?),
                 req_str(x, "resource")?,
@@ -189,7 +194,7 @@ impl Expr {
         match self {
             Expr::Lit(_) => false,
             Expr::Rand(..) | Expr::EventField(_) => true,
-            Expr::Attr(e, _) | Expr::Balance(e, _) | Expr::Record { id: e, .. } => e.depends_on_event(),
+            Expr::Attr(e, _) | Expr::Derived(e, _) | Expr::Balance(e, _) | Expr::Record { id: e, .. } => e.depends_on_event(),
             Expr::MapOf(m) => m.values().any(Expr::depends_on_event),
             Expr::Call(_, args) => args.iter().any(Expr::depends_on_event),
             Expr::Dimension { from, to, .. } | Expr::Belief { holder: from, fact: to } => from.depends_on_event() || to.depends_on_event(),
@@ -204,7 +209,7 @@ impl Expr {
             Expr::Lit(_) => false,
             Expr::Rand(..) => true,
             Expr::EventField(p) => p[0] == "$tick" || p[0] == "tick",
-            Expr::Attr(e, _) | Expr::Balance(e, _) | Expr::Record { id: e, .. } => e.depends_on_tick(),
+            Expr::Attr(e, _) | Expr::Derived(e, _) | Expr::Balance(e, _) | Expr::Record { id: e, .. } => e.depends_on_tick(),
             Expr::MapOf(m) => m.values().any(Expr::depends_on_tick),
             Expr::Call(_, args) => args.iter().any(Expr::depends_on_tick),
             Expr::Dimension { from, to, .. } | Expr::Belief { holder: from, fact: to } => from.depends_on_tick() || to.depends_on_tick(),
@@ -239,6 +244,12 @@ impl Expr {
                 let id = string(e.eval(st, ev)?)?;
                 let ent = st.entities.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
                 Ok(ent.attrs.get(key).cloned().unwrap_or(Value::Unknown))
+            }
+            Expr::Derived(e, field) => {
+                let id = string(e.eval(st, ev)?)?;
+                let ent = st.entities.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
+                let Some(base) = ent.attrs.get(field).and_then(Value::as_int) else { return Ok(Value::Unknown) };
+                Ok(Value::Int(crate::ext::compute_derived(st, &id, field, base, &crate::general::active_rules(st))))
             }
             Expr::Balance(e, res) => {
                 let id = string(e.eval(st, ev)?)?;
@@ -765,6 +776,14 @@ pub struct Content {
     pub witnessed_events: BTreeSet<String>,
     /// Report templates: how a committed event reads as news (spec 25 structured reports).
     pub reports: Vec<ReportDef>,
+    /// Addendum 01 E3.2: what collections may exist, what they hold and how they may change (`crate::general`).
+    pub collection_defs: Vec<crate::general::CollectionDefinition>,
+    /// Addendum 01 E7.1-E7.2: procedures, their steps and the operations each step permits.
+    pub procedures: Vec<crate::general::ProcedureDefinition>,
+    /// Addendum 01 E6, ED-A015: stabilization rules, in (group, id) order.
+    pub stabilization: Vec<crate::general::StabilizationRule>,
+    /// Addendum 01 E6: conditions that hold at every commitment boundary.
+    pub invariants: Vec<crate::general::InvariantDef>,
 }
 
 /// A report template. An event of `event_type` whose payload matches `where_fields` yields a report with the
@@ -861,6 +880,51 @@ impl Content {
         Ok(())
     }
 
+    /// Validates and registers a collection definition (Addendum 01 E3.2).
+    pub fn add_collection_def(&mut self, def: &Value) -> Result<()> {
+        let d = crate::general::CollectionDefinition::parse(def)?;
+        if self.collection_defs.iter().any(|x| x.id == d.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate collection definition {}", d.id)));
+        }
+        self.collection_defs.push(d);
+        self.collection_defs.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(())
+    }
+
+    /// Validates and registers a procedure definition (Addendum 01 E7.2). What its steps permit is checked against
+    /// the actions, commands and resources by [`crate::general::validate`] when the content is loaded whole.
+    pub fn add_procedure(&mut self, def: &Value) -> Result<()> {
+        let d = crate::general::ProcedureDefinition::parse(def)?;
+        if self.procedures.iter().any(|x| x.id == d.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate procedure {}", d.id)));
+        }
+        self.procedures.push(d);
+        self.procedures.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(())
+    }
+
+    /// Validates and registers a stabilization rule (Addendum 01 E6, ED-A015).
+    pub fn add_stabilization(&mut self, def: &Value) -> Result<()> {
+        let r = crate::general::StabilizationRule::parse(def)?;
+        if self.stabilization.iter().any(|x| x.id == r.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate stabilization rule {}", r.id)));
+        }
+        self.stabilization.push(r);
+        self.stabilization.sort_by(|a, b| (a.group, &a.id).cmp(&(b.group, &b.id)));
+        Ok(())
+    }
+
+    /// Validates and registers a content invariant (Addendum 01 E6).
+    pub fn add_invariant(&mut self, def: &Value) -> Result<()> {
+        let i = crate::general::InvariantDef::parse(def)?;
+        if self.invariants.iter().any(|x| x.id == i.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate invariant {}", i.id)));
+        }
+        self.invariants.push(i);
+        self.invariants.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(())
+    }
+
     /// Validates and registers a rule definition. Rejects duplicates and unknown effect types.
     pub fn add_rule(&mut self, def: &Value) -> Result<()> {
         let r = Rule::parse(def)?;
@@ -877,7 +941,7 @@ impl Content {
     pub fn from_manifest(v: &Value) -> Result<Content> {
         let m = v.as_map().ok_or_else(|| bad("content must be an object"))?;
         for k in m.keys() {
-            if !matches!(k.as_str(), "resources" | "resource_defs" | "rules" | "actions" | "projections" | "conditions" | "intent_order" | "witnessed_events" | "reports") {
+            if !matches!(k.as_str(), "resources" | "resource_defs" | "rules" | "actions" | "projections" | "conditions" | "intent_order" | "witnessed_events" | "reports" | "collections" | "procedures" | "stabilization" | "invariants") {
                 return Err(bad(&format!("unknown content section {k:?}")));
             }
         }
@@ -917,6 +981,20 @@ impl Content {
         for t in list("witnessed_events")? {
             c.witnessed_events.insert(t.as_str().filter(|t| !t.is_empty()).ok_or_else(|| bad("witnessed_events must hold event type names"))?.to_string());
         }
+        // Addendum 01's declarative sections: each is optional, and content without them loads as before.
+        for d in list("collections")? {
+            c.add_collection_def(d)?;
+        }
+        for d in list("procedures")? {
+            c.add_procedure(d)?;
+        }
+        for d in list("stabilization")? {
+            c.add_stabilization(d)?;
+        }
+        for d in list("invariants")? {
+            c.add_invariant(d)?;
+        }
+        crate::general::validate(&c)?;
         Ok(c)
     }
 
@@ -949,6 +1027,20 @@ impl Content {
         }
         if !self.witnessed_events.is_empty() {
             m.insert("witnessed_events".to_string(), Value::List(self.witnessed_events.iter().map(|t| t.as_str().into()).collect()));
+        }
+        // Left out when empty, so content written before the sections existed keeps its hash.
+        let raws = |l: Vec<&Value>| Value::List(l.into_iter().cloned().collect());
+        if !self.collection_defs.is_empty() {
+            m.insert("collections".to_string(), raws(self.collection_defs.iter().map(|d| &d.raw).collect()));
+        }
+        if !self.procedures.is_empty() {
+            m.insert("procedures".to_string(), raws(self.procedures.iter().map(|d| &d.raw).collect()));
+        }
+        if !self.stabilization.is_empty() {
+            m.insert("stabilization".to_string(), raws(self.stabilization.iter().map(|d| &d.raw).collect()));
+        }
+        if !self.invariants.is_empty() {
+            m.insert("invariants".to_string(), raws(self.invariants.iter().map(|d| &d.raw).collect()));
         }
         Value::Map(m)
     }

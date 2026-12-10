@@ -5,8 +5,8 @@
 use edict::abi::*;
 use edict::ext::apply_simultaneous_attr_writes;
 use edict::*;
-use nexus::{json, ErrorCode, Intent, Observer, Status, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use nexus::{json, ErrorCode, Intent, Status, Value};
+use std::collections::BTreeMap;
 
 fn s(x: &str) -> Value {
     x.into()
@@ -46,72 +46,20 @@ fn ed_at01_at02_minimal_profile_and_inactive_module_rejection() {
     w.check_invariants().unwrap();
 }
 
-/// ED-AT-03, ED-AT-04, ED-AT-05, ED-AT-22: Atomic exclusive collection move, deterministic shuffle & restore,
-/// incarnation renewal invalidating retired references, and observer-scoped hidden collection visibility.
-#[test]
-fn ed_at03_at04_at05_at22_collections_shuffle_incarnations_and_visibility() {
-    let mut cfg = WorldConfig::new("cards", 77);
-    cfg.profile = DomainProfile::AbstractRules;
-    let mut w = World::create(cfg.clone(), Content::new()).unwrap();
-
-    w.create_collection(CollectionDef {
-        id: "zone:deck".into(),
-        kind: CollectionKind::Ordered,
-        owner: Some("player:1".into()),
-        visibility: CollectionVisibility::SizeOnly,
-        capacity: None,
-        renew_incarnation_on_move: false,
-    })
-    .unwrap();
-    w.create_collection(CollectionDef {
-        id: "zone:board".into(),
-        kind: CollectionKind::Unordered,
-        owner: None,
-        visibility: CollectionVisibility::Public,
-        capacity: Some(10),
-        renew_incarnation_on_move: false,
-    })
-    .unwrap();
-    w.create_collection(CollectionDef {
-        id: "zone:discard".into(),
-        kind: CollectionKind::Ordered,
-        owner: None,
-        visibility: CollectionVisibility::Public,
-        capacity: None,
-        renew_incarnation_on_move: true,
-    })
-    .unwrap();
-
-    for c in ["card:1", "card:2", "card:3", "card:4"] {
-        w.collection_insert("zone:deck", c).unwrap();
-    }
-
-    // ED-AT-22: Unauthorized observer sees size only, NOT membership or order
-    let opp_view = w.read_collection("zone:deck", &Observer::scoped("player:2", &[])).unwrap();
-    assert_eq!(opp_view.get("size"), Some(&Value::Int(4)));
-    assert!(opp_view.get("items").is_none());
-    let owner_view = w.read_collection("zone:deck", &Observer::scoped("player:1", &[])).unwrap();
-    assert!(owner_view.get("items").is_some());
-
-    // ED-AT-04: Deterministic shuffle survives save/restore and matches identical seed
-    w.collection_shuffle("zone:deck").unwrap();
-    let order1 = w.read_collection("zone:deck", &Observer::unrestricted("h")).unwrap().get("items").cloned().unwrap();
-    let cp = w.export_checkpoint();
-    let restored = World::restore(cfg, Content::new(), &cp).unwrap();
-    let order_restored = restored.read_collection("zone:deck", &Observer::unrestricted("h")).unwrap().get("items").cloned().unwrap();
-    assert_eq!(order1, order_restored);
-
-    // ED-AT-03 & ED-AT-05: Atomic move to board, then to discard renews incarnation & invalidates old ref
-    let inc1 = w.incarnation_of("card:1");
-    assert_eq!(inc1, 1);
-    w.collection_move("zone:deck", "zone:board", "card:1").unwrap();
-    assert!(w.validate_incarnation("card:1", 1).is_ok());
-
-    let inc2 = w.collection_move("zone:board", "zone:discard", "card:1").unwrap();
-    assert_eq!(inc2, 2);
-    assert_eq!(w.validate_incarnation("card:1", 1).unwrap_err().code, ErrorCode::InvalidTransition);
-    assert!(w.validate_incarnation("card:1", 2).is_ok());
+/// Activates a rule instance through the transaction manager (`core:activate_rule`, ED-A010) at the next tick and
+/// returns its receipt.
+fn activate(w: &mut World, id: &str, fields: &[(&str, Value)]) -> nexus::Receipt {
+    let mut p: BTreeMap<String, Value> = fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+    p.insert("id".into(), s(id));
+    let op = format!("activate:{id}");
+    w.submit_command(&cmd(&op, "core:activate_rule", Value::Map(p))).unwrap();
+    w.step().unwrap();
+    w.command_status(&op).unwrap()
 }
+
+// Collections, incarnations and their visibility (ED-AT-03, ED-AT-04, ED-AT-05, ED-AT-22) and procedures,
+// pending operations and stabilization (ED-AT-14 to ED-AT-20, ED-AT-30) are declarative content loaded from a
+// package: `tests/general.rs`.
 
 /// E14.2 Infrastructure Network + ED-AT-06, ED-AT-07, ED-AT-08, ED-AT-09:
 /// Active rule source activation/deactivation without cumulative drift, precedence ordering,
@@ -128,36 +76,16 @@ fn e14_2_infrastructure_network_and_active_rules() {
     w.step().unwrap();
 
     // Additive bonus (+2) + Multiplicative bonus (x1.5 = 1500) -> (4 + 2) * 1.5 = 9 (ED-AT-07)
-    w.add_active_rule(ActiveRule {
-        id: "rule:gen_add".into(),
-        kind: ActiveRuleKind::DerivedModifier,
-        source_entity: Some("gen:1".into()),
-        target_entity: Some("shop:1".into()),
-        field: "production_rate".into(),
-        precedence: PrecedenceGroup::Additive,
-        combine: CombineOp::Add,
-        value: 2,
-        event_type: None,
-        suppress: false,
-        max_applications_per_proposal: 1,
-        depends_on: vec!["base_rate".into()],
-    })
-    .unwrap();
-    w.add_active_rule(ActiveRule {
-        id: "rule:gen_mul".into(),
-        kind: ActiveRuleKind::DerivedModifier,
-        source_entity: Some("gen:1".into()),
-        target_entity: Some("shop:1".into()),
-        field: "production_rate".into(),
-        precedence: PrecedenceGroup::Multiplicative,
-        combine: CombineOp::Multiply,
-        value: 1500,
-        event_type: None,
-        suppress: false,
-        max_applications_per_proposal: 1,
-        depends_on: vec!["base_rate".into()],
-    })
-    .unwrap();
+    let deps = Value::List(vec![s("base_rate")]);
+    let r = activate(&mut w, "rule:gen_add", &[("kind", s("derived_modifier")), ("source", s("gen:1")), ("target", s("shop:1")), ("field", s("production_rate")), ("precedence", s("additive")), ("combine", s("add")), ("value", 2.into()), ("depends_on", deps.clone())]);
+    assert_eq!(r.status, Status::Completed, "{}", r.message);
+    let r = activate(&mut w, "rule:gen_mul", &[("kind", s("derived_modifier")), ("source", s("gen:1")), ("target", s("shop:1")), ("field", s("production_rate")), ("precedence", s("multiplicative")), ("combine", s("multiply")), ("value", 1500.into()), ("depends_on", deps)]);
+    assert_eq!(r.status, Status::Completed, "{}", r.message);
+    assert_eq!(w.active_rules().len(), 2);
+    // The instances are state: hashed, checkpointed and restored with everything else (E12.3).
+    let restored = World::restore(w.config().clone(), Content::new(), &w.export_checkpoint()).unwrap();
+    assert_eq!(restored.active_rules(), w.active_rules());
+    assert_eq!(restored.compute_derived("shop:1", "production_rate", 4), 9);
     assert_eq!(w.compute_derived("shop:1", "production_rate", 4), 9);
 
     // Deactivate generator -> derived bonus disappears cleanly without drift (ED-AT-06)
@@ -171,193 +99,60 @@ fn e14_2_infrastructure_network_and_active_rules() {
     assert_eq!(w.compute_derived("shop:1", "production_rate", 4), 9);
 
     // ED-AT-08: Cyclic derived dependency rejected
-    let cyc_res = w.add_active_rule(ActiveRule {
-        id: "rule:cyc".into(),
-        kind: ActiveRuleKind::DerivedModifier,
-        source_entity: None,
-        target_entity: None,
-        field: "base_rate".into(),
-        precedence: PrecedenceGroup::Additive,
-        combine: CombineOp::Add,
-        value: 1,
-        event_type: None,
-        suppress: false,
-        max_applications_per_proposal: 1,
-        depends_on: vec!["production_rate".into()],
-    });
-    assert_eq!(cyc_res.unwrap_err().code, ErrorCode::InvalidSchema);
+    let cyc = activate(&mut w, "rule:cyc", &[("kind", s("derived_modifier")), ("field", s("base_rate")), ("value", 1.into()), ("depends_on", Value::List(vec![s("production_rate")]))]);
+    assert_eq!((cyc.status, cyc.code), (Status::Failed, Some(ErrorCode::InvalidSchema)));
+    assert_eq!(w.active_rules().len(), 2, "a refused activation adds no instance");
 
     // ED-AT-09: Cost modifier & restriction rules
-    w.add_active_rule(ActiveRule {
-        id: "rule:discount".into(),
-        kind: ActiveRuleKind::CostModifier,
-        source_entity: Some("gen:1".into()),
-        target_entity: None,
-        field: "cost".into(),
-        precedence: PrecedenceGroup::Additive,
-        combine: CombineOp::Add,
-        value: -2,
-        event_type: Some("op:craft".into()),
-        suppress: false,
-        max_applications_per_proposal: 1,
-        depends_on: vec![],
-    })
-    .unwrap();
+    activate(&mut w, "rule:discount", &[("kind", s("cost_modifier")), ("source", s("gen:1")), ("field", s("cost")), ("value", (-2).into()), ("event_type", s("op:craft"))]);
     assert_eq!(w.evaluate_cost("op:craft", Some("shop:1"), 5).unwrap(), 3);
-    w.add_active_rule(ActiveRule {
-        id: "rule:forbid".into(),
-        kind: ActiveRuleKind::Restriction,
-        source_entity: Some("gen:1".into()),
-        target_entity: Some("shop:1".into()),
-        field: "".into(),
-        precedence: PrecedenceGroup::Override,
-        combine: CombineOp::Set,
-        value: 0,
-        event_type: Some("op:banned".into()),
-        suppress: true,
-        max_applications_per_proposal: 1,
-        depends_on: vec![],
-    })
-    .unwrap();
+    activate(&mut w, "rule:forbid", &[("kind", s("restriction")), ("source", s("gen:1")), ("target", s("shop:1")), ("precedence", s("override")), ("combine", s("set")), ("event_type", s("op:banned")), ("suppress", true.into())]);
     assert_eq!(w.evaluate_cost("op:banned", Some("shop:1"), 1).unwrap_err().code, ErrorCode::PreconditionFailed);
+    // Deactivated through the transaction manager, the restriction no longer applies.
+    w.submit_command(&cmd("off", "core:deactivate_rule", Value::map([("id", s("rule:forbid"))]))).unwrap();
+    w.step().unwrap();
+    assert_eq!(w.evaluate_cost("op:banned", Some("shop:1"), 1).unwrap(), 1);
+    assert!(w.events().iter().any(|e| e.event_type == "rule.deactivated" && e.correlation_id.as_deref() == Some("off")));
 }
 
-/// E14.3 Abstract Card Game + ED-AT-10, ED-AT-11, ED-AT-13, ED-AT-14, ED-AT-15, ED-AT-17, ED-AT-18, ED-AT-19, ED-AT-20, ED-AT-30:
-/// Priority window, LIFO stack response cancelling damage, replacement/prevention lineage,
-/// stabilization removal at endurance <= 0, simultaneous write conflict detection and checkpoint mid-stack.
-/// (The lightweight model and hidden-state sampling, ED-AT-27 and ED-AT-28, are `tests/hypothetical.rs`.)
+/// ED-AT-10, ED-AT-11, ED-AT-13: replacement and prevention rule instances transform a proposed event within their
+/// application limits and suppress it when nothing is left; simultaneous writes to one field conflict. (The window,
+/// stack and stabilization parts of the E14.3 sequence are `tests/general.rs`.)
 #[test]
-fn e14_3_abstract_card_game_procedures_replacement_stabilization_and_model() {
+fn ed_at10_at11_at13_replacement_prevention_and_simultaneous_writes() {
     let mut cfg = WorldConfig::new("card_match", 11);
     cfg.profile = DomainProfile::AbstractRules;
-    let mut w = World::create(cfg.clone(), Content::new()).unwrap();
-
-    // Create creature entity with endurance = 3
+    let mut w = World::create(cfg, Content::new()).unwrap();
     w.submit_command(&cmd("c1", "core:create_entity", Value::map([("id", s("unit:1")), ("type", s("creature")), ("attrs", Value::map([("endurance", 3.into())]))]))).unwrap();
     w.step().unwrap();
-    let tick_at_start = w.tick();
-    let rev_start = w.state().revision;
-
-    // 1. Open priority window for player:1 (ED-AT-18, ED-AT-20)
-    w.open_window(ProcedureWindow {
-        window_id: "win:main".into(),
-        phase: "main".into(),
-        active_actor: "player:1".into(),
-        permitted_ops: BTreeSet::from(["op:damage".into(), "op:counter".into()]),
-        passes: BTreeSet::new(),
-        required_passes: 2,
-        open: true,
-    })
-    .unwrap();
-
-    // ED-AT-18: Ineligible actor (player:2) rejected without advancing window
-    assert_eq!(
-        w.submit_window_op("win:main", "player:2", "op:bad", "op:damage", Value::Null, 2, 0).unwrap_err().code,
-        ErrorCode::NotAuthorised
-    );
-
-    // 2. Player 1 puts damage op on stack, then counters it (LIFO stack; ED-AT-17)
-    let p1 = w.submit_window_op("win:main", "player:1", "op:dmg1", "op:damage", Value::map([("target", s("unit:1")), ("amount", 3.into())]), 2, 0).unwrap();
-    assert_eq!(p1.cost_paid, 2);
-    w.submit_window_op("win:main", "player:1", "op:cnt1", "op:counter", Value::map([("target_op", s("op:dmg1"))]), 1, 0).unwrap();
-
-    // ED-AT-20: Multiple procedure boundaries share the same logical tick while revisions increase!
-    assert_eq!(w.tick(), tick_at_start);
-    assert!(w.state().revision > rev_start);
-
-    // ED-AT-19 & ED-AT-30: Save with pending stack, restore, and resolve LIFO
-    let cp = w.export_checkpoint();
-    let mut restored = World::restore(cfg, Content::new(), &cp).unwrap();
-    assert_eq!(restored.read_pending_operations().len(), 2);
-
-    let top = restored.resolve_boundary(PendingOrder::Lifo).unwrap().unwrap();
-    assert_eq!(top.op_id, "op:cnt1");
-    restored.cancel_pending_op("op:dmg1").unwrap();
-    let second = restored.resolve_boundary(PendingOrder::Lifo).unwrap().unwrap();
-    assert!(second.cancelled);
-    assert_eq!(second.cost_paid, 2); // legally paid cost not automatically refunded
-
-    // 3. Replacement & prevention lineage (ED-AT-10, ED-AT-11)
-    restored
-        .add_active_rule(ActiveRule {
-            id: "rule:double_dmg".into(),
-            kind: ActiveRuleKind::Replacement,
-            source_entity: None,
-            target_entity: Some("unit:1".into()),
-            field: "".into(),
-            precedence: PrecedenceGroup::Multiplicative,
-            combine: CombineOp::Multiply,
-            value: 2000, // 2x
-            event_type: Some("damage".into()),
-            suppress: false,
-            max_applications_per_proposal: 1,
-            depends_on: vec![],
-        })
-        .unwrap();
-    restored
-        .add_active_rule(ActiveRule {
-            id: "rule:shield_2".into(),
-            kind: ActiveRuleKind::Prevention,
-            source_entity: None,
-            target_entity: Some("unit:1".into()),
-            field: "".into(),
-            precedence: PrecedenceGroup::Override,
-            combine: CombineOp::Add,
-            value: 2,
-            event_type: Some("damage".into()),
-            suppress: false,
-            max_applications_per_proposal: 1,
-            depends_on: vec![],
-        })
-        .unwrap();
-    // 2 damage -> doubled to 4 -> 2 prevented -> 2 net
-    let resolved = restored.resolve_proposed(ProposedEvent {
-        proposal_id: "prop:1".into(),
+    activate(&mut w, "rule:double_dmg", &[("kind", s("replacement")), ("target", s("unit:1")), ("precedence", s("multiplicative")), ("combine", s("multiply")), ("value", 2000.into()), ("event_type", s("damage"))]);
+    activate(&mut w, "rule:shield_2", &[("kind", s("prevention")), ("target", s("unit:1")), ("precedence", s("override")), ("value", 2.into()), ("event_type", s("damage"))]);
+    let proposal = |id: &str, amount: i64| ProposedEvent {
+        proposal_id: id.into(),
         event_type: "damage".into(),
         target: "unit:1".into(),
-        amount: 2,
+        amount,
         suppressed: false,
         applied_counts: BTreeMap::new(),
         lineage: vec![],
-    });
+    };
+    // 2 damage -> doubled to 4 -> 2 prevented -> 2 net
+    let resolved = w.resolve_proposed(proposal("prop:1", 2));
     assert_eq!(resolved.amount, 2);
     assert!(!resolved.suppressed);
     assert_eq!(resolved.lineage, vec!["rule:double_dmg", "rule:shield_2"]);
-
+    // Each rule applies once to one lineage: resolving the result again does not double it again.
+    let again = w.resolve_proposed(resolved.clone());
+    assert_eq!(again.lineage, resolved.lineage);
     // 1 damage -> doubled to 2 -> 2 prevented -> 0 net & suppressed (ED-AT-11)
-    let suppressed = restored.resolve_proposed(ProposedEvent {
-        proposal_id: "prop:2".into(),
-        event_type: "damage".into(),
-        target: "unit:1".into(),
-        amount: 1,
-        suppressed: false,
-        applied_counts: BTreeMap::new(),
-        lineage: vec![],
-    });
-    assert!(suppressed.suppressed);
+    assert!(w.resolve_proposed(proposal("prop:2", 1)).suppressed);
 
-    // 4. ED-AT-13: Simultaneous writes detect conflicting writes to same (entity, key)
-    let mut scratch = restored.state().clone();
+    // ED-AT-13: Simultaneous writes detect conflicting writes to same (entity, key)
+    let mut scratch = w.state().clone();
     assert_eq!(
-        apply_simultaneous_attr_writes(
-            &mut scratch,
-            &[("unit:1".into(), "endurance".into(), 1.into()), ("unit:1".into(), "endurance".into(), 2.into())]
-        )
-        .unwrap_err()
-        .code,
+        apply_simultaneous_attr_writes(&mut scratch, &[("unit:1".into(), "endurance".into(), 1.into()), ("unit:1".into(), "endurance".into(), 2.into())]).unwrap_err().code,
         ErrorCode::DuplicateConflict
     );
-
-    // 5. ED-AT-14 & ED-AT-15: Stabilization removes unit when endurance <= 0; exceeding iteration limit aborts cleanly
-    restored.submit_command(&cmd("set0", "core:set_attr", Value::map([("entity", s("unit:1")), ("key", s("endurance")), ("value", 0.into())]))).unwrap();
-    restored.step().unwrap();
-    // Limit 0 fails and aborts leaving unit:1 still active (ED-AT-15)
-    assert_eq!(restored.stabilize_threshold("endurance", 0, 0).unwrap_err().code, ErrorCode::WorkLimitReached);
-    assert!(restored.state().entities["unit:1"].active);
-    // Sufficient limit stabilizes and deactivates unit:1 (ED-AT-14)
-    let removed = restored.stabilize_threshold("endurance", 0, 4).unwrap();
-    assert_eq!(removed, vec!["unit:1".to_string()]);
-    assert!(!restored.state().entities["unit:1"].active);
 }
 
 /// E14.4 + ED-AT-24, ED-AT-26, ED-AT-34: Decision authority transfer with epoch fencing,

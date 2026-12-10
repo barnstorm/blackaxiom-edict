@@ -137,3 +137,40 @@ fn the_engine_commits_the_events_the_catalog_gained() {
     let accepted = w.events().iter().find(|e| e.event_type == "commitment.accepted").unwrap();
     assert_eq!(accepted.payload.as_map().unwrap().keys().map(String::as_str).collect::<BTreeSet<&str>>(), declared);
 }
+
+/// The commands of Addendum 01's general-purpose state have one signature each, which the engine's shape check
+/// holds to: what is required is required, and the events they commit are in the catalog.
+#[test]
+fn general_command_signatures_match_the_engine() {
+    let listed: BTreeSet<&str> = schema::GENERAL_COMMANDS.iter().map(|c| c.command).collect();
+    assert_eq!(listed.len(), schema::GENERAL_COMMANDS.len(), "one signature for each command");
+    let engine: BTreeSet<&str> = COMMAND_TYPES.iter().copied().filter(|c| edict::general::is_command(c)).collect();
+    assert_eq!(listed, engine);
+    for c in schema::GENERAL_COMMANDS {
+        assert!(!domain::is_command(c.command), "{} is no society command: it is active in every profile", c.command);
+        assert_eq!(schema::command(c.command), Some(c));
+        for e in c.emits {
+            assert!(schema::event(e).is_some(), "{} emits undocumented event {e}", c.command);
+        }
+        let sample = |kind: &str| -> Value {
+            match kind {
+                "integer" => 1.into(),
+                "bool" => true.into(),
+                "string_list" => Value::List(vec![s("x")]),
+                "value" => Value::Map(BTreeMap::new()),
+                _ => s("x"),
+            }
+        };
+        let mut full: BTreeMap<String, Value> = c.params.iter().filter(|p| p.required).map(|p| (p.name.to_string(), sample(p.kind))).collect();
+        if c.command == "core:activate_rule" {
+            full.insert("kind".into(), s("derived_modifier"));
+        }
+        edict::general::check(c.command, &Value::Map(full.clone())).unwrap_or_else(|e| panic!("{} with its required parameters: {}", c.command, e.message));
+        for p in c.params.iter().filter(|p| p.required) {
+            let mut less = full.clone();
+            less.remove(p.name);
+            let e = edict::general::check(c.command, &Value::Map(less)).expect_err(&format!("{} without {}", c.command, p.name));
+            assert_eq!(e.code, ErrorCode::InvalidSchema);
+        }
+    }
+}

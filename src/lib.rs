@@ -6,6 +6,7 @@ pub mod branch;
 pub mod diagnostics;
 pub mod domain;
 pub mod ext;
+pub mod general;
 pub mod initial;
 pub mod scenario;
 pub mod schema;
@@ -19,14 +20,14 @@ pub mod world;
 
 pub use branch::{Branch, BranchPolicy, BranchSource, SimulatedTaskResult, BRANCH_ISSUER};
 pub use diagnostics::{DecisionTrace, Report, RuleTrace};
-pub use ext::{
-    ActiveRule, ActiveRuleKind, CollectionDef, CollectionKind, CollectionVisibility, CombineOp,
-    DomainProfile, LightweightModel, ModelAction, ModelSpec, PendingOp, PendingOrder, PrecedenceGroup, ProcedureWindow,
-    ProposedEvent,
+pub use ext::{ActiveRule, ActiveRuleKind, CombineOp, DomainProfile, LightweightModel, ModelAction, ModelSpec, PrecedenceGroup, ProposedEvent};
+pub use general::{
+    Boundary, CollectionDefinition, CollectionKind, Disposition, InvariantDef, PendingOrder, ProcedureDefinition, Selection,
+    StabilizationRule,
 };
 pub use initial::{InitialCollection, InitialRecords, INITIAL_COLLECTIONS, INITIAL_ISSUER};
 pub use package::WorldPackage;
 pub use rules::{ActionDef, Content, ReportDef, Expr, ResourceDef, Rule, RuleTrigger};
 pub use state::Phase;
 pub use vocabulary::builtin_vocabulary;
-pub use world::{event_readable, REFERENCE_DECISION_MODULE, WITNESSED, AdvanceResult, AutonomousIntent, CollectorHook, DecisionHook, EventFilter, HistoricalQueryResult, LineageRef, PhaseView, TickResult, World, WorldConfig};
+pub use world::{event_readable, REFERENCE_DECISION_MODULE, WITNESSED, AdvanceResult, AutonomousIntent, CollectorHook, DecisionHook, EventFilter, HistoricalQueryResult, LineageRef, PhaseView, TickResult, World, WorldConfig, BoundaryResult};

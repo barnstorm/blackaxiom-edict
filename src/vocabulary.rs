@@ -113,10 +113,10 @@ fn builtin(kind: SymbolKind, id: &str, definition: Value) -> Symbol {
 pub fn builtin_vocabulary() -> Vocabulary {
     let mut v = Vocabulary::new();
     let mut define = |s: Symbol| v.define(s).expect("the engine's own names do not conflict");
-    for c in schema::CORE_COMMANDS.iter().chain(schema::SOCIETY_COMMANDS.iter()) {
+    for c in schema::CORE_COMMANDS.iter().chain(schema::SOCIETY_COMMANDS.iter()).chain(schema::GENERAL_COMMANDS.iter()) {
         define(action_symbol(c));
     }
-    for e in schema::CORE_EVENTS.iter().chain(schema::SOCIETY_EVENTS.iter()) {
+    for e in schema::CORE_EVENTS.iter().chain(schema::SOCIETY_EVENTS.iter()).chain(schema::GENERAL_EVENTS.iter()) {
         define(event_symbol(e));
     }
     define(builtin(SymbolKind::EntityType, INDIVIDUAL_TYPE, object(vec![])).with_label("An entity that can hold goals, beliefs, resources and relationships"));
@@ -175,7 +175,7 @@ impl<'a> Collector<'a> {
     fn expr(&mut self, e: &Expr, at: &str) {
         match e {
             Expr::Lit(_) | Expr::EventField(_) | Expr::Rand(..) => {}
-            Expr::Attr(entity, key) => {
+            Expr::Attr(entity, key) | Expr::Derived(entity, key) => {
                 self.expr(entity, at);
                 self.name(SymbolKind::Attribute, key, at);
             }

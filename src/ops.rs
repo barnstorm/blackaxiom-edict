@@ -56,6 +56,23 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:take_offer",
     "core:leave_offer",
     "core:register_decision_provider",
+    // Addendum 01's general-purpose state (`crate::general`): collections, active rule instances, procedure windows
+    // and pending operations. Active in every profile (ED-A006: they need no society record).
+    "core:create_collection",
+    "core:collection_insert",
+    "core:collection_remove",
+    "core:collection_move",
+    "core:collection_swap",
+    "core:collection_reorder",
+    "core:collection_shuffle",
+    "core:activate_rule",
+    "core:deactivate_rule",
+    "core:open_window",
+    "core:submit_operation",
+    "core:pass_window",
+    "core:cancel_operation",
+    "core:resolve_operation",
+    "core:close_window",
 ];
 
 pub const EMIT: &str = "core:emit";
@@ -77,6 +94,8 @@ pub enum Op {
     Unrelate { id: String },
     Emit { event_type: String, payload: Value, subjects: Vec<String>, visibility: String },
     Domain { command: String, params: Value },
+    /// A command of Addendum 01's general-purpose state, which reads the content's definitions ([`apply_in`]).
+    General { command: String, params: Value },
 }
 
 /// Event produced by a transaction, before sequence assignment.
@@ -182,6 +201,10 @@ impl Op {
                 },
                 visibility: p_opt_str(p, "visibility")?.unwrap_or_else(|| crate::world::PUBLIC.into()),
             },
+            other if crate::general::is_command(other) => {
+                crate::general::check(other, p)?;
+                Op::General { command: other.to_string(), params: p.clone() }
+            }
             other if crate::domain::is_command(other) => {
                 crate::domain::check(other, p)?;
                 Op::Domain { command: other.to_string(), params: p.clone() }
@@ -261,6 +284,15 @@ pub fn apply_with_defs(
     op: &Op,
 ) -> Result<Vec<Pending>> {
     apply_from(s, resources, defs, op, crate::domain::REASON_COMMAND)
+}
+
+/// Applies one operation of a world with `content` on behalf of `reason`: what [`apply_from`] does, and the
+/// commands of Addendum 01's general-purpose state, which read the content's collection and procedure definitions.
+pub fn apply_in(s: &mut State, content: &crate::rules::Content, op: &Op, reason: &str) -> Result<Vec<Pending>> {
+    match op {
+        Op::General { command, params } => crate::general::apply(s, content, command, params),
+        other => apply_from(s, &content.resources, &content.resource_defs, other, reason),
+    }
 }
 
 /// Applies one operation on behalf of `reason`, the change's cause as its events record it (spec 11.2 step 6,
@@ -489,6 +521,7 @@ pub fn apply_from(
             )])
         }
         Op::Domain { command, params } => crate::domain::apply(s, resources, command, params, reason),
+        Op::General { command, .. } => Err(NexusError::new(ErrorCode::Internal, format!("{command} reads the content's definitions: apply it with ops::apply_in"))),
         Op::Emit { event_type, payload, subjects, visibility } => Ok(vec![Pending {
             event_type: event_type.clone(),
             subjects: subjects.clone(),
