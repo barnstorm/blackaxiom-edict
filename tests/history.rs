@@ -373,3 +373,195 @@ fn the_suffix_log_checkpoint_keeps_causal_references_open_commitments_and_replay
     let err = World::restore(cfg, c, &Value::Map(body)).err().expect("a journal with a missing cause is refused");
     assert!(err.message.contains("journal"), "{}", err.message);
 }
+
+// ---------------------------------------------------------------- every accepted input reaches a reconstruction
+//
+// A reconstruction of a past frontier, and a replay from a checkpoint, re-execute the accepted inputs (spec 20: "Re-
+// execute accepted input commands from a known checkpoint to reproduce state"; Addendum 01 E12.3: "Record ordered
+// accepted inputs, selected provider outputs, external results, and any nondeterministic input to the resolver.").
+// Each test below changes the world through one input other than a plain command, and asserts that the frontier of
+// each tick, reconstructed, is the state the live world had at that tick (BA-CAR-001 ED-04.T1).
+
+fn produce(id: &str, q: i64) -> Intent {
+    cmd(id, "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", q.into())]))
+}
+
+fn balance_query() -> Value {
+    Value::map([("kind", "balance".into()), ("account", "account:a".into()), ("resource", "example:food".into())])
+}
+
+/// Advances the live world to `t` and returns the frontier it had there: (state hash, revision, balance).
+fn live_at(w: &mut World, t: i64) -> (String, u64, i64) {
+    w.advance_to(t, None).unwrap();
+    (w.state_hash(), w.state().revision, w.state().accounts["account:a"].balance("example:food"))
+}
+
+fn reconstructed_at(w: &World, t: i64) -> (String, u64, i64) {
+    let r = w.query_at_frontier(t, &balance_query(), &Observer::unrestricted("t")).unwrap();
+    assert_eq!(r.tick, t);
+    let balance = r.page.items.first().and_then(|v| v.get("balance").or_else(|| v.get("quantity"))).and_then(Value::as_int).unwrap_or_else(|| panic!("no balance in {:?}", r.page.items));
+    (r.state_hash, r.revision, balance)
+}
+
+/// ED-04.T1 (a): a command accepted at tick 1 for tick 20 and cancelled at tick 12 was queued at the frontiers of
+/// ticks 1 to 11 and not at those after; the reconstruction of each is the live state, and a replay from a
+/// checkpoint taken while it was queued reaches the live end.
+#[test]
+fn a_command_cancelled_after_a_frontier_is_still_queued_in_that_frontier_and_gone_after_it() {
+    let (c, cfg) = (food_content(), WorldConfig::new("hist-cancel", 3));
+    let mut w = setup_world(cfg.clone(), c.clone());
+    w.step().unwrap();
+    assert_eq!(w.submit_command(&at(produce("p:20", 5), 20)).unwrap().status, Status::Queued);
+    let live5 = live_at(&mut w, 5);
+    let cp5 = w.export_checkpoint();
+    let live10 = live_at(&mut w, 10);
+    let live12 = live_at(&mut w, 12);
+    assert_eq!(w.cancel_command("p:20", "changed mind").unwrap().status, Status::Cancelled);
+    let live13 = live_at(&mut w, 13);
+    let live21 = live_at(&mut w, 21);
+    assert_eq!(live21.2, 4, "the cancelled command never ran");
+    assert_ne!(live10.0, live13.0, "the queued command is part of the state: the cancellation changed the hash");
+
+    assert_eq!(reconstructed_at(&w, 10), live10, "the frontier of tick 10 still holds the queued command");
+    assert_eq!(reconstructed_at(&w, 12), live12, "the cancellation came after the frontier of tick 12");
+    assert_eq!(reconstructed_at(&w, 13), live13, "the frontier of tick 13 holds the cancellation");
+    assert_eq!(reconstructed_at(&w, 5), live5);
+    assert_eq!(w.command_status("p:20").unwrap().status, Status::Cancelled);
+
+    let replayed = World::replay_from(cfg.clone(), c.clone(), &cp5, &w.command_log_after(5), 21).unwrap();
+    assert_eq!((replayed.state_hash(), replayed.state().revision), (live21.0.clone(), live21.1));
+    assert_eq!(replayed.command_status("p:20").unwrap().status, Status::Cancelled);
+    assert_eq!(replayed.command_status("p:20").unwrap().message, "changed mind");
+    // A checkpoint taken after the cancellation carries it, and replays from there to the same end.
+    let restored = World::restore(cfg.clone(), c.clone(), &{
+        let mut x = setup_world(cfg.clone(), c.clone());
+        x.step().unwrap();
+        x.submit_command(&at(produce("p:20", 5), 20)).unwrap();
+        x.advance_to(12, None).unwrap();
+        x.cancel_command("p:20", "changed mind").unwrap();
+        x.export_checkpoint()
+    })
+    .unwrap();
+    let mut restored = restored;
+    restored.advance_to(21, None).unwrap();
+    assert_eq!(restored.state_hash(), live21.0);
+}
+
+#[derive(Clone)]
+struct GivesAtFive;
+
+impl edict::DecisionHook for GivesAtFive {
+    fn collect(&mut self, _view: &dyn Provider, _o: &Observer, tick: i64, _budget: usize) -> nexus::Result<Vec<edict::AutonomousIntent>> {
+        Ok(match tick {
+            5 => vec![edict::AutonomousIntent { intent_id: "hook:5".into(), actor_id: "person:a".into(), action_id: "example:make".into(), parameters: Value::map([]), priority: 0, due_tick: 5 }],
+            // Refused at resolution: its receipt is part of the frontier too.
+            7 => vec![edict::AutonomousIntent { intent_id: "hook:7".into(), actor_id: "person:a".into(), action_id: "example:eat".into(), parameters: Value::map([]), priority: 0, due_tick: 7 }],
+            _ => vec![],
+        })
+    }
+    fn boxed_clone(&self) -> Box<dyn edict::DecisionHook> {
+        Box::new(self.clone())
+    }
+}
+
+/// ED-04.T1 (b): a decision hook's intents at phase 6 are selected provider outputs. A reconstruction and a replay
+/// install no hook and contact no decider: they apply the recorded outputs at the tick they were collected.
+#[test]
+fn a_decision_hooks_intents_are_recorded_and_reach_the_reconstruction_and_the_replay() {
+    let mut c = food_content();
+    c.add_action(&json::parse(r#"{"id":"example:make","command":"core:produce","parameters":{"account":"account:a","resource":"example:food","quantity":7}}"#).unwrap()).unwrap();
+    c.add_action(&json::parse(r#"{"id":"example:eat","command":"core:consume","parameters":{"account":"account:a","resource":"example:food","quantity":100}}"#).unwrap()).unwrap();
+    let cfg = WorldConfig::new("hist-hook", 3);
+    let mut w = setup_world(cfg.clone(), c.clone());
+    w.submit_command(&cmd("c:i", "core:create_individual", Value::map([("id", "person:a".into()), ("display_name", "A".into())]))).unwrap();
+    w.step().unwrap();
+    let cp1 = w.record_checkpoint();
+    w.set_decision_hook(Box::new(GivesAtFive));
+    let live4 = live_at(&mut w, 4);
+    let live5 = live_at(&mut w, 5);
+    let live6 = live_at(&mut w, 6);
+    let live9 = live_at(&mut w, 9);
+    assert_eq!((live4.2, live6.2, live9.2), (4, 11, 11), "the hook's intent applied live at tick 5 and the one at 7 was refused");
+    assert_eq!(w.command_status("hook:7").unwrap().status, Status::Failed);
+
+    assert_eq!(reconstructed_at(&w, 4), live4, "nothing of tick 5's decisions reaches the frontier of tick 4");
+    assert_eq!(reconstructed_at(&w, 5), live5);
+    assert_eq!(reconstructed_at(&w, 6), live6, "the frontier of tick 6 holds the hook's intent of tick 5");
+    assert_eq!(reconstructed_at(&w, 9), live9);
+
+    let replayed = World::replay_from(cfg.clone(), c.clone(), &cp1, &w.command_log_after(1), 6).unwrap();
+    assert!(!replayed.has_decision_hook(), "a replay contacts no decider");
+    assert_eq!((replayed.state_hash(), replayed.state().revision, replayed.state().accounts["account:a"].balance("example:food")), live6);
+    let replayed = World::replay_from(cfg, c, &cp1, &w.command_log_after(1), 9).unwrap();
+    assert_eq!(replayed.state_hash(), live9.0);
+    assert_eq!(replayed.command_status("hook:7").unwrap().status, Status::Failed);
+}
+
+/// ED-04.T1: an explicit host trigger (spec 16.1) fires its rules between two ticks. The frontier of the tick
+/// before it is the state that tick left; the frontier after the next tick holds what the rules did.
+#[test]
+fn an_explicit_host_trigger_reaches_the_frontiers_after_it() {
+    let mut c = food_content();
+    c.add_rule(&json::parse(r#"{"id":"example:on_bell","trigger":{"host":"bell"},"effects":[{"type":"core:produce","args":{"account":"account:a","resource":"example:food","quantity":2}}]}"#).unwrap()).unwrap();
+    let cfg = WorldConfig::new("hist-trigger", 3);
+    let mut w = setup_world(cfg.clone(), c.clone());
+    w.step().unwrap();
+    let cp1 = w.record_checkpoint();
+    let live3 = live_at(&mut w, 3);
+    assert!(!w.trigger_host_rules("bell", Value::map([])).unwrap().is_empty());
+    let live4 = live_at(&mut w, 4);
+    let live8 = live_at(&mut w, 8);
+    assert_eq!((live3.2, live4.2), (4, 6));
+
+    assert_eq!(reconstructed_at(&w, 3), live3);
+    assert_eq!(reconstructed_at(&w, 4), live4);
+    assert_eq!(reconstructed_at(&w, 8), live8);
+    let replayed = World::replay_from(cfg, c, &cp1, &w.command_log_after(1), 8).unwrap();
+    assert_eq!(replayed.state_hash(), live8.0);
+    assert_eq!(replayed.journal_hash(), w.journal_hash());
+}
+
+/// ED-04.T1: work a host schedules between ticks for a later tick and phase (spec 17) is held at the frontiers
+/// before it runs, and its effect at those after.
+#[test]
+fn work_a_host_schedules_reaches_the_frontiers_after_it() {
+    let (c, cfg) = (food_content(), WorldConfig::new("hist-work", 3));
+    let mut w = setup_world(cfg.clone(), c.clone());
+    w.step().unwrap();
+    let cp1 = w.record_checkpoint();
+    w.advance_to(2, None).unwrap();
+    w.schedule_work(6, edict::Phase::Periodic, 0, produce("w:6", 3)).unwrap();
+    let live3 = live_at(&mut w, 3);
+    let live6 = live_at(&mut w, 6);
+    let live9 = live_at(&mut w, 9);
+    assert_eq!((live3.2, live6.2), (4, 7));
+
+    assert_eq!(reconstructed_at(&w, 3), live3, "the frontier of tick 3 holds the scheduled work");
+    assert_eq!(reconstructed_at(&w, 6), live6);
+    assert_eq!(reconstructed_at(&w, 9), live9);
+    let replayed = World::replay_from(cfg, c, &cp1, &w.command_log_after(1), 9).unwrap();
+    assert_eq!(replayed.state_hash(), live9.0);
+}
+
+/// ED-04.T1: a reservation acquired and released through the contract (NEXUS 13) records the hold beside its
+/// ledger command; the frontiers in between hold it and those after do not.
+#[test]
+fn a_reservation_held_through_the_contract_reaches_the_frontiers_it_spans() {
+    use nexus::ReservationProvider;
+    let (c, cfg) = (food_content(), WorldConfig::new("hist-hold", 3));
+    let mut w = setup_world(cfg.clone(), c.clone());
+    w.step().unwrap();
+    let cp1 = w.record_checkpoint();
+    w.advance_to(2, None).unwrap();
+    let req = nexus::Reservation { reservation_id: "hold:1".into(), intent_id: "intent:1".into(), owner: "account:a".into(), resource: "example:food".into(), quantity: 3, expiry_tick: None, lease_epoch: 1 };
+    assert_eq!(w.acquire_reservation(req).unwrap().status, Status::Queued);
+    let live5 = live_at(&mut w, 5);
+    w.release_reservation("hold:1", 1).unwrap();
+    let live9 = live_at(&mut w, 9);
+    assert_ne!(live5.0, live9.0);
+
+    assert_eq!(reconstructed_at(&w, 5), live5, "the frontier of tick 5 holds the reservation record");
+    assert_eq!(reconstructed_at(&w, 9), live9);
+    let replayed = World::replay_from(cfg, c, &cp1, &w.command_log_after(1), 9).unwrap();
+    assert_eq!(replayed.state_hash(), live9.0);
+}

@@ -261,6 +261,69 @@ fn boundary_log_entry(requests: &[Intent], work_limit: Option<u64>, tick: Tick, 
     }
 }
 
+/// The accepted inputs other than a command or a boundary that a world records in its command log, so that a
+/// reconstruction of a past frontier and a replay from a checkpoint re-execute them (EDICT 20: "Re-execute accepted
+/// input commands from a known checkpoint to reproduce state"; Addendum 01 E12.3: "Record ordered accepted inputs,
+/// selected provider outputs, external results, and any nondeterministic input to the resolver."). Each is the
+/// engine's own record of its log, not a command a host submits: `submit_command` refuses them as unknown types.
+///
+/// - [`CANCEL_COMMAND`]: a queued command cancelled (`World::cancel_command`): `operation_id`, `reason`.
+/// - [`DECISION_OUTPUTS`]: the intents a decision hook returned at phase 6 of a tick (`intents`), a provider's
+///   selected outputs. A reconstruction or a replay installs no hook and contacts no decider: it resolves these.
+/// - [`HOST_TRIGGER`]: an explicit host trigger (spec 16.1, `World::trigger_host_rules`): `trigger`, `payload`,
+///   `revision_before`, `failed`.
+/// - [`SCHEDULE_WORK`]: work a host scheduled between ticks (`World::schedule_work`): `due_tick`, `phase`,
+///   `priority`, `intent`.
+/// - [`RESERVATION_HELD`] and [`RESERVATION_DROPPED`]: the record of a hold a contract reservation keeps beside its
+///   ledger command (`nexus::ReservationProvider`): `reservation` (the record) or `reservation_id`.
+///
+/// An input made between ticks is logged at the tick the world stood at (`effective_tick`), like a boundary: the
+/// frontier of that tick is the state its tick left, before the input, and each replay of one already applied
+/// changes nothing.
+pub const CANCEL_COMMAND: &str = "core:cancel_command";
+pub const DECISION_OUTPUTS: &str = "core:decision_outputs";
+pub const HOST_TRIGGER: &str = "core:trigger_host_rules";
+pub const SCHEDULE_WORK: &str = "core:schedule_work";
+pub const RESERVATION_HELD: &str = "core:reservation_held";
+pub const RESERVATION_DROPPED: &str = "core:reservation_dropped";
+
+/// Inputs made between two ticks, at the tick the world stood at: a checkpoint of that tick may have been taken
+/// before or after one, so a suffix keeps them and their replay is guarded.
+fn between_ticks(action_type: &str) -> bool {
+    matches!(action_type, RESOLVE_BOUNDARY | CANCEL_COMMAND | HOST_TRIGGER | SCHEDULE_WORK | RESERVATION_HELD | RESERVATION_DROPPED)
+}
+
+/// Whether a log entry is in the suffix of a checkpoint at `tick`: what that checkpoint's state may not hold yet.
+fn in_suffix(i: &Intent, tick: Tick) -> bool {
+    match i.effective_tick {
+        None => true,
+        Some(t) => t > tick || (t == tick && between_ticks(&i.action_type)),
+    }
+}
+
+fn autonomous_to_value(a: &AutonomousIntent) -> Value {
+    Value::map([
+        ("intent_id", a.intent_id.as_str().into()),
+        ("actor_id", a.actor_id.as_str().into()),
+        ("action_id", a.action_id.as_str().into()),
+        ("parameters", a.parameters.clone()),
+        ("priority", a.priority.into()),
+        ("due_tick", a.due_tick.into()),
+    ])
+}
+
+fn autonomous_from_value(v: &Value) -> Result<AutonomousIntent> {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).ok_or_else(|| bad(&format!("a recorded decision has no {k}")));
+    Ok(AutonomousIntent {
+        intent_id: text("intent_id")?,
+        actor_id: text("actor_id")?,
+        action_id: text("action_id")?,
+        parameters: v.get("parameters").cloned().unwrap_or_else(|| Value::map([])),
+        priority: v.get("priority").and_then(Value::as_int).unwrap_or(0),
+        due_tick: v.get("due_tick").and_then(Value::as_int).unwrap_or(0),
+    })
+}
+
 /// Causal lineage entry returned alongside a historical query (`World::query_at`; EDICT 20; BA-CAR-001 ED-04.T1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineageRef {
@@ -313,6 +376,9 @@ pub struct World {
     history_cache: std::cell::RefCell<Option<(Tick, Box<World>)>>,
     /// Tick at which this world was restored from a checkpoint, if any (`None` when created from genesis).
     restored_from_tick: Option<Tick>,
+    /// Decision outputs a replay or a reconstruction read from a log ([`DECISION_OUTPUTS`]), by the tick whose
+    /// phase 6 collected them: that phase resolves them in place of asking a hook. Empty in a live world.
+    recorded_decisions: BTreeMap<Tick, Vec<AutonomousIntent>>,
     /// The committed revision and event cursor a tick left unchanged: the last executed tick committed nothing, and
     /// nothing has been committed since. Only then may `advance_to` cross ticks (`Self::settled`). Not state: a
     /// restored world has none and runs its first tick.
@@ -340,6 +406,7 @@ impl Clone for World {
             history_checkpoints: self.history_checkpoints.clone(),
             history_cache: std::cell::RefCell::new(None),
             restored_from_tick: self.restored_from_tick,
+            recorded_decisions: self.recorded_decisions.clone(),
             settled: self.settled,
         }
     }
@@ -406,6 +473,7 @@ impl World {
             history_checkpoints: BTreeMap::new(),
             history_cache: std::cell::RefCell::new(None),
             restored_from_tick: None,
+            recorded_decisions: BTreeMap::new(),
             settled: None,
         })
     }
@@ -931,9 +999,11 @@ impl World {
         &self.log
     }
 
-    /// Accepted commands whose resolved effective tick is strictly after `tick` (the suffix after a checkpoint cursor).
+    /// The accepted inputs a checkpoint at `tick` may not hold yet (the suffix after a checkpoint cursor): those
+    /// whose effective tick is after it, and those made between ticks at it (a boundary, a cancellation, a host
+    /// trigger, scheduled work, a reservation's record), whose replay is guarded against one already applied.
     pub fn command_log_after(&self, tick: Tick) -> Vec<Intent> {
-        self.log.iter().filter(|i| i.effective_tick.map_or(true, |t| t > tick)).cloned().collect()
+        self.log.iter().filter(|i| in_suffix(i, tick)).cloned().collect()
     }
 
     pub fn content(&self) -> &Content {
@@ -1091,16 +1161,33 @@ impl World {
         self.state.receipts.get(operation_id).map(|s| s.receipt.clone()).ok_or_else(|| state::unknown(operation_id))
     }
 
-    /// Cancels a command that is still queued.
+    /// Records an accepted input other than a command in the log ([`CANCEL_COMMAND`] and the others), accepted at
+    /// `accepted` and taking effect at `effective`.
+    fn log_input(&mut self, action_type: &str, parameters: Value, accepted: Tick, effective: Tick) {
+        self.log.push(Intent {
+            operation_id: format!("input:{}", self.log.len()),
+            issuer_id: "edict:log".into(),
+            actor_ref: None,
+            action_type: action_type.into(),
+            schema_version: 1,
+            effective_tick: Some(effective),
+            expected_revisions: Default::default(),
+            execution_epoch: None,
+            parameters,
+        });
+        self.log_accepted.push(accepted);
+    }
+
+    /// Cancels a command that is still queued. The command stays in the log, and the cancellation is logged after
+    /// it ([`CANCEL_COMMAND`]): the frontiers before the cancellation held the command queued, and their
+    /// reconstruction holds it too.
     pub fn cancel_command(&mut self, operation_id: &str, reason: &str) -> Result<Receipt> {
         let key = self.state.scheduled.iter().find(|(_, i)| i.operation_id == operation_id).map(|(k, _)| *k);
         match key {
             Some(k) => {
                 self.state.scheduled.remove(&k);
-                if let Some(at) = self.log.iter().position(|i| i.operation_id == operation_id) {
-                    self.log.remove(at);
-                    self.log_accepted.remove(at);
-                }
+                let tick = self.state.tick;
+                self.log_input(CANCEL_COMMAND, Value::map([("operation_id", operation_id.into()), ("reason", reason.into())]), tick, tick);
                 let st = self.state.receipts.get_mut(operation_id).unwrap();
                 st.receipt.status = Status::Cancelled;
                 st.receipt.message = reason.to_string();
@@ -1128,6 +1215,11 @@ impl World {
         };
         let hash = intent.payload_hash();
         let r = Receipt::new(&intent.operation_id, Status::Queued);
+        if self.current_phase == 0 {
+            let tick = self.state.tick;
+            let params = Value::map([("due_tick", due_tick.into()), ("phase", (phase as u8 as i64).into()), ("priority", priority.into()), ("intent", intent.to_value())]);
+            self.log_input(SCHEDULE_WORK, params, tick, tick);
+        }
         let seq = self.state.next_sched;
         self.state.next_sched += 1;
         let mut stored = intent;
@@ -1140,7 +1232,7 @@ impl World {
     // ---------------------------------------------------------------- time
 
     pub fn step(&mut self) -> Result<TickResult> {
-        let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len(), self.rule_traces.len());
+        let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len(), self.rule_traces.len(), self.recorded_decisions.clone());
         let before = (self.state.revision, self.state.next_event_seq);
         match self.step_inner() {
             Ok(r) => {
@@ -1166,6 +1258,7 @@ impl World {
                 self.modules = backup.3;
                 self.traces.truncate(backup.4);
                 self.rule_traces.truncate(backup.5);
+                self.recorded_decisions = backup.6;
                 self.current_phase = 0;
                 Err(e)
             }
@@ -1371,6 +1464,10 @@ impl World {
         if let Some((&(t, ..), _)) = self.state.phase_work.range((now + 1, 0, i64::MIN, 0)..).next() {
             consider(t);
         }
+        // A replay's recorded decision outputs are due at the tick that collected them.
+        if let Some((&t, _)) = self.recorded_decisions.range(now + 1..).next() {
+            consider(t);
+        }
         let int_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_int);
         for (_, t) in self.state.recs("external_tasks") {
             if matches!(s_of(t, "status"), "pending" | "accepted") {
@@ -1520,10 +1617,20 @@ impl World {
             }
         }
         let mut auto_intents = self.collect_declarative_intents(tick);
-        if let Some(mut hook) = self.decision_hook.take() {
+        // A replay resolves the outputs recorded for this tick and asks no decider (Addendum 01 E12.3: "Replay shall
+        // not contact a live external decider or executor."); a live hook's outputs are recorded as an accepted
+        // input of the tick (`DECISION_OUTPUTS`), so the frontiers after it can be reconstructed.
+        if let Some(recorded) = self.recorded_decisions.remove(&tick) {
+            auto_intents.extend(recorded);
+        } else if let Some(mut hook) = self.decision_hook.take() {
             let res = hook.collect(&PhaseView(self), &self.decision_observer.clone(), tick, self.cfg.max_candidates_per_decision);
             self.decision_hook = Some(hook);
-            auto_intents.extend(res?);
+            let outputs = res?;
+            if !outputs.is_empty() {
+                let params = Value::map([("intents", Value::List(outputs.iter().map(autonomous_to_value).collect()))]);
+                self.log_input(DECISION_OUTPUTS, params, tick - 1, tick);
+            }
+            auto_intents.extend(outputs);
         }
         for e in self.run_modules(&[], None, &mut |m, ctx| m.handle_phase(ctx, "decision"))? {
             queue.push_back((e.event_id, 0));
@@ -1931,8 +2038,22 @@ impl World {
         Ok(out)
     }
 
-    /// Explicitly triggers rules registered with `{"host": "<name>"}` (spec 16.1).
+    /// Explicitly triggers rules registered with `{"host": "<name>"}` (spec 16.1). The trigger is an accepted input
+    /// of the log ([`HOST_TRIGGER`]), so the frontiers after it are reconstructed with what its rules did.
     pub fn trigger_host_rules(&mut self, trigger_name: &str, payload: Value) -> Result<Vec<Event>> {
+        let (tick, revision_before) = (self.state.tick, self.state.revision);
+        let res = self.fire_host_rules(trigger_name, payload.clone());
+        let params = Value::map([
+            ("trigger", trigger_name.into()),
+            ("payload", payload),
+            ("revision_before", (revision_before as i64).into()),
+            ("failed", res.is_err().into()),
+        ]);
+        self.log_input(HOST_TRIGGER, params, tick, tick);
+        res
+    }
+
+    fn fire_host_rules(&mut self, trigger_name: &str, payload: Value) -> Result<Vec<Event>> {
         let synthetic = Event {
             event_id: format!("host_trigger:{trigger_name}:{}", self.state.tick),
             source: self.instance_id(),
@@ -2633,7 +2754,7 @@ impl World {
             .log
             .iter()
             .zip(&self.log_accepted)
-            .filter(|(i, _)| self.cfg.checkpoint_full_log || i.effective_tick.map_or(true, |t| t > tick))
+            .filter(|(i, _)| self.cfg.checkpoint_full_log || in_suffix(i, tick))
             .map(|(i, accepted)| {
                 let mut v = i.to_value();
                 if let Value::Map(m) = &mut v {
@@ -2738,6 +2859,7 @@ impl World {
             history_checkpoints,
             history_cache: std::cell::RefCell::new(None),
             restored_from_tick: Some(restored_tick),
+            recorded_decisions: BTreeMap::new(),
             settled: None,
         })
     }
@@ -2762,6 +2884,71 @@ impl World {
     /// world already holds it (its starting revision is behind the world's). A rejected command, or a boundary
     /// that does not reach the revision it reached before, aborts and names the input.
     fn replay_entry(&mut self, i: &Intent) -> Result<()> {
+        let tick = i.effective_tick.unwrap_or(self.state.tick);
+        let param = |k: &str| i.parameters.get(k).cloned().unwrap_or(Value::Null);
+        let text = |k: &str| i.parameters.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        match i.action_type.as_str() {
+            // Outputs collected at phase 6 of `tick`: resolved there, unless the world already ran that tick.
+            DECISION_OUTPUTS => {
+                if tick <= self.state.tick {
+                    return Ok(());
+                }
+                self.advance_to(tick - 1, None)?;
+                let intents = param("intents").as_list().map(|l| l.iter().map(autonomous_from_value).collect::<Result<Vec<_>>>()).transpose()?.unwrap_or_default();
+                self.recorded_decisions.entry(tick).or_default().extend(intents);
+                return Ok(());
+            }
+            CANCEL_COMMAND => {
+                self.advance_to(tick, None)?;
+                let id = text("operation_id");
+                if self.state.receipts.get(&id).is_some_and(|r| r.receipt.status == Status::Cancelled) {
+                    return Ok(());
+                }
+                self.cancel_command(&id, &text("reason")).map_err(|e| NexusError::new(e.code, format!("replayed cancellation of {id} failed: {}", e.message)))?;
+                return Ok(());
+            }
+            SCHEDULE_WORK => {
+                self.advance_to(tick, None)?;
+                let work = Intent::from_value(&param("intent"))?;
+                if self.state.receipts.contains_key(&work.operation_id) {
+                    return Ok(());
+                }
+                let phase = param("phase").as_int().and_then(|p| Phase::from_u8(p as u8)).ok_or_else(|| bad("recorded work names no phase"))?;
+                let due = param("due_tick").as_int().ok_or_else(|| bad("recorded work names no due tick"))?;
+                self.schedule_work(due, phase, param("priority").as_int().unwrap_or(0), work)?;
+                return Ok(());
+            }
+            HOST_TRIGGER => {
+                let before = param("revision_before").as_int().unwrap_or(0);
+                if before < self.state.revision as i64 {
+                    return Ok(());
+                }
+                self.advance_to(tick, None)?;
+                if before != self.state.revision as i64 {
+                    return Err(NexusError::new(ErrorCode::Internal, format!("replayed host trigger {} starts at r{before}; the world is at {}", text("trigger"), self.revision())));
+                }
+                let res = self.trigger_host_rules(&text("trigger"), param("payload"));
+                if res.is_err() != param("failed").as_bool().unwrap_or(false) {
+                    return Err(NexusError::new(ErrorCode::Internal, format!("replayed host trigger {} diverged: {res:?}", text("trigger"))));
+                }
+                return Ok(());
+            }
+            RESERVATION_HELD => {
+                self.advance_to(tick, None)?;
+                let rec = param("reservation");
+                let id = rec.get("reservation_id").and_then(Value::as_str).ok_or_else(|| bad("recorded reservation has no id"))?.to_string();
+                self.state.collection_mut("reservations").insert(id, std::sync::Arc::new(rec));
+                return Ok(());
+            }
+            RESERVATION_DROPPED => {
+                self.advance_to(tick, None)?;
+                if self.state.records.contains_key("reservations") {
+                    self.state.collection_mut("reservations").remove(&text("reservation_id"));
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         if i.action_type == RESOLVE_BOUNDARY {
             let before = i.parameters.get("revision_before").and_then(Value::as_int).unwrap_or(0);
             if before < self.state.revision as i64 {
@@ -2863,8 +3050,10 @@ impl World {
     /// brought forward by the accepted commands. The frontier of a tick is the state that tick committed: the
     /// commands the world had accepted before it reached `target_tick`, each submitted at the tick it was accepted
     /// at, so the reconstruction's schedule and receipts are that frontier's as well as its records. What was
-    /// accepted while the world stood at `target_tick` came after its frontier. (A command cancelled later is gone
-    /// from the log and from the reconstruction.) No decision hook is installed: a reconstruction asks nobody.
+    /// accepted while the world stood at `target_tick` came after its frontier. The other accepted inputs are
+    /// re-executed the same way: a cancellation, a host trigger, work a host scheduled and a reservation's record
+    /// at the tick they were made, and a decision hook's outputs at the tick that collected them. No decision hook
+    /// is installed: a reconstruction asks nobody, and resolves the outputs recorded for each tick.
     pub(crate) fn reconstruct(&self, target_tick: Tick) -> Result<World> {
         if target_tick > self.state.tick {
             return Err(NexusError::new(
@@ -2897,7 +3086,7 @@ impl World {
             // A boundary shares the tick it ran at with the end of that tick; the frontier at a tick is the state its
             // tick left, before any boundary that followed it. Whether the checkpoint holds a boundary is read off
             // the revision it started from (`Self::replay_entry`).
-            if *accepted >= target_tick || (i.action_type != RESOLVE_BOUNDARY && i.effective_tick.is_some_and(|t| t <= from_tick)) {
+            if *accepted >= target_tick || !in_suffix(i, from_tick) {
                 continue;
             }
             reconstructed.advance_to((*accepted).max(from_tick), None)?;
@@ -3245,6 +3434,8 @@ impl nexus::ReservationProvider for World {
         let r = self.submit_command(&intent)?;
         if r.status != Status::Rejected {
             self.state.collection_mut("reservations").insert(req.reservation_id.clone(), std::sync::Arc::new(req.to_value()));
+            let tick = self.state.tick;
+            self.log_input(RESERVATION_HELD, Value::map([("reservation", req.to_value())]), tick, tick);
         }
         Ok(r)
     }
@@ -3270,6 +3461,8 @@ impl nexus::ReservationProvider for World {
         if self.state.records.contains_key("reservations") {
             self.state.collection_mut("reservations").remove(reservation_id);
         }
+        let tick = self.state.tick;
+        self.log_input(RESERVATION_DROPPED, Value::map([("reservation_id", reservation_id.into())]), tick, tick);
         Ok(r)
     }
 }
