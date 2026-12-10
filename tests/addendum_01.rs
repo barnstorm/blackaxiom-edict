@@ -234,7 +234,8 @@ fn ed_at24_at26_at34_authority_transfer_branch_isolation_and_c_abi() {
         assert_eq!(edict_abi_version(), EDICT_ABI_VERSION);
         let cfg = br#"{"world_id":"c_world","seed":7}"#;
         let mut cw: *mut EdictWorld = std::ptr::null_mut();
-        assert_eq!(edict_create(EdictView { data: cfg.as_ptr(), len: cfg.len() }, &mut cw), EDICT_OK);
+        let none: *mut EdictBuffer = std::ptr::null_mut();
+        assert_eq!(edict_create(EdictView { data: cfg.as_ptr(), len: cfg.len() }, &mut cw, none), EDICT_OK);
 
         let c_cmd = cmd("c:1", "core:create_entity", Value::map([("id", s("e:1")), ("type", s("t"))]));
         let c_js = json::encode(&c_cmd.to_value());
@@ -242,7 +243,7 @@ fn ed_at24_at26_at34_authority_transfer_branch_isolation_and_c_abi() {
         assert_eq!(edict_submit(cw, EdictView { data: c_js.as_ptr(), len: c_js.len() }, &mut rec), EDICT_OK);
         edict_buffer_free(rec);
 
-        assert_eq!(edict_step(cw), EDICT_OK);
+        assert_eq!(edict_step(cw, none), EDICT_OK);
 
         let mut h1 = EdictBuffer { data: std::ptr::null_mut(), len: 0 };
         assert_eq!(edict_state_hash(cw, &mut h1), EDICT_OK);
@@ -252,7 +253,7 @@ fn ed_at24_at26_at34_authority_transfer_branch_isolation_and_c_abi() {
         let mut cp = EdictBuffer { data: std::ptr::null_mut(), len: 0 };
         assert_eq!(edict_checkpoint(cw, &mut cp), EDICT_OK);
         let mut cw2: *mut EdictWorld = std::ptr::null_mut();
-        assert_eq!(edict_restore(EdictView { data: cp.data, len: cp.len }, &mut cw2), EDICT_OK);
+        assert_eq!(edict_restore(EdictView { data: cfg.as_ptr(), len: cfg.len() }, EdictView { data: cp.data, len: cp.len }, &mut cw2, none), EDICT_OK);
         edict_buffer_free(cp);
 
         let mut h2 = EdictBuffer { data: std::ptr::null_mut(), len: 0 };
