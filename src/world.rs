@@ -286,11 +286,17 @@ pub const HOST_TRIGGER: &str = "core:trigger_host_rules";
 pub const SCHEDULE_WORK: &str = "core:schedule_work";
 pub const RESERVATION_HELD: &str = "core:reservation_held";
 pub const RESERVATION_DROPPED: &str = "core:reservation_dropped";
+/// - [`DECISION_LEASE`]: a decision lease granted or transferred (ED-A020): `lease` (scope, holder, epoch, active),
+///   which the command fence reads at admission and at commit.
+pub const DECISION_LEASE: &str = "core:decision_lease";
+/// - [`REFUSED_COMMAND`]: a command refused at admission (`intent`): its rejection receipt is state, so a replay
+///   submits it again and expects the same refusal.
+pub const REFUSED_COMMAND: &str = "core:refused_command";
 
 /// Inputs made between two ticks, at the tick the world stood at: a checkpoint of that tick may have been taken
 /// before or after one, so a suffix keeps them and their replay is guarded.
 fn between_ticks(action_type: &str) -> bool {
-    matches!(action_type, RESOLVE_BOUNDARY | CANCEL_COMMAND | HOST_TRIGGER | SCHEDULE_WORK | RESERVATION_HELD | RESERVATION_DROPPED)
+    matches!(action_type, RESOLVE_BOUNDARY | CANCEL_COMMAND | HOST_TRIGGER | SCHEDULE_WORK | RESERVATION_HELD | RESERVATION_DROPPED | DECISION_LEASE | REFUSED_COMMAND)
 }
 
 /// Whether a log entry is in the suffix of a checkpoint at `tick`: what that checkpoint's state may not hold yet.
@@ -827,12 +833,46 @@ impl World {
 
     /// Registers a decision provider for `scope`, rejecting overlapping authority (E9, ED-A020).
     pub fn register_decision_provider(&mut self, scope: &str, provider_id: &str) -> Result<nexus::Lease> {
-        self.decision_leases.grant(scope, provider_id)
+        let lease = self.decision_leases.grant(scope, provider_id)?;
+        self.log_lease(&lease);
+        Ok(lease)
     }
 
     /// Transfers decision authority at a safe boundary, revoking old epoch and granting a higher epoch (ED-AT-24).
     pub fn transfer_decision_authority(&mut self, scope: &str, new_provider_id: &str) -> Result<nexus::Lease> {
-        self.decision_leases.transfer(scope, new_provider_id)
+        let lease = self.decision_leases.transfer(scope, new_provider_id)?;
+        self.log_lease(&lease);
+        Ok(lease)
+    }
+
+    /// Records a lease the world granted as an accepted input ([`DECISION_LEASE`]).
+    fn log_lease(&mut self, lease: &nexus::Lease) {
+        let tick = self.state.tick;
+        let v = Value::map([
+            ("scope", lease.scope.as_str().into()),
+            ("holder", lease.holder.as_str().into()),
+            ("epoch", (lease.epoch as i64).into()),
+            ("active", lease.active.into()),
+        ]);
+        self.log_input(DECISION_LEASE, Value::map([("lease", v)]), tick, tick);
+    }
+
+    /// The command fence of a leased actor (NEXUS 9: "Validate an execution epoch at the actual commit boundary, not
+    /// only at dispatch"; AUTH-005; ED-A020): a command that names an actor whose decision lease is active must come
+    /// from the holder, and a command that carries an execution epoch must carry the holder's current one. Checked
+    /// when a command is admitted and again when it commits, so an epoch a transfer revoked in between commits
+    /// nothing. An actor nobody holds a lease for is not fenced.
+    fn lease_fence(&self, intent: &Intent) -> Result<()> {
+        let Some(actor) = intent.actor_ref.as_deref() else { return Ok(()) };
+        let Some(lease) = self.decision_leases.current(actor) else { return Ok(()) };
+        match intent.execution_epoch {
+            Some(epoch) => self.decision_leases.validate(actor, &intent.issuer_id, epoch),
+            None if lease.active && lease.holder != intent.issuer_id => Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("{actor} is decided by {} at epoch {}; a command for it from {} carries no execution epoch", lease.holder, lease.epoch, intent.issuer_id),
+            )),
+            None => Ok(()),
+        }
     }
 
     pub fn validate_decision_epoch(&self, scope: &str, provider_id: &str, epoch: u64) -> Result<()> {
@@ -864,6 +904,7 @@ impl World {
             Some(l) if l.active => Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{scope} is decided by {} at epoch {}; a transfer is a boundary's work", l.holder, l.epoch))),
             _ => {
                 let lease = self.decision_leases.grant(&scope, &provider)?;
+                self.log_lease(&lease);
                 let mut r = Receipt::new(&intent.operation_id, Status::Completed);
                 r.authority_revision = Some(format!("epoch:{}", lease.epoch));
                 Ok(r)
@@ -1111,6 +1152,8 @@ impl World {
             Err(e) => {
                 let r = Receipt::rejected(&intent.operation_id, &e);
                 self.state.receipts.insert(intent.operation_id.clone(), state::StoredReceipt { payload_hash: hash, receipt: r.clone() });
+                let tick = self.state.tick;
+                self.log_input(REFUSED_COMMAND, Value::map([("intent", intent.to_value())]), tick, tick);
                 Ok(r)
             }
         }
@@ -1129,11 +1172,7 @@ impl World {
                 format!("profile {} does not activate society command {}", self.cfg.profile.as_str(), intent.action_type),
             ));
         }
-        if let (Some(epoch), Some(actor)) = (intent.execution_epoch, intent.actor_ref.as_deref()) {
-            if self.decision_leases.current(actor).is_some() {
-                self.decision_leases.validate(actor, &intent.issuer_id, epoch)?;
-            }
-        }
+        self.lease_fence(intent)?;
         // A host command names a core command, or a content action (spec 14.2): the host reporting what happened
         // in its own simulation (a raid's outcome) through a game-defined action, checked and applied atomically.
         let is_action = self.content.actions.iter().any(|a| a.id == intent.action_type);
@@ -1756,7 +1795,9 @@ impl World {
     }
 
     fn execute(&mut self, intent: &Intent) -> Result<Vec<Event>> {
-        let auth_check = if let Some(actor) = &intent.actor_ref {
+        let auth_check = if let Err(e) = self.lease_fence(intent) {
+            Err(e)
+        } else if let Some(actor) = &intent.actor_ref {
             if domain::explicitly_denied(&self.state, actor, &intent.action_type) {
                 Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} is denied {}", intent.action_type)))
             } else if intent.parameters.get("require_authority").and_then(Value::as_bool) == Some(true)
@@ -2938,6 +2979,38 @@ impl World {
                 let rec = param("reservation");
                 let id = rec.get("reservation_id").and_then(Value::as_str).ok_or_else(|| bad("recorded reservation has no id"))?.to_string();
                 self.state.collection_mut("reservations").insert(id, std::sync::Arc::new(rec));
+                return Ok(());
+            }
+            REFUSED_COMMAND => {
+                self.advance_to(tick, None)?;
+                let refused = Intent::from_value(&param("intent"))?;
+                if self.state.receipts.contains_key(&refused.operation_id) {
+                    return Ok(());
+                }
+                let r = self.submit_command(&refused)?;
+                if r.status != Status::Rejected {
+                    return Err(NexusError::new(ErrorCode::Internal, format!("replayed command {} was refused when it was submitted and is {} now", refused.operation_id, r.status.as_str())));
+                }
+                return Ok(());
+            }
+            DECISION_LEASE => {
+                self.advance_to(tick, None)?;
+                let l = param("lease");
+                let scope = l.get("scope").and_then(Value::as_str).ok_or_else(|| bad("recorded lease has no scope"))?.to_string();
+                let epoch = l.get("epoch").and_then(Value::as_int).unwrap_or(0) as u64;
+                if self.decision_leases.current(&scope).is_some_and(|c| c.epoch >= epoch) {
+                    return Ok(());
+                }
+                let lease = nexus::Lease {
+                    scope: scope.clone(),
+                    holder: l.get("holder").and_then(Value::as_str).unwrap_or("").to_string(),
+                    epoch,
+                    active: l.get("active").and_then(Value::as_bool).unwrap_or(true),
+                };
+                let mut leases: Vec<nexus::Lease> = self.decision_leases.iter().filter(|x| x.scope != scope).cloned().collect();
+                leases.push(lease.clone());
+                self.decision_leases.restore(leases);
+                self.log_lease(&lease);
                 return Ok(());
             }
             RESERVATION_DROPPED => {

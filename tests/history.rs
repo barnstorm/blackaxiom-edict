@@ -565,3 +565,24 @@ fn a_reservation_held_through_the_contract_reaches_the_frontiers_it_spans() {
     let replayed = World::replay_from(cfg, c, &cp1, &w.command_log_after(1), 9).unwrap();
     assert_eq!(replayed.state_hash(), live9.0);
 }
+
+/// ED-04.T1: a command refused at admission leaves its rejection receipt in the state (spec 21.1: the receipt of a
+/// command id is stored). The frontiers after the refusal hold it, and a replay refuses it again.
+#[test]
+fn a_command_refused_at_admission_reaches_the_frontiers_after_it() {
+    let (c, cfg) = (food_content(), WorldConfig::new("hist-refused", 3));
+    let mut w = setup_world(cfg.clone(), c.clone());
+    w.step().unwrap();
+    let cp1 = w.record_checkpoint();
+    let live2 = live_at(&mut w, 2);
+    let r = w.submit_command(&cmd("bad:1", "example:not_a_command", Value::map([]))).unwrap();
+    assert_eq!(r.status, Status::Rejected);
+    assert_ne!(w.state_hash(), live2.0, "the rejection receipt is state");
+    let live3 = live_at(&mut w, 3);
+    let live6 = live_at(&mut w, 6);
+    assert_eq!(reconstructed_at(&w, 2), live2);
+    assert_eq!(reconstructed_at(&w, 3), live3);
+    let replayed = World::replay_from(cfg, c, &cp1, &w.command_log_after(1), 6).unwrap();
+    assert_eq!(replayed.state_hash(), live6.0);
+    assert_eq!(replayed.command_status("bad:1").unwrap().status, Status::Rejected);
+}

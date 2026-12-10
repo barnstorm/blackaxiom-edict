@@ -265,3 +265,79 @@ fn ed_at24_at26_at34_authority_transfer_branch_isolation_and_c_abi() {
         edict_destroy(cw);
     }
 }
+
+fn as_actor(id: &str, issuer: &str, actor: &str, epoch: Option<u64>, q: i64) -> Intent {
+    let mut i = cmd(id, "core:produce", Value::map([("account", s("acct:g")), ("resource", s("example:food")), ("quantity", q.into())]));
+    i.issuer_id = issuer.into();
+    i.actor_ref = Some(actor.into());
+    i.execution_epoch = epoch;
+    i
+}
+
+/// BA-CAR-001 NX-01.T2 (EDICT's part), NEXUS 9: "Validate an execution epoch at the actual commit boundary, not only
+/// at dispatch"; AUTH-005; ED-AT-24. A command that names an actor whose decision lease another authority holds is
+/// refused `NOT_AUTHORISED` and commits nothing when it carries no execution epoch, whoever issued it; the holder's
+/// command with its epoch commits; a command admitted under an epoch that a transfer revokes before its tick is
+/// refused at its commit; and a reconstruction of the frontiers reproduces each outcome.
+#[test]
+fn nx01_t2_a_command_for_a_leased_actor_needs_the_holders_epoch_at_admission_and_at_commit() {
+    let mut c = Content::new();
+    c.add_resource("example:food").unwrap();
+    let mut w = World::create(WorldConfig::new("lease_fence", 1), c).unwrap();
+    w.submit_command(&cmd("c:e", "core:create_entity", Value::map([("id", s("agent:gil")), ("type", s("agent"))]))).unwrap();
+    w.submit_command(&cmd("c:a", "core:create_account", Value::map([("id", s("acct:g")), ("owner", s("agent:gil"))]))).unwrap();
+    w.step().unwrap();
+    let lease = w.register_decision_provider("agent:gil", "host:view").unwrap();
+    let journal = w.events().len();
+
+    // No epoch, from another issuer (the host), from the narrative, and from a would-be holder: refused, nothing queued.
+    for (id, issuer) in [("op:host", "host"), ("op:narrative", "session:narrative"), ("op:other", "host:other")] {
+        let r = w.submit_command(&as_actor(id, issuer, "agent:gil", None, 5)).unwrap();
+        assert_eq!((r.status, r.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "{id}");
+        assert!(r.message.contains("agent:gil") && r.message.contains("host:view"), "the refusal names the actor and its holder: {}", r.message);
+    }
+    // The holder's command with its epoch commits.
+    assert_eq!(w.submit_command(&as_actor("op:holder", "host:view", "agent:gil", Some(lease.epoch), 5)).unwrap().status, Status::Queued);
+    w.step().unwrap();
+    assert_eq!(w.command_status("op:holder").unwrap().status, Status::Completed);
+    assert_eq!(w.state().accounts["acct:g"].balance("example:food"), 5, "only the holder's command committed");
+    assert_eq!(w.events().len(), journal + 1);
+    for id in ["op:host", "op:narrative", "op:other"] {
+        assert_eq!(w.command_status(id).unwrap().status, Status::Rejected);
+    }
+    // A command for an actor nobody holds a lease for is admitted as before.
+    w.submit_command(&cmd("c:e2", "core:create_entity", Value::map([("id", s("agent:ann")), ("type", s("agent"))]))).unwrap();
+    w.step().unwrap();
+    let hash3 = w.state_hash();
+    let mut free = as_actor("op:free", "host", "agent:ann", None, 1);
+    free.parameters = Value::map([("event_type", s("example:free"))]);
+    free.action_type = "core:emit".into();
+    assert_eq!(w.submit_command(&free).unwrap().status, Status::Queued);
+
+    // Admitted under the holder's epoch for tick 6; a transfer at tick 3 revokes it before its commit.
+    assert_eq!(w.submit_command(&at(as_actor("op:late", "host:view", "agent:gil", Some(lease.epoch), 7), 6)).unwrap().status, Status::Queued);
+    w.advance_to(3, None).unwrap();
+    let moved = w.transfer_decision_authority("agent:gil", "host:other").unwrap();
+    assert!(moved.epoch > lease.epoch);
+    w.advance_to(6, None).unwrap();
+    let late = w.command_status("op:late").unwrap();
+    assert_eq!((late.status, late.code), (Status::Failed, Some(ErrorCode::NotAuthorised)), "refused at its commit: {}", late.message);
+    assert_eq!(w.state().accounts["acct:g"].balance("example:food"), 5, "the revoked epoch's command committed nothing");
+    // The new holder's command commits.
+    assert_eq!(w.submit_command(&as_actor("op:new", "host:other", "agent:gil", Some(moved.epoch), 2)).unwrap().status, Status::Queued);
+    w.advance_to(8, None).unwrap();
+    assert_eq!(w.state().accounts["acct:g"].balance("example:food"), 7);
+
+    // The lease history is an accepted input: the reconstruction of each frontier gives each outcome again.
+    let q = Value::map([("kind", s("balance")), ("account", s("acct:g")), ("resource", s("example:food"))]);
+    let obs = nexus::Observer::unrestricted("t");
+    assert_eq!(w.query_at_frontier(3, &q, &obs).unwrap().state_hash, hash3, "the frontier of tick 3 holds the refusals of tick 1");
+    let at6 = w.query_at_frontier(6, &q, &obs).unwrap();
+    assert_eq!(at6.page.items[0].get("balance").and_then(Value::as_int), Some(5));
+    assert_eq!(w.query_at_frontier(8, &q, &obs).unwrap().state_hash, w.state_hash());
+}
+
+fn at(mut i: Intent, t: i64) -> Intent {
+    i.effective_tick = Some(t);
+    i
+}
