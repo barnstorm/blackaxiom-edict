@@ -266,6 +266,10 @@ pub struct World {
     history_cache: std::cell::RefCell<Option<(Tick, Box<World>)>>,
     /// Tick at which this world was restored from a checkpoint, if any (`None` when created from genesis).
     restored_from_tick: Option<Tick>,
+    /// The committed revision and event cursor a tick left unchanged: the last executed tick committed nothing, and
+    /// nothing has been committed since. Only then may `advance_to` cross ticks (`Self::settled`). Not state: a
+    /// restored world has none and runs its first tick.
+    settled: Option<(u64, u64)>,
 }
 
 impl Clone for World {
@@ -290,6 +294,7 @@ impl Clone for World {
             history_checkpoints: self.history_checkpoints.clone(),
             history_cache: std::cell::RefCell::new(None),
             restored_from_tick: self.restored_from_tick,
+            settled: self.settled,
         }
     }
 }
@@ -356,6 +361,7 @@ impl World {
             history_checkpoints: BTreeMap::new(),
             history_cache: std::cell::RefCell::new(None),
             restored_from_tick: None,
+            settled: None,
         })
     }
 
@@ -889,8 +895,12 @@ impl World {
 
     pub fn step(&mut self) -> Result<TickResult> {
         let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len(), self.rule_traces.len());
+        let before = (self.state.revision, self.state.next_event_seq);
         match self.step_inner() {
             Ok(r) => {
+                // A tick that committed nothing leaves the next tick the same state to read (`Self::settled`).
+                let after = (self.state.revision, self.state.next_event_seq);
+                self.settled = (before == after).then_some(after);
                 if let Some(mut hook) = self.decision_hook.take() {
                     let res = hook.committed();
                     self.decision_hook = Some(hook);
@@ -917,7 +927,8 @@ impl World {
 
     /// Advances to `target`, tick by tick or, with `WorldConfig::sparse_advancement`, across ticks that have no due
     /// work (EDICT 17 `advance_to`; EDICT 26). The next tick at which work is due is the tick after this one when
-    /// anything is due every tick ([`Self::due_every_tick`]); else the earliest scheduled due tick
+    /// the last tick committed something ([`Self::settled`]) or anything is due every tick
+    /// ([`Self::due_every_tick`]); else the earliest scheduled due tick
     /// ([`Self::next_scheduled_due`]); else none. When the next due tick is beyond the tick after this one, the
     /// clock crosses the idle ticks up to the tick before it (or up to the target); otherwise the next tick runs.
     /// The work limit bounds the ticks the clock moves, crossed or executed, as before.
@@ -932,7 +943,7 @@ impl World {
             if remaining == Some(0) {
                 return Ok(AdvanceResult { tick: self.state.tick, steps, complete: false, executed });
             }
-            let due = if self.cfg.sparse_advancement && !self.due_every_tick() { self.next_scheduled_due() } else { Some(self.state.tick + 1) };
+            let due = if self.cfg.sparse_advancement && self.settled() && !self.due_every_tick() { self.next_scheduled_due() } else { Some(self.state.tick + 1) };
             let cross_to = match due {
                 Some(t) if t > self.state.tick + 1 => Some((t - 1).min(target)),
                 None => Some(target),
@@ -952,6 +963,18 @@ impl World {
             }
         }
         Ok(AdvanceResult { tick: self.state.tick, steps, complete: true, executed })
+    }
+
+    /// Whether the last executed tick committed nothing and nothing was committed since: the revision and the
+    /// event cursor are those that tick left as it found them. What a tick changes in its late phases (a
+    /// resolution, a reaction, a projection) is read by the earlier phases of the next tick, and that work has no
+    /// due tick: a goal a reaction completed, a delivery a reaction queued without delay, a commitment created
+    /// overdue, a projection that reads one defined after it. So the tick after a tick that committed something
+    /// always runs, and a crossing starts only from a state the tick before it has already read and left alone.
+    /// After such a tick the next one differs only in what reads the clock, and each of those has a due tick
+    /// ([`Self::next_scheduled_due`]) or forbids crossing ([`Self::due_every_tick`]).
+    fn settled(&self) -> bool {
+        self.settled == Some((self.state.revision, self.state.next_event_seq))
     }
 
     /// Moves the clock to `to` across ticks that have no due work. Each crossed tick would have committed nothing
@@ -2335,6 +2358,7 @@ impl World {
             history_checkpoints: BTreeMap::new(),
             history_cache: std::cell::RefCell::new(None),
             restored_from_tick: Some(restored_tick),
+            settled: None,
         })
     }
 
