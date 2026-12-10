@@ -259,6 +259,76 @@ fn a_history_query_meets_its_budget() {
     assert!(suffix_bytes < full_bytes, "suffix checkpoint must be smaller than full-log checkpoint");
 }
 
+/// ED-04.T3 on the long-duration reference workload: the spec 26 benchmark population (1,000 individuals with
+/// accounts, goals and four relationships each; a content action due for a rotating tenth of them each tick, so 100
+/// intents resolve a tick) over 2,000 ticks, a checkpoint recorded every 100 ticks. A historical query at an early
+/// frontier (tick 125) and a late one (tick 1,925), each a 25-tick reconstruction from the checkpoint before it when
+/// cold and the cached reconstruction when warm, gives the state the world had at that tick. The checkpoints a
+/// world keeps for these queries hold the state of their frontier and not another copy of the journal, so what they
+/// retain grows with the checkpoints' states and not with checkpoints times the journal. The budgets and the
+/// measurements are in `audit/ba-car-001/BUDGETS.md` under ED-04.T3.
+#[test]
+#[ignore]
+fn a_long_run_history_query_and_its_retained_storage_meet_their_budgets() {
+    use edict::benchmark::{self, Workload};
+    const TICKS: i64 = 2_000;
+    const INTERVAL: i64 = 100;
+    let (early, late) = (125, 1_925);
+    let wl = Workload::new(1_000, 4, 10, TICKS);
+    let mut cfg = WorldConfig::new("bench", 1);
+    cfg.max_events_per_tick = usize::MAX;
+    let mut w = World::create(cfg, benchmark::content(wl.frequency).unwrap()).unwrap();
+    benchmark::setup(&mut w, &wl).unwrap();
+    let mut live = std::collections::BTreeMap::new();
+    let mut checkpoint_state_bytes = 0usize;
+    let run = Instant::now();
+    while w.state().tick < TICKS {
+        w.step().unwrap();
+        let t = w.state().tick;
+        if t == early || t == late {
+            live.insert(t, w.state_hash());
+        }
+        if t % INTERVAL == 0 {
+            w.record_checkpoint();
+            checkpoint_state_bytes += json::encode(&w.state().to_value()).len();
+        }
+    }
+    let run_ms = run.elapsed().as_millis();
+
+    let obs = Observer::unrestricted("bench");
+    let q = Value::map([("kind", "balance".into()), ("account", "account:person:0".into()), ("resource", benchmark::FOOD.into())]);
+    let timed = |tick: i64| {
+        let t0 = Instant::now();
+        let res = w.query_at_frontier(tick, &q, &obs).unwrap();
+        let us = t0.elapsed().as_micros();
+        assert_eq!(res.tick, tick);
+        assert_eq!(res.state_hash, live[&tick], "the frontier of tick {tick} is the state the world had at that tick");
+        us
+    };
+    let (early_cold, early_warm) = (timed(early), timed(early));
+    let (late_cold, late_warm) = (timed(late), timed(late));
+    let fp = w.history_footprint();
+    let peak = benchmark::memory().map_or(0, |m| m.peak_working_set_bytes);
+    eprintln!(
+        "ED-04.T3 long run: ticks={TICKS} interval={INTERVAL} run_ms={run_ms} early_cold_us={early_cold} early_warm_us={early_warm}          late_cold_us={late_cold} late_warm_us={late_warm} checkpoints={} checkpoint_bytes={} checkpoint_state_bytes={checkpoint_state_bytes}          journal_events={} journal_bytes={} peak_working_set={peak}",
+        fp.checkpoints, fp.checkpoint_bytes, fp.journal_events, fp.journal_bytes
+    );
+    assert_eq!(fp.checkpoints, (TICKS / INTERVAL) as usize);
+    assert!(
+        fp.checkpoint_bytes <= checkpoint_state_bytes,
+        "the recorded checkpoints retain {} bytes, more than the {checkpoint_state_bytes} bytes of their frontiers' states: each keeps another copy of the journal",
+        fp.checkpoint_bytes
+    );
+    // Approved budgets (BUDGETS.md, ED-04.T3, long-duration workload; 1.5 times the worst corrected release run).
+    assert!(early_cold <= 2_049_537, "cold query at the early frontier {early_cold} us exceeds 2049537 us");
+    assert!(early_warm <= 206_106, "warm query at the early frontier {early_warm} us exceeds 206106 us");
+    assert!(late_cold <= 10_206_988, "cold query at the late frontier {late_cold} us exceeds 10206988 us");
+    assert!(late_warm <= 1_429_827, "warm query at the late frontier {late_warm} us exceeds 1429827 us");
+    assert!(fp.checkpoint_bytes <= 989_718_502, "retained checkpoints {} bytes exceed 989718502 bytes", fp.checkpoint_bytes);
+    assert!(fp.journal_bytes <= 117_129_681, "journal {} bytes exceeds 117129681 bytes", fp.journal_bytes);
+    assert!(peak <= 6_509_672_448, "peak working set {peak} bytes exceeds 6509672448 bytes");
+}
+
 /// ED-04.T1 after a restore: the checkpoint a world was restored from is a recorded frontier. A query at a frontier
 /// after it is reconstructed from that checkpoint and the log after it, with its lineage; a frontier before it is no
 /// longer available and is refused as stale, never answered from a world rebuilt without its history.

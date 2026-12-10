@@ -349,6 +349,28 @@ pub struct LineageRef {
     pub correlation_id: Option<String>,
 }
 
+/// A checkpoint a world keeps for its historical queries (BA-CAR-001 ED-04.T3): the state of its frontier, shared,
+/// and how much of the world's journal and accepted-input log it had. The journal and the log are the world's own and
+/// only grow between units of work (a failed unit takes back only what it added), so their prefix at the checkpoint is
+/// still there: the checkpoint does not keep another copy of them, as an exported checkpoint does.
+#[derive(Clone)]
+struct HistoryPoint {
+    state: std::sync::Arc<State>,
+    journal_len: usize,
+    log_len: usize,
+}
+
+/// What a world retains for its historical queries (BA-CAR-001 ED-04.T3): the recorded checkpoints and the bytes they
+/// hold (the canonical JSON of the state each holds; in memory, the records the states have in common are shared),
+/// and the journal and its bytes. Measured, not state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryFootprint {
+    pub checkpoints: usize,
+    pub checkpoint_bytes: usize,
+    pub journal_events: usize,
+    pub journal_bytes: usize,
+}
+
 /// Result of querying authoritative state at a recorded frontier (`World::query_at`; BA-CAR-001 ED-04.T1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoricalQueryResult {
@@ -386,9 +408,10 @@ pub struct World {
     rules_by_event: BTreeMap<String, Vec<usize>>,
     /// Checkpoints recorded for historical reconstruction (`record_checkpoint`, `query_at`; BA-CAR-001 ED-04).
     /// Keyed by the checkpoint's tick and whether inputs had already been accepted at that tick when it was taken
-    /// (1) or not (0): only a checkpoint of the first kind is the frontier of its tick; one of the second kind holds
-    /// what came after that frontier and serves only the frontiers after it.
-    history_checkpoints: BTreeMap<(Tick, u8), Value>,
+    /// (1) or not (0): only one taken before any (0) is the frontier of its tick; one taken after them holds what came
+    /// after that frontier and serves only the frontiers after it. Each keeps the state of its frontier and how much
+    /// of the journal and the log it had, not an export of them ([`HistoryPoint`]; ED-04.T3).
+    history_checkpoints: BTreeMap<(Tick, u8), HistoryPoint>,
     /// Single-entry cache of the most recent historical reconstruction (non-authoritative; never hashed).
     history_cache: std::cell::RefCell<Option<(Tick, Box<World>)>>,
     /// Tick at which this world was restored from a checkpoint, if any (`None` when created from genesis).
@@ -2889,13 +2912,26 @@ impl World {
         Value::Map(body)
     }
 
-    /// Records a checkpoint at the current frontier for later historical queries (`query_at`) and returns it.
+    /// Records a checkpoint at the current frontier for later historical queries (`query_at`) and returns it. The
+    /// world keeps the state it was written from and the length of its journal and log then, not the export: the
+    /// journal and the log are its own, so a reconstruction from it reads their prefixes ([`Self::restore_point`]).
     pub fn record_checkpoint(&mut self) -> Value {
         let cp = self.export_checkpoint();
         let tick = self.state.tick;
         let after_inputs = self.log_accepted.last().is_some_and(|&a| a >= tick);
-        self.history_checkpoints.insert((tick, after_inputs as u8), cp.clone());
+        let point = HistoryPoint { state: std::sync::Arc::new(self.state.clone()), journal_len: self.journal.len(), log_len: self.log.len() };
+        self.history_checkpoints.insert((tick, after_inputs as u8), point);
         cp
+    }
+
+    /// What this world retains for its historical queries ([`HistoryFootprint`]).
+    pub fn history_footprint(&self) -> HistoryFootprint {
+        HistoryFootprint {
+            checkpoints: self.history_checkpoints.len(),
+            checkpoint_bytes: self.history_checkpoints.values().map(|p| json::encode(&p.state.to_value()).len()).sum(),
+            journal_events: self.journal.len(),
+            journal_bytes: self.journal.iter().map(|e| json::encode(&e.to_value()).len()).sum(),
+        }
     }
 
     pub fn restore(cfg: WorldConfig, content: Content, checkpoint: &Value) -> Result<World> {
@@ -2962,7 +2998,8 @@ impl World {
         // The checkpoint a world is restored from is a recorded frontier of it: a later historical query replays
         // from it with the log after it. What lies before it is not retained here (`query_at_frontier`).
         let after_inputs = log_accepted.iter().any(|&a| a >= restored_tick);
-        let history_checkpoints = BTreeMap::from([((restored_tick, after_inputs as u8), checkpoint.clone())]);
+        let point = HistoryPoint { state: std::sync::Arc::new(st.clone()), journal_len: journal.len(), log_len: log.len() };
+        let history_checkpoints = BTreeMap::from([((restored_tick, after_inputs as u8), point)]);
         Ok(World {
             cfg,
             content,
@@ -3218,11 +3255,7 @@ impl World {
             ));
         }
         let mut reconstructed = match self.history_checkpoints.range(..=(target_tick, 0)).next_back() {
-            Some((_, cp_val)) => {
-                let mut w = World::restore(self.cfg.clone(), self.content.clone(), cp_val)?;
-                w.attach_modules(self.modules.clone())?;
-                w
-            }
+            Some((_, point)) => self.restore_point(point)?,
             None => {
                 if self.restored_from_tick.is_some() {
                     return Err(NexusError::new(
@@ -3250,6 +3283,46 @@ impl World {
         }
         reconstructed.advance_to(target_tick, None)?;
         Ok(reconstructed)
+    }
+
+    /// The world restored from a checkpoint this world recorded: what [`Self::restore`] gives for the checkpoint
+    /// [`Self::export_checkpoint`] wrote then (its state, the journal to its cursor, the accepted inputs it carried),
+    /// built from the state it kept and the prefixes of this world's journal and log, with the modules attached.
+    fn restore_point(&self, point: &HistoryPoint) -> Result<World> {
+        let tick = point.state.tick;
+        let (log, log_accepted): (Vec<Intent>, Vec<Tick>) = self.log[..point.log_len]
+            .iter()
+            .zip(&self.log_accepted[..point.log_len])
+            .filter(|(i, _)| self.cfg.checkpoint_full_log || in_suffix(i, tick))
+            .map(|(i, a)| (i.clone(), *a))
+            .unzip();
+        let after_inputs = log_accepted.iter().any(|&a| a >= tick);
+        let mut w = World {
+            cfg: self.cfg.clone(),
+            content: self.content.clone(),
+            state: (*point.state).clone(),
+            journal: self.journal[..point.journal_len].to_vec(),
+            log,
+            log_accepted,
+            tick_events: 0,
+            modules: ModuleRegistry::default(),
+            traces: Vec::new(),
+            rule_traces: Vec::new(),
+            decision_hook: None,
+            decision_observer: Observer::unrestricted("edict:decision"),
+            current_phase: 0,
+            decision_leases: nexus::LeaseManager::new(),
+            rules_by_event: self.rules_by_event.clone(),
+            history_checkpoints: BTreeMap::from([((tick, after_inputs as u8), point.clone())]),
+            history_cache: std::cell::RefCell::new(None),
+            restored_from_tick: Some(tick),
+            recorded_decisions: BTreeMap::new(),
+            fault: None,
+            commit_points: 0,
+            settled: None,
+        };
+        w.attach_modules(self.modules.clone())?;
+        Ok(w)
     }
 
     /// Installs modules in dependency order. Modules with persisted state (after `restore`) have it restored,
