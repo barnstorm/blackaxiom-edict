@@ -1963,6 +1963,10 @@ impl World {
                             continue;
                         }
                     }
+                    // A fact is read by who holds its policy (Addendum 01 E8).
+                    if coll == "facts" && !domain::fact_readable(r, observer) {
+                        continue;
+                    }
                     if coll == "beliefs" && !privileged {
                         let holder = r.get("holder").and_then(Value::as_str).unwrap_or("");
                         if holder != observer.id && !observer.may_read(&format!("belief:{holder}")) {
@@ -2671,11 +2675,14 @@ impl World {
         let rev = self.revision();
         let authority = self.instance_id();
         let items = match sq {
+            // Facts the observer may read (Addendum 01 E8): a fact whose policy the observer does not hold is not
+            // in the answer, whichever of these queries asks for it.
             nexus::SharedQuery::Facts { subject, predicate } => self
                 .state
                 .recs("facts")
                 .filter(|(_, f)| {
-                    f.get("kind").and_then(Value::as_str) != Some("historical")
+                    domain::fact_readable(f, observer)
+                        && f.get("kind").and_then(Value::as_str) != Some("historical")
                         && f.get("superseded_by").map_or(true, |x| *x == Value::Null)
                         && subject.as_deref().map_or(true, |s| f.get("subject").and_then(Value::as_str) == Some(s))
                         && predicate.as_deref().map_or(true, |p| f.get("predicate").and_then(Value::as_str) == Some(p))
@@ -2714,7 +2721,10 @@ impl World {
                     Vec::new()
                 } else if let Some(v) = self.state.entities.get(&entity_id).and_then(|e| e.attrs.get(&key)) {
                     vec![Value::map([("value", v.clone())])]
-                } else if let Some(v) = RECORD_COLLECTIONS.iter().find_map(|c| self.state.rec(c, &entity_id).and_then(|r| r.get(&key)).cloned()) {
+                } else if let Some(v) = RECORD_COLLECTIONS
+                    .iter()
+                    .find_map(|c| self.state.rec(c, &entity_id).filter(|r| *c != "facts" || domain::fact_readable(r, observer)).and_then(|r| r.get(&key)).cloned())
+                {
                     vec![Value::map([("value", v)])]
                 } else {
                     Vec::new()
@@ -2746,19 +2756,21 @@ impl World {
                     self.state
                         .recs("facts")
                         .find(|(_, f)| {
-                            f.get("subject").and_then(Value::as_str) == Some(subj)
+                            domain::fact_readable(f, observer)
+                                && f.get("subject").and_then(Value::as_str) == Some(subj)
                                 && f.get("predicate").and_then(Value::as_str) == Some(predicate.as_str())
                                 && f.get("kind").and_then(Value::as_str) != Some("historical")
                                 && f.get("superseded_by").map_or(true, |x| *x == Value::Null)
                         })
                         .and_then(|(_, f)| f.get("value").cloned())
                 } else if let Some(f) = self.state.rec("facts", &predicate) {
-                    f.get("value").cloned()
+                    f.get("value").filter(|_| domain::fact_readable(f, observer)).cloned()
                 } else if let Some((subj, pred)) = predicate.rsplit_once('.') {
                     self.state
                         .recs("facts")
                         .find(|(_, f)| {
-                            f.get("subject").and_then(Value::as_str) == Some(subj)
+                            domain::fact_readable(f, observer)
+                                && f.get("subject").and_then(Value::as_str) == Some(subj)
                                 && f.get("predicate").and_then(Value::as_str) == Some(pred)
                                 && f.get("kind").and_then(Value::as_str) != Some("historical")
                                 && f.get("superseded_by").map_or(true, |x| *x == Value::Null)

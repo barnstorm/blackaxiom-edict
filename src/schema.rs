@@ -318,13 +318,13 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         command: "core:define_fact",
-        summary: "Define a predicate: its cardinality and whether its facts are current or historical",
-        params: &[req("predicate", "predicate"), opt("cardinality", "string"), opt("kind", "string")],
+        summary: "Define a predicate: its cardinality, whether its facts are current or historical, and the observer policy that reads them (everyone when none is named)",
+        params: &[req("predicate", "predicate"), opt("cardinality", "string"), opt("kind", "string"), opt("visibility", "string")],
         emits: &["fact.defined"],
     },
     CommandSpec {
         command: "core:assert_fact",
-        summary: "Assert a fact about a subject, or a correction of an earlier fact",
+        summary: "Assert a fact about a subject, or a correction of an earlier fact; read by its own observer policy, else that of the fact it corrects, else its definition's",
         params: &[
             opt("id", "new_id"),
             req("subject", "string"),
@@ -335,6 +335,7 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
             opt("valid_until", "integer"),
             opt("source_event", "string"),
             opt("corrects", "record"),
+            opt("visibility", "string"),
         ],
         emits: &["fact.asserted", "fact.corrected"],
     },
@@ -439,10 +440,15 @@ pub enum NameShape {
     ListField(&'static str),
 }
 
-/// Core parameters whose catalog kind is general (`string`, `map`) and which hold shared names all the same.
+/// Parameters whose catalog kind is general (`string`, `map`) and which hold shared names all the same.
 /// Their catalog kinds are left as they are, because tools build their controls from them.
-const NAMING_CORE_PARAMS: &[(&str, &str, &str)] =
-    &[("core:set_attr", "key", "attribute"), ("core:create_entity", "attrs", "attribute_map"), (EMIT, "visibility", "observer_policy")];
+const NAMING_CORE_PARAMS: &[(&str, &str, &str)] = &[
+    ("core:set_attr", "key", "attribute"),
+    ("core:create_entity", "attrs", "attribute_map"),
+    (EMIT, "visibility", "observer_policy"),
+    ("core:define_fact", "visibility", "observer_policy"),
+    ("core:assert_fact", "visibility", "observer_policy"),
+];
 
 /// The kind of shared symbol a command parameter names, and how it holds the names. `None` for a parameter that
 /// names no shared symbol: the identifier of one record, a number, free text.

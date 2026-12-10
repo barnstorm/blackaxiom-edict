@@ -64,7 +64,21 @@ fn duplicate(m: String) -> NexusError {
 }
 
 fn ev(t: &str, subjects: Vec<String>, payload: Value) -> Pending {
-    Pending { event_type: t.into(), subjects, payload, visibility: "public".into() }
+    Pending { event_type: t.into(), subjects, payload, visibility: PUBLIC.into() }
+}
+
+/// The observer policy every observer holds: NEXUS's name (`nexus::provider::PUBLIC_POLICY`).
+const PUBLIC: &str = nexus::provider::PUBLIC_POLICY;
+
+/// The observer policy of a fact record or a fact definition (Addendum 01 E8): the one it names, else public. A
+/// fact's own policy is the one its assertion named, else that of the fact it corrects, else its definition's.
+pub fn fact_visibility(record: &Value) -> &str {
+    record.get("visibility").and_then(Value::as_str).unwrap_or(PUBLIC)
+}
+
+/// Whether `observer` may read a fact record: it holds the fact's policy (NEXUS 8, the one rule of scoped reads).
+pub fn fact_readable(fact: &Value, observer: &nexus::Observer) -> bool {
+    observer.may_read(fact_visibility(fact))
 }
 
 fn s_of(p: &Value, k: &str) -> Result<String> {
@@ -302,11 +316,13 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
             if !matches!(s_opt(p, "kind")?.as_deref(), None | Some("current") | Some("historical")) {
                 return Err(bad("kind must be current or historical"));
             }
+            s_opt(p, "visibility")?;
         }
         "core:assert_fact" => {
             if !matches!(s_opt(p, "kind")?.as_deref(), None | Some("current") | Some("historical")) {
                 return Err(bad("kind must be current or historical"));
             }
+            s_opt(p, "visibility")?;
             if let (Some(a), Some(b)) = (i_opt(p, "valid_from")?, i_opt(p, "valid_until")?) {
                 if b < a {
                     return Err(bad("valid_until must not be before valid_from"));
@@ -1087,7 +1103,12 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
             }
             let cardinality = s_opt(p, "cardinality")?.unwrap_or_else(|| "many".into());
             let kind = s_opt(p, "kind")?.unwrap_or_else(|| "current".into());
-            s.put_new("fact_definitions", &id, "fact_definition", vec![("predicate", predicate.as_str().into()), ("cardinality", cardinality.as_str().into()), ("kind", kind.as_str().into())]);
+            let mut fields = vec![("predicate", predicate.as_str().into()), ("cardinality", cardinality.as_str().into()), ("kind", kind.as_str().into())];
+            // Who may read the facts of this predicate (Addendum 01 E8). Left out when everyone may.
+            if let Some(v) = s_opt(p, "visibility")?.filter(|v| v != PUBLIC) {
+                fields.push(("visibility", v.as_str().into()));
+            }
+            s.put_new("fact_definitions", &id, "fact_definition", fields);
             Ok(vec![ev("fact.defined", vec![id.clone()], Value::map([("id", id.as_str().into()), ("predicate", predicate.as_str().into())]))])
         }
         "core:assert_fact" => {
@@ -1120,32 +1141,46 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
                     return Err(duplicate(format!("{subject} already has a current {predicate} fact ({fid}); update it instead")));
                 }
             }
+            // Who may read the fact (Addendum 01 E8): the policy the assertion names, else that of the fact it
+            // corrects, else its definition's, else everyone. Kept on the record only when it is not everyone.
+            let visibility = match s_opt(p, "visibility")? {
+                Some(v) => v,
+                None => corrects
+                    .as_deref()
+                    .and_then(|c| s.rec("facts", c))
+                    .or(def.as_ref())
+                    .map_or(PUBLIC, fact_visibility)
+                    .to_string(),
+            };
             let id = new_id(s, "fact", "facts", s_opt(p, "id")?)?;
             let opt_int = |k: &str| -> Result<Value> { Ok(i_opt(p, k)?.map_or(Value::Null, Value::from)) };
-            s.put_new(
-                "facts",
-                &id,
-                "fact",
-                vec![
-                    ("subject", subject.as_str().into()),
-                    ("predicate", predicate.as_str().into()),
-                    ("value", p.get("value").cloned().unwrap_or(Value::Unknown)),
-                    ("kind", kind.as_str().into()),
-                    ("valid_from", opt_int("valid_from")?),
-                    ("valid_until", opt_int("valid_until")?),
-                    ("source_event", s_opt(p, "source_event")?.map_or(Value::Null, Value::from)),
-                    ("corrects", corrects.as_deref().map_or(Value::Null, Value::from)),
-                    ("superseded_by", Value::Null),
-                    ("asserted_tick", tick.into()),
-                ],
-            );
+            let mut fields = vec![
+                ("subject", subject.as_str().into()),
+                ("predicate", predicate.as_str().into()),
+                ("value", p.get("value").cloned().unwrap_or(Value::Unknown)),
+                ("kind", kind.as_str().into()),
+                ("valid_from", opt_int("valid_from")?),
+                ("valid_until", opt_int("valid_until")?),
+                ("source_event", s_opt(p, "source_event")?.map_or(Value::Null, Value::from)),
+                ("corrects", corrects.as_deref().map_or(Value::Null, Value::from)),
+                ("superseded_by", Value::Null),
+                ("asserted_tick", tick.into()),
+            ];
+            if visibility != PUBLIC {
+                fields.push(("visibility", visibility.as_str().into()));
+            }
+            s.put_new("facts", &id, "fact", fields);
+            let seen_by = |mut e: Pending| {
+                e.visibility = visibility.clone();
+                e
+            };
             let mut out = Vec::new();
             if let Some(c) = &corrects {
                 // The corrected record stays as it was; only the link to its correction is added (spec 20).
                 s.update("facts", c, vec![("superseded_by", id.as_str().into())]);
-                out.push(ev("fact.corrected", vec![c.clone(), id.clone()], Value::map([("fact", c.as_str().into()), ("correction", id.as_str().into())])));
+                out.push(seen_by(ev("fact.corrected", vec![c.clone(), id.clone()], Value::map([("fact", c.as_str().into()), ("correction", id.as_str().into())]))));
             }
-            out.insert(0, ev("fact.asserted", vec![id.clone()], Value::map([("id", id.as_str().into()), ("kind", kind.as_str().into())])));
+            out.insert(0, seen_by(ev("fact.asserted", vec![id.clone()], Value::map([("id", id.as_str().into()), ("kind", kind.as_str().into())]))));
             Ok(out)
         }
         "core:update_fact" => {
@@ -1154,8 +1189,9 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
                 return Err(transition_err(format!("{id} records historical state and cannot change; assert a correction that names it in corrects")));
             }
             let val = p.get("value").cloned().unwrap_or(Value::Unknown);
+            let visibility = fact_visibility(need(s, "facts", &id)?).to_string();
             s.update("facts", &id, vec![("value", val.clone())]);
-            Ok(vec![ev("fact.updated", vec![id.clone()], Value::map([("id", id.as_str().into()), ("value", val)]))])
+            Ok(vec![Pending { visibility, ..ev("fact.updated", vec![id.clone()], Value::map([("id", id.as_str().into()), ("value", val)])) }])
         }
         "core:create_channel" => {
             let id = new_id(s, "channel", "channels", s_opt(p, "id")?)?;
@@ -1182,7 +1218,7 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
             let ch = need(s, "channels", &ch_id)?.clone();
             active_individual(s, &sender)?;
             active_individual(s, &recipient)?;
-            need(s, "facts", &fact)?;
+            let visibility = fact_visibility(need(s, "facts", &fact)?).to_string();
             let allowed_senders = ch.get("senders").and_then(Value::as_list).unwrap_or(&[]);
             if !allowed_senders.is_empty() && !allowed_senders.iter().any(|x| x.as_str() == Some(sender.as_str())) {
                 return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{sender} cannot send on {ch_id}")));
@@ -1218,18 +1254,22 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, cmd: &str, p: &Value, 
                     ("status", "pending".into()),
                 ],
             );
-            Ok(vec![ev(
-                "information.transmitted",
-                vec![did.clone(), sender.clone(), recipient.clone()],
-                Value::map([
-                    ("id", did.as_str().into()),
-                    ("delivery_tick", delivery_tick.into()),
-                    ("channel", ch_id.as_str().into()),
-                    ("sender", sender.as_str().into()),
-                    ("recipient", recipient.as_str().into()),
-                    ("fact", fact.as_str().into()),
-                ]),
-            )])
+            // The message names the fact: it is read by who may read the fact.
+            Ok(vec![Pending {
+                visibility,
+                ..ev(
+                    "information.transmitted",
+                    vec![did.clone(), sender.clone(), recipient.clone()],
+                    Value::map([
+                        ("id", did.as_str().into()),
+                        ("delivery_tick", delivery_tick.into()),
+                        ("channel", ch_id.as_str().into()),
+                        ("sender", sender.as_str().into()),
+                        ("recipient", recipient.as_str().into()),
+                        ("fact", fact.as_str().into()),
+                    ]),
+                )
+            }])
         }
         "core:set_belief" => {
             // What the belief is about (spec 13.2: a proposition): a fact record, or what the holder asserts in its
@@ -1709,6 +1749,9 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
         let subject = s.rec("facts", &fact).map(|f| field_str(f, "subject").to_string()).unwrap_or_default();
         let predicate = s.rec("facts", &fact).map(|f| field_str(f, "predicate").to_string()).unwrap_or_default();
         let value = s.rec("facts", &fact).and_then(|f| f.get("value")).cloned().unwrap_or(Value::Unknown);
+        // A fact not everyone may read was told to the recipient alone: what arrived is the recipient's to read
+        // (Addendum 01 E8: disclose), as the belief it became is.
+        let delivered_to = if s.rec("facts", &fact).map_or(PUBLIC, fact_visibility) == PUBLIC { PUBLIC.to_string() } else { belief_policy(&recipient) };
         let bid = format!("belief:{recipient}:{fact}");
         let new = if let Some(b) = s.rec("beliefs", &bid) {
             let mut sources: Vec<Value> = b.get("sources").and_then(Value::as_list).unwrap_or(&[]).to_vec();
@@ -1758,22 +1801,25 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
         // fact is about, and how strongly the message carried it.
         // And what it says: the fact's predicate and value, with who sent it and whose word it is.
         let sender = field_str(&d, "sender").to_string();
-        out.push(ev(
-            "information.delivered",
-            vec![id.clone(), recipient.clone(), fact.clone()],
-            Value::map([
-                ("id", id.as_str().into()),
-                ("channel", channel.as_str().into()),
-                ("recipient", recipient.as_str().into()),
-                ("fact", fact.as_str().into()),
-                ("subject", subject.as_str().into()),
-                ("predicate", predicate.as_str().into()),
-                ("value", value),
-                ("sender", sender.as_str().into()),
-                ("source", source.as_str().into()),
-                ("confidence", conf.into()),
-            ]),
-        ));
+        out.push(Pending {
+            visibility: delivered_to,
+            ..ev(
+                "information.delivered",
+                vec![id.clone(), recipient.clone(), fact.clone()],
+                Value::map([
+                    ("id", id.as_str().into()),
+                    ("channel", channel.as_str().into()),
+                    ("recipient", recipient.as_str().into()),
+                    ("fact", fact.as_str().into()),
+                    ("subject", subject.as_str().into()),
+                    ("predicate", predicate.as_str().into()),
+                    ("value", value),
+                    ("sender", sender.as_str().into()),
+                    ("source", source.as_str().into()),
+                    ("confidence", conf.into()),
+                ]),
+            )
+        });
     }
     out
 }
