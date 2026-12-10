@@ -286,3 +286,78 @@ fn a_change_late_in_a_tick_is_followed_by_the_tick_that_reads_it() {
     assert_eq!(sparse.state_hash(), reference.state_hash());
     assert!(rs.executed < 10, "the idle ticks are still crossed: {} executed of 39", rs.executed);
 }
+
+/// ED-02.T1 to T3 over every kind of boundary BA-CAR-001 names: scheduled work (a queued command, phase work, an
+/// interval rule), a continuous rate (a decaying relationship, which runs every tick until it has decayed), threshold
+/// crossings in time (a task's expiry, a commitment falling overdue, a goal's deadline, a delayed delivery), a random
+/// event (an interval rule that draws), and external inputs (a command and a task result submitted between two
+/// advances). The sparse path commits the same events at the same ticks with the same draws, and still crosses
+/// what is idle.
+#[test]
+fn every_kind_of_boundary_is_kept() {
+    let mut c = Content::new();
+    c.add_resource("example:food").unwrap();
+    // A random event: every 11 ticks one draw from the `weather` stream; a 0 or 1 of 3 is a storm.
+    c.add_rule(&json::parse(
+        r#"{"id":"example:weather","trigger":{"scheduled":{"every":11}},
+            "condition":{"op":"lt","args":[{"rand":{"stream":"weather","bound":3}},2]},
+            "effects":[{"type":"core:emit","args":{"event_type":"example:storm"}}]}"#,
+    ).unwrap()).unwrap();
+    let run = |sparse: bool| {
+        let mut w = account_world(sparse, c.clone());
+        let setup = vec![
+            ("s:a", "core:create_individual", Value::map([("id", "person:a".into()), ("display_name", "A".into())])),
+            ("s:b", "core:create_individual", Value::map([("id", "person:b".into()), ("display_name", "B".into())])),
+            // A continuous rate: trust decays by 2 a tick from 520 to 500, ten ticks of work with no due tick.
+            ("s:dim", "core:define_dimension", Value::map([("name", "trust".into()), ("min", 0.into()), ("max", 1000.into()), ("initial", 500.into()), ("decay", 2.into())])),
+            // Thresholds in time.
+            ("s:task", "core:create_external_task", Value::map([("id", "task:haul".into()), ("kind", "example:haul".into()), ("expires_tick", 61.into())])),
+            ("s:task2", "core:create_external_task", Value::map([("id", "task:mend".into()), ("kind", "example:mend".into()), ("expires_tick", 190.into())])),
+            ("s:owe", "core:create_commitment", Value::map([("id", "commitment:1".into()), ("debtor", "person:a".into()), ("creditor", "person:b".into()), ("resource", "example:food".into()), ("quantity", 1.into()), ("due_tick", 83.into())])),
+            ("s:goal", "core:set_goal", Value::map([("individual", "person:a".into()), ("name", "example:wait".into()), ("deadline_tick", 97.into())])),
+            ("s:fd", "core:define_fact", Value::map([("predicate", "example:open".into())])),
+            ("s:f", "core:assert_fact", Value::map([("id", "fact:open".into()), ("subject", "store:a".into()), ("predicate", "example:open".into()), ("value", true.into())])),
+            ("s:ch", "core:create_channel", Value::map([("id", "channel:post".into()), ("delay", 9.into())])),
+        ];
+        for (id, ty, params) in &setup {
+            assert_eq!(w.submit_command(&cmd(id, ty, params.clone())).unwrap().status, Status::Queued, "{id}");
+        }
+        w.step().unwrap();
+        for (id, _, _) in &setup {
+            assert_eq!(w.command_status(id).unwrap().status, Status::Completed, "{id}: {}", w.command_status(id).unwrap().message);
+        }
+        // Scheduled work: a queued command, phase work, and a delivery sent at 40 that arrives at 49.
+        w.submit_command(&at(cmd("q:trust", "core:set_dimension", Value::map([("from", "person:a".into()), ("to", "person:b".into()), ("dimension", "trust".into()), ("value", 520.into())])), 20)).unwrap();
+        w.submit_command(&at(cmd("q:tell", "core:transmit_information", Value::map([("channel", "channel:post".into()), ("sender", "person:a".into()), ("recipient", "person:b".into()), ("fact", "fact:open".into())])), 40)).unwrap();
+        w.schedule_work(70, edict::Phase::Periodic, 0, cmd("w:70", "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 1.into())]))).unwrap();
+        let first = w.advance_to(120, None).unwrap();
+        // External inputs between two advances: a command for a later tick, and the host's answer to a task.
+        w.submit_command(&produce("x:150", 150, 2)).unwrap();
+        w.submit_command(&at(cmd("x:mend", "core:resolve_external_task", Value::map([("task", "task:mend".into()), ("idempotency_key", "k1".into()), ("result", Value::map([("done", true.into())]))])), 160)).unwrap();
+        let second = w.advance_to(200, None).unwrap();
+        assert!(first.complete && second.complete);
+        (first.executed + second.executed, w)
+    };
+    let (executed, sparse) = run(true);
+    let (all, reference) = run(false);
+    assert_eq!(all, 199);
+    let ticks_of = |w: &World, ty: &str| -> Vec<i64> { w.events().iter().filter(|e| e.event_type == ty).map(|e| e.tick).collect() };
+    // The reference path says when each boundary falls; the values are the test's, not the engine's.
+    let decay: Vec<i64> = std::iter::once(20).chain(20..=29).collect();
+    assert_eq!(ticks_of(&reference, "relationship.dimension_changed"), decay, "set to 520 in the command phase of 20, then ten decays by 2 in the periodic phase of 20 to 29");
+    assert_eq!(ticks_of(&reference, "task.expired"), vec![61]);
+    assert_eq!(ticks_of(&reference, "commitment.expired"), vec![84], "overdue at the tick after its due tick");
+    assert_eq!(ticks_of(&reference, "goal.expired"), vec![97]);
+    assert_eq!(ticks_of(&reference, "information.delivered"), vec![49], "sent at 40 over a channel with a delay of 9");
+    assert_eq!(ticks_of(&reference, "resource.produced"), vec![1, 70, 150]);
+    assert_eq!(ticks_of(&reference, "task.resolved"), vec![160]);
+    assert!(!ticks_of(&reference, "example:storm").is_empty() && ticks_of(&reference, "example:storm").iter().all(|t| t % 11 == 0));
+    assert_eq!(reference.state().rng["weather"].draws, 18, "one draw at each of 11, 22, ..., 198");
+    // The sparse path: the same events, order, draws and state.
+    assert_eq!(order(&sparse), order(&reference));
+    assert_eq!(sparse.state().rng["weather"].draws, 18);
+    assert_eq!((sparse.state_hash(), sparse.journal_hash()), (reference.state_hash(), reference.journal_hash()));
+    sparse.check_invariants().unwrap();
+    assert!(executed < 80, "the idle ticks are crossed: {executed} executed of 199");
+    assert!(executed >= 10 + 18, "the ten ticks of the decay and the eighteen draws each ran: {executed}");
+}
