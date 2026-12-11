@@ -319,10 +319,16 @@ guidance 6). EDICT's part of that is three functions. None of them changes what 
 loads with no vocabulary at all.
 
 - `edict::builtin_vocabulary()` returns the names the engine itself defines as a `nexus::Vocabulary`, owned by
-  `edict:core`: an `action` for each command with its parameters, an `event` for each event type the engine
-  commits by itself with its fields, the `entity_type` `individual`, the `observer_policy` names `public` and
-  `witnessed`, and the default `unit`. It is built from `schema::CORE_COMMANDS`, `schema::SOCIETY_COMMANDS`,
-  `schema::CORE_EVENTS` and `schema::SOCIETY_EVENTS`. `to_file` on it gives a plain JSON symbol file.
+  `edict:core`: an `action` for each command with its parameters, the events it can commit and, as its `authority`,
+  the shared state families it changes (`CommandSpec::writes`, NEXUS's `authority_scope` names: `core:set_belief` and
+  `core:set_beliefs` `agent.beliefs`, `core:set_goal` `agent.goals`, every other command the world families it
+  writes; `vocabulary::RECORD_FAMILIES` places each part of the state in a family, and `tests/vocabulary.rs` runs
+  every command and checks that it changes only what it declares), an `event` for each event type the engine commits
+  by itself with its fields, the `entity_type` `individual`, the default `unit`, and the six topology `capability`
+  names (owned `edict:topology`). The observer policies `public` and `witnessed` are NEXUS's. A composition reads the
+  `authority` to judge who may ask for a command (NEXUS 7; `nexus::compose::Composition::declare_operations`). It is
+  built from `schema::CORE_COMMANDS`, `schema::SOCIETY_COMMANDS`, `schema::GENERAL_COMMANDS` and the event catalogs.
+  `to_file` on it gives a plain JSON symbol file; its `authority` names resolve with `nexus::builtin_vocabulary()`.
 - `WorldPackage::references()` lists every use of a shared name in a package as `(kind, name, at)`, where `at` is
   `<section>/<definition id>`: `rules/example:reorder`, `initial_records/accounts/account:store:a`,
   `setup/setup:004`. `Content::references()` does the same for the content alone.

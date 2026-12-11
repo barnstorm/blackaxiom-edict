@@ -7,7 +7,7 @@ use edict::ops::{COMMAND_TYPES, EMIT};
 use edict::vocabulary::{builtin_vocabulary, OWNER, RECORD_FIELD_SYMBOLS, TOPOLOGY_OWNER};
 use edict::{scenario, schema, DomainProfile, ResourceDef, WorldPackage};
 use nexus::{json, ErrorCode, Intent, Reference, Symbol, SymbolKind, Value, Vocabulary};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn intent(id: &str, ty: &str, p: Value) -> Intent {
     Intent {
@@ -77,7 +77,17 @@ fn the_built_in_names_are_a_vocabulary_that_round_trips() {
             sym.version.as_str()
         );
     }
-    assert!(v.unresolved_in_definitions().is_empty(), "{:?}", v.unresolved_in_definitions());
+    // An action's `authority` names NEXUS's state families: alone, those are the only names the engine's vocabulary
+    // leaves to another owner, and with NEXUS's own vocabulary nothing is unresolved.
+    let families: BTreeSet<&str> = nexus::ownership::family::ALL.into_iter().collect();
+    for r in v.unresolved_in_definitions() {
+        assert!(r.kind == SymbolKind::AuthorityScope && families.contains(r.id.as_str()), "{r:?}");
+    }
+    let mut with_nexus = nexus::builtin_vocabulary();
+    for sym in v.symbols() {
+        with_nexus.define(sym.clone()).unwrap();
+    }
+    assert!(with_nexus.unresolved_in_definitions().is_empty(), "{:?}", with_nexus.unresolved_in_definitions());
 
     let file = v.to_file(OWNER, env!("CARGO_PKG_VERSION"));
     let text = json::encode(&file);
@@ -333,7 +343,7 @@ fn depot_package() -> WorldPackage {
         "task",
         "core:create_external_task",
         Value::map([
-            ("id", s("task:1")),
+            ("id", s("job:1")),
             ("kind", s("delivery")),
             ("reservations", Value::List(vec![Value::map([("account", s("account:store:a")), ("resource", s("example:grain")), ("quantity", 2.into())])])),
         ]),
@@ -629,3 +639,335 @@ fn the_observer_policies_are_nexus_names_and_the_readability_rule_is_nexus() {
     assert!(!edict::event_readable(&ev, &nexus::Observer::scoped("individual:2", &[])));
 }
 
+
+// ---------------------------------------------------------------------------------------------------------
+// What each command writes (NEXUS 7: "Register ownership of each mutable field family and operation type")
+// ---------------------------------------------------------------------------------------------------------
+
+fn authority(v: &Vocabulary, action: &str) -> Vec<String> {
+    let a = v.get(SymbolKind::Action, action).unwrap_or_else(|| panic!("no action {action}"));
+    match a.definition.get("authority") {
+        Some(Value::List(l)) => l.iter().map(|x| x.as_str().expect("a family name").to_string()).collect(),
+        other => panic!("{action} declares no authority: {other:?}"),
+    }
+}
+
+/// BA-CAR-001 NX-01.T2 (rule 2: the names are `edict:core`'s, so their declaration is EDICT's): the agency's writes of
+/// the beliefs and goals the world keeps for it declare those families as their `authority`, `core:set_belief` and
+/// `core:set_beliefs` `agent.beliefs` and `core:set_goal` `agent.goals`, and nothing else; every other command declares
+/// the families it writes, each a NEXUS family, and none of them only beliefs or goals. NEXUS takes the declaration as
+/// it is (`Composition::declare_operations`), so B3 judges those three as an actor's decision state, which needs
+/// decision authority over the actor only, and every other command naming an actor as an action (NEXUS 7: "Persistent
+/// beliefs and goals | PWSE, with authorized A-Life updates").
+#[test]
+fn the_agencys_belief_and_goal_writes_and_every_other_command_declare_the_families_they_write() {
+    use nexus::ownership::family;
+    let v = builtin_vocabulary();
+    assert_eq!(authority(&v, "core:set_belief"), [family::BELIEFS]);
+    assert_eq!(authority(&v, "core:set_beliefs"), [family::BELIEFS]);
+    assert_eq!(authority(&v, "core:set_goal"), [family::GOALS]);
+    let families: BTreeSet<&str> = family::ALL.into_iter().collect();
+    let mut decision_state = BTreeSet::new();
+    for a in v.of_kind(SymbolKind::Action) {
+        let writes = authority(&v, &a.id);
+        assert!(!writes.is_empty(), "{} declares what it writes", a.id);
+        assert!(writes.iter().all(|f| families.contains(f.as_str())), "{}: {writes:?} are NEXUS families", a.id);
+        assert_eq!(writes.iter().collect::<BTreeSet<_>>().len(), writes.len(), "{} names a family once", a.id);
+        // The catalog is the one source: the symbol's authority is the command's `writes`.
+        let spec = schema::CORE_COMMANDS.iter().chain(schema::SOCIETY_COMMANDS).chain(schema::GENERAL_COMMANDS).find(|c| c.command == a.id).unwrap();
+        assert_eq!(writes, spec.writes, "{}", a.id);
+        if writes.iter().all(|f| family::AGENCY_UPDATES.contains(&f.as_str())) {
+            decision_state.insert(a.id.as_str());
+        }
+    }
+    assert_eq!(decision_state, BTreeSet::from(["core:set_belief", "core:set_beliefs", "core:set_goal"]));
+    // NEXUS reads the declaration from the vocabulary as the engine publishes it.
+    let world = edict::World::create(edict::WorldConfig::new("authority", 1), edict::Content::new()).unwrap();
+    let slots = nexus::ownership::Slots {
+        world: Some(nexus::Provider::describe(&world).instance_id),
+        agency: None,
+        narrative: None,
+        host: Some("host:test".into()),
+        physical: None,
+        clock: "host:test".into(),
+        coordinator: None,
+    };
+    let mut comp = nexus::compose::Composition::new("authority", &slots, &[&world]).unwrap();
+    comp.declare_operations(&v).unwrap();
+}
+
+/// The duel package of `tests/general.rs`, cut down and in the society profile, so that every command of the
+/// catalog runs in one world: a sequence with every mutation, a hand, a discard that renews incarnations, and a
+/// procedure whose operations are resolved in selected order.
+const SOCIETY: &str = r#"{
+  "format": "edict.world_package",
+  "format_version": 1,
+  "package_id": "writes:pack",
+  "version": "1.0.0",
+  "world": {"world_id": "writes", "seed": 41, "profile": "persistent_society"},
+  "content": {
+    "resources": ["duel:spark"],
+    "actions": [
+      {"id": "duel:strike", "command": "core:set_attr",
+       "parameters": {"entity": {"event_field": "target"}, "key": "endurance", "value": {"event_field": "amount"}}}
+    ],
+    "collections": [
+      {"id": "duel:deck", "kind": "sequence", "members": ["duel:card"], "exclusive": true,
+       "mutations": ["insert", "remove", "move", "shuffle", "swap", "reorder"], "stream": "duel:shuffle"},
+      {"id": "duel:hand", "kind": "sequence", "members": ["duel:card"], "exclusive": true, "capacity": 2, "mutations": ["insert", "remove", "move"]},
+      {"id": "duel:discard", "kind": "set", "exclusive": true, "renew_incarnation": true, "mutations": ["insert", "move"]}
+    ],
+    "procedures": [
+      {"id": "duel:chosen", "selection": "sequential", "order": "selected",
+       "steps": [{"id": "main", "operations": [{"action": "duel:strike", "cost": [{"resource": "duel:spark", "quantity": 1}], "on_cancel": "refund"}]}]}
+    ]
+  },
+  "setup": [
+    {"operation_id": "s:01", "issuer_id": "host:setup", "action_type": "core:create_entity", "schema_version": 1, "parameters": {"id": "player:a", "type": "duel:player"}},
+    {"operation_id": "s:02", "issuer_id": "host:setup", "action_type": "core:create_entity", "schema_version": 1, "parameters": {"id": "player:b", "type": "duel:player"}},
+    {"operation_id": "s:03", "issuer_id": "host:setup", "action_type": "core:create_entity", "schema_version": 1, "parameters": {"id": "card:1", "type": "duel:card"}},
+    {"operation_id": "s:04", "issuer_id": "host:setup", "action_type": "core:create_entity", "schema_version": 1, "parameters": {"id": "card:2", "type": "duel:card"}},
+    {"operation_id": "s:05", "issuer_id": "host:setup", "action_type": "core:create_entity", "schema_version": 1, "parameters": {"id": "card:3", "type": "duel:card"}},
+    {"operation_id": "s:06", "issuer_id": "host:setup", "action_type": "core:create_entity", "schema_version": 1, "parameters": {"id": "creature:x", "type": "duel:creature", "attrs": {"endurance": 3}}},
+    {"operation_id": "s:07", "issuer_id": "host:setup", "action_type": "core:create_account", "schema_version": 1, "parameters": {"id": "acct:a", "owner": "player:a"}},
+    {"operation_id": "s:08", "issuer_id": "host:setup", "action_type": "core:create_account", "schema_version": 1, "parameters": {"id": "acct:b", "owner": "player:b"}},
+    {"operation_id": "s:09", "issuer_id": "host:setup", "action_type": "core:produce", "schema_version": 1, "parameters": {"account": "acct:a", "resource": "duel:spark", "quantity": 9}},
+    {"operation_id": "s:10", "issuer_id": "host:setup", "action_type": "core:produce", "schema_version": 1, "parameters": {"account": "acct:b", "resource": "duel:spark", "quantity": 9}}
+  ]
+}"#;
+
+/// The engine's own bookkeeping in the state: no family, and no command's write.
+const BOOKKEEPING: &[&str] = &["world_id", "tick", "revision", "seed", "next_id", "next_event_seq", "next_sched", "rng", "scheduled", "phase_work", "receipts", "deferred"];
+
+/// The families of what changed from `before` to `after`, through `RECORD_FAMILIES`. A changed part the table does not
+/// place is a failure: the table is what a command's `writes` are read against.
+fn families_changed(before: &edict::state::State, after: &edict::state::State) -> BTreeSet<String> {
+    let table: BTreeMap<&str, &str> = edict::vocabulary::RECORD_FAMILIES.iter().copied().collect();
+    let (a, b) = (before.to_value(), after.to_value());
+    let (a, b) = (a.as_map().unwrap(), b.as_map().unwrap());
+    let mut parts: BTreeMap<String, (Option<Value>, Option<Value>)> = BTreeMap::new();
+    for key in a.keys().chain(b.keys()) {
+        if key == "records" || BOOKKEEPING.contains(&key.as_str()) {
+            continue;
+        }
+        parts.insert(key.clone(), (a.get(key).cloned(), b.get(key).cloned()));
+    }
+    let none = BTreeMap::new();
+    let (ra, rb) = (a.get("records").and_then(Value::as_map).unwrap_or(&none), b.get("records").and_then(Value::as_map).unwrap_or(&none));
+    for key in ra.keys().chain(rb.keys()) {
+        parts.insert(key.clone(), (ra.get(key).cloned(), rb.get(key).cloned()));
+    }
+    let mut out = BTreeSet::new();
+    for (part, (x, y)) in parts {
+        let empty = |v: &Option<Value>| v.as_ref().map_or(true, |v| v.as_map().map_or(false, |m| m.is_empty()));
+        if x == y || (empty(&x) && empty(&y)) {
+            continue;
+        }
+        let f = table.get(part.as_str()).unwrap_or_else(|| panic!("{part} changed and belongs to no family in RECORD_FAMILIES"));
+        out.insert(f.to_string());
+    }
+    out
+}
+
+enum Via {
+    /// `submit_command`, then a tick.
+    Tick,
+    /// A procedure boundary (`resolve_boundary`).
+    Boundary,
+}
+
+/// BA-CAR-001 NX-01.T2 and NEXUS 7: every command of the catalog, run once through the world as a host runs it,
+/// changes only the state families it declares as its `authority`. What a command changes is what the transaction
+/// manager applies for it (`ops::apply_in`, the operation `World::submit_command` queues and a tick or a boundary
+/// commits), compared over the whole canonical state and placed in families by `RECORD_FAMILIES`; the world then runs
+/// the same command and completes it. A family a command declares and did not write here is one it writes only in the
+/// cases listed below, each with why.
+#[test]
+fn every_command_changes_only_the_families_it_declares() {
+    use nexus::ownership::family::*;
+    let mut w = WorldPackage::from_value(&json::parse(SOCIETY).unwrap()).unwrap().instantiate(false).unwrap();
+    let v = builtin_vocabulary();
+    let m = |pairs: &[(&str, Value)]| def(pairs);
+    let l = |xs: &[&str]| Value::List(xs.iter().map(|x| s(x)).collect());
+    let spark = |a: &str, q: i64| m(&[("account", s(a)), ("resource", s("duel:spark")), ("quantity", q.into())]);
+    let tie_up = |who: &str, office: &str, acct: &str, task: &str, com: &str| -> Vec<(&'static str, Value)> {
+        // An individual with a membership, an office, an account, an open commitment, a pending task about them and a
+        // relationship: what a deactivation or an archive ends.
+        vec![
+            ("core:create_individual", m(&[("id", s(who)), ("display_name", s(who)), ("place", s("place:hall"))])),
+            ("core:add_member", m(&[("institution", s("inst:g")), ("individual", s(who))])),
+            ("core:create_office", m(&[("id", s(office)), ("institution", s("inst:g")), ("title", s(office))])),
+            ("core:appoint", m(&[("office", s(office)), ("individual", s(who))])),
+            ("core:create_account", m(&[("id", s(acct)), ("owner", s(who))])),
+            ("core:produce", spark(acct, 2)),
+            ("core:create_commitment", m(&[("id", s(com)), ("debtor", s(who)), ("creditor", s("person:1")), ("resource", s("duel:spark")), ("quantity", 1.into())])),
+            ("core:create_external_task", m(&[("id", s(task)), ("kind", s("duel:errand")), ("subject", s(who))])),
+            ("core:relate", m(&[("kind", s("duel:knows")), ("from", s(who)), ("to", s("player:a"))])),
+        ]
+    };
+    let mut script: Vec<(&'static str, Value, Via)> = vec![
+        ("core:create_entity", m(&[("id", s("thing:1")), ("type", s("duel:thing"))]), Via::Tick),
+        ("core:set_attr", m(&[("entity", s("thing:1")), ("key", s("colour")), ("value", s("red"))]), Via::Tick),
+        ("core:create_account", m(&[("id", s("acct:t")), ("owner", s("thing:1"))]), Via::Tick),
+        ("core:produce", spark("acct:t", 4), Via::Tick),
+        ("core:consume", spark("acct:t", 1), Via::Tick),
+        ("core:transfer", m(&[("from", s("acct:t")), ("to", s("acct:a")), ("resource", s("duel:spark")), ("quantity", 1.into())]), Via::Tick),
+        ("core:reserve", spark("acct:a", 1), Via::Tick),
+        ("core:release", spark("acct:a", 1), Via::Tick),
+        ("core:relate", m(&[("id", s("rel:1")), ("kind", s("duel:knows")), ("from", s("player:a")), ("to", s("thing:1"))]), Via::Tick),
+        ("core:relate", m(&[("id", s("rel:2")), ("kind", s("duel:knows")), ("from", s("player:a")), ("to", s("player:b"))]), Via::Tick),
+        ("core:unrelate", m(&[("id", s("rel:2"))]), Via::Tick),
+        ("core:archive_entity", m(&[("entity", s("thing:1")), ("transfer_to", s("acct:a"))]), Via::Tick),
+        (EMIT, m(&[("event_type", s("duel:note"))]), Via::Tick),
+        ("core:create_place", m(&[("id", s("place:hall")), ("name", s("Hall"))]), Via::Tick),
+        ("core:create_place", m(&[("id", s("place:yard")), ("name", s("Yard"))]), Via::Tick),
+        ("core:link_places", m(&[("from", s("place:hall")), ("to", s("place:yard")), ("cost", 1.into())]), Via::Tick),
+        ("core:create_individual", m(&[("id", s("person:1")), ("display_name", s("One")), ("place", s("place:hall")), ("capabilities", l(&["lead"]))]), Via::Tick),
+        ("core:create_individual", m(&[("id", s("person:2")), ("display_name", s("Two")), ("place", s("place:hall"))]), Via::Tick),
+        ("core:set_availability", m(&[("individual", s("person:2")), ("status", s("unavailable"))]), Via::Tick),
+        ("core:set_availability", m(&[("individual", s("person:2")), ("status", s("active"))]), Via::Tick),
+        ("core:relocate_individual", m(&[("individual", s("person:1")), ("place", s("place:yard"))]), Via::Tick),
+        ("core:create_institution", m(&[("id", s("inst:g")), ("name", s("Guild"))]), Via::Tick),
+        ("core:add_member", m(&[("institution", s("inst:g")), ("individual", s("person:1"))]), Via::Tick),
+        ("core:add_member", m(&[("institution", s("inst:g")), ("individual", s("person:2"))]), Via::Tick),
+        ("core:create_office", m(&[("id", s("office:head")), ("institution", s("inst:g")), ("title", s("Head"))]), Via::Tick),
+        ("core:appoint", m(&[("office", s("office:head")), ("individual", s("person:1"))]), Via::Tick),
+        ("core:vacate_office", m(&[("office", s("office:head"))]), Via::Tick),
+        ("core:appoint", m(&[("office", s("office:head")), ("individual", s("person:2"))]), Via::Tick),
+        ("core:remove_member", m(&[("institution", s("inst:g")), ("individual", s("person:2"))]), Via::Tick),
+        ("core:grant_authority", m(&[("id", s("grant:1")), ("subject", s("person:1")), ("action", s("core:transfer")), ("effect", s("allow"))]), Via::Tick),
+        ("core:revoke_authority", m(&[("grant", s("grant:1"))]), Via::Tick),
+        ("core:institution_decide", m(&[("institution", s("inst:g")), ("proposal", s("duel:feast")), ("procedure", s("external"))]), Via::Tick),
+        ("core:create_account", m(&[("id", s("acct:p1")), ("owner", s("person:1"))]), Via::Tick),
+        ("core:create_account", m(&[("id", s("acct:p2")), ("owner", s("person:2"))]), Via::Tick),
+        ("core:produce", spark("acct:p2", 5), Via::Tick),
+        ("core:create_commitment", m(&[("id", s("com:1")), ("debtor", s("person:2")), ("creditor", s("person:1")), ("resource", s("duel:spark")), ("quantity", 1.into())]), Via::Tick),
+        ("core:transition_commitment", m(&[("commitment", s("com:1")), ("to", s("accepted"))]), Via::Tick),
+        ("core:settle_commitment", m(&[("commitment", s("com:1")), ("from_account", s("acct:p2")), ("to_account", s("acct:p1"))]), Via::Tick),
+        ("core:define_fact", m(&[("predicate", s("duel:likes"))]), Via::Tick),
+        ("core:assert_fact", m(&[("id", s("fact:1")), ("subject", s("person:1")), ("predicate", s("duel:likes")), ("value", s("tea"))]), Via::Tick),
+        ("core:update_fact", m(&[("fact", s("fact:1")), ("value", s("coffee"))]), Via::Tick),
+        ("core:set_belief", m(&[("holder", s("person:2")), ("fact", s("fact:1")), ("confidence", 600.into())]), Via::Tick),
+        (
+            "core:set_beliefs",
+            m(&[("holder", s("person:2")), ("beliefs", Value::List(vec![m(&[("proposition", m(&[("subject", s("player:b")), ("predicate", s("duel:likes")), ("value", s("salt"))])), ("confidence", 500.into())])]))]),
+            Via::Tick,
+        ),
+        ("core:create_channel", m(&[("id", s("chan:1")), ("delay", 2.into())]), Via::Tick),
+        ("core:transmit_information", m(&[("channel", s("chan:1")), ("sender", s("person:1")), ("recipient", s("person:2")), ("fact", s("fact:1"))]), Via::Tick),
+        ("core:define_dimension", m(&[("name", s("duel:trust"))]), Via::Tick),
+        ("core:set_dimension", m(&[("from", s("person:1")), ("to", s("person:2")), ("dimension", s("duel:trust")), ("value", 5.into())]), Via::Tick),
+        ("core:set_goal", m(&[("individual", s("person:2")), ("name", s("duel:rest"))]), Via::Tick),
+        ("core:register_decision_provider", m(&[("scope", s("person:2")), ("provider", s("host:test"))]), Via::Tick),
+        ("core:create_external_task", m(&[("id", s("job:1")), ("kind", s("duel:job")), ("reservations", Value::List(vec![spark("acct:p2", 1)]))]), Via::Tick),
+        ("core:accept_external_task", m(&[("task", s("job:1"))]), Via::Tick),
+        ("core:resolve_external_task", m(&[("task", s("job:1")), ("idempotency_key", s("k:1")), ("result", m(&[]))]), Via::Tick),
+        ("core:create_external_task", m(&[("id", s("job:2")), ("kind", s("duel:job")), ("reservations", Value::List(vec![spark("acct:p2", 1)]))]), Via::Tick),
+        ("core:cancel_external_task", m(&[("task", s("job:2"))]), Via::Tick),
+        ("core:place_hold", m(&[("id", s("hold:1")), ("entity", s("player:b")), ("holder", s("host:test")), ("refuses", l(&["core:transfer"]))]), Via::Tick),
+        ("core:release_hold", m(&[("hold", s("hold:1")), ("holder", s("host:test"))]), Via::Tick),
+        ("core:offer_work", m(&[("id", s("offer:1")), ("place", s("place:yard")), ("action", s("core:produce")), ("capacity", 2.into())]), Via::Tick),
+        ("core:set_offer", m(&[("offer", s("offer:1")), ("capacity", 3.into())]), Via::Tick),
+        ("core:take_offer", m(&[("offer", s("offer:1")), ("individual", s("person:1"))]), Via::Tick),
+        ("core:leave_offer", m(&[("offer", s("offer:1")), ("individual", s("person:1"))]), Via::Tick),
+    ];
+    for (c, p) in tie_up("person:3", "office:deputy", "acct:p3", "errand:p3", "com:3") {
+        script.push((c, p, Via::Tick));
+    }
+    script.push(("core:deactivate_individual", m(&[("individual", s("person:3"))]), Via::Tick));
+    for (c, p) in tie_up("person:4", "office:clerk", "acct:p4", "errand:p4", "com:4") {
+        script.push((c, p, Via::Tick));
+    }
+    script.push(("core:archive_individual", m(&[("individual", s("person:4")), ("deactivate", true.into()), ("transfer_to", s("acct:a"))]), Via::Tick));
+    script.extend([
+        ("core:create_collection", m(&[("id", s("deck:a")), ("definition", s("duel:deck")), ("owner", s("player:a")), ("items", l(&["card:1", "card:2", "card:3"]))]), Via::Tick),
+        ("core:create_collection", m(&[("id", s("hand:a")), ("definition", s("duel:hand")), ("owner", s("player:a"))]), Via::Tick),
+        ("core:create_collection", m(&[("id", s("discard:1")), ("definition", s("duel:discard"))]), Via::Tick),
+        ("core:collection_move", m(&[("from", s("deck:a")), ("to", s("hand:a")), ("item", s("card:1"))]), Via::Tick),
+        ("core:collection_remove", m(&[("collection", s("hand:a")), ("item", s("card:1"))]), Via::Tick),
+        ("core:collection_insert", m(&[("collection", s("discard:1")), ("item", s("card:1"))]), Via::Tick),
+        ("core:collection_swap", m(&[("collection", s("deck:a")), ("a", s("card:2")), ("b", s("card:3"))]), Via::Tick),
+        ("core:collection_reorder", m(&[("collection", s("deck:a")), ("items", l(&["card:2", "card:3"]))]), Via::Tick),
+        ("core:collection_shuffle", m(&[("collection", s("deck:a"))]), Via::Tick),
+        ("core:activate_rule", m(&[("id", s("rule:ward")), ("kind", s("derived_modifier")), ("target", s("creature:x")), ("field", s("endurance")), ("value", 2.into())]), Via::Tick),
+        ("core:deactivate_rule", m(&[("id", s("rule:ward"))]), Via::Tick),
+        ("core:open_window", m(&[("id", s("win:1")), ("procedure", s("duel:chosen")), ("actors", l(&["player:a", "player:b"]))]), Via::Boundary),
+    ]);
+    let strike = |id: &str, window: &str, actor: &str, acct: &str| {
+        m(&[
+            ("id", s(id)),
+            ("window", s(window)),
+            ("actor", s(actor)),
+            ("operation", s("duel:strike")),
+            ("account", s(acct)),
+            ("parameters", m(&[("target", s("creature:x")), ("amount", 1.into())])),
+            ("targets", Value::List(vec![m(&[("id", s("creature:x"))])])),
+        ])
+    };
+    script.extend([
+        ("core:submit_operation", strike("op:1", "win:1", "player:a", "acct:a"), Via::Boundary),
+        ("core:pass_window", m(&[("window", s("win:1")), ("actor", s("player:a"))]), Via::Boundary),
+        ("core:submit_operation", strike("op:2", "win:1", "player:b", "acct:b"), Via::Boundary),
+        ("core:pass_window", m(&[("window", s("win:1")), ("actor", s("player:b"))]), Via::Boundary),
+        ("core:pass_window", m(&[("window", s("win:1")), ("actor", s("player:a"))]), Via::Boundary),
+        ("core:resolve_operation", m(&[("window", s("win:1")), ("operation", s("op:1"))]), Via::Boundary),
+        ("core:cancel_operation", m(&[("operation", s("op:2"))]), Via::Boundary),
+        // A window closed with an operation still open cancels it with its cost's disposition (a refund).
+        ("core:open_window", m(&[("id", s("win:2")), ("procedure", s("duel:chosen")), ("actors", l(&["player:a", "player:b"]))]), Via::Boundary),
+        ("core:submit_operation", strike("op:3", "win:2", "player:a", "acct:a"), Via::Boundary),
+        ("core:close_window", m(&[("window", s("win:2"))]), Via::Boundary),
+    ]);
+
+    // A family a command declares and does not write in the run above, and why.
+    let conditional: BTreeMap<(&str, &str), &str> = BTreeMap::from([
+        (("core:emit", HISTORY), "its event is all it writes, and the journal is world.history"),
+        (("core:institution_decide", INSTITUTIONS), "a decision by vote is the institution's, committed as its event"),
+        (("core:resolve_external_task", OFFICES), "the answer to an appointment question appoints"),
+        (("core:appoint", HISTORY), "an open appointment question for the office is closed"),
+        (("core:register_decision_provider", DECISIONS), "the lease is the world's decision authority, not a record (checked below)"),
+    ]);
+    let mut seen: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (n, (command, params, via)) in script.iter().enumerate() {
+        let declared: BTreeSet<String> = authority(&v, command).into_iter().collect();
+        let written = if *command == "core:register_decision_provider" {
+            BTreeSet::new()
+        } else {
+            let op = edict::ops::Op::parse(command, params).unwrap_or_else(|e| panic!("{command}: {e:?}"));
+            let mut after = w.state().clone();
+            edict::ops::apply_in(&mut after, w.content(), &op, edict::domain::REASON_COMMAND).unwrap_or_else(|e| panic!("{command} {params:?}: {e:?}"));
+            families_changed(w.state(), &after)
+        };
+        assert!(written.is_subset(&declared), "{command} wrote {written:?} and declares {declared:?}");
+        seen.entry(command).or_default().extend(written);
+        // The world runs the same command as a host submits it, and completes it.
+        let i = intent(&format!("w:{n}"), command, params.clone());
+        let receipt = match via {
+            Via::Tick => {
+                let r = w.submit_command(&i).unwrap();
+                if r.status != nexus::Status::Queued {
+                    // `core:register_decision_provider` is answered at once (ED-A020).
+                    r
+                } else {
+                    w.step().unwrap();
+                    w.command_status(&i.operation_id).unwrap()
+                }
+            }
+            Via::Boundary => w.resolve_boundary(&[i.clone()], None).unwrap().receipts.remove(0),
+        };
+        assert_eq!(receipt.status, nexus::Status::Completed, "{command}: {:?} {}", receipt.code, receipt.message);
+    }
+    // Every command of the catalog ran, and wrote each family it declares (save the cases above).
+    let catalog: BTreeSet<&str> = COMMAND_TYPES.iter().copied().chain([EMIT]).collect();
+    assert_eq!(seen.keys().copied().collect::<BTreeSet<_>>(), catalog);
+    for (command, written) in &seen {
+        for f in authority(&v, command) {
+            assert!(written.contains(&f) || conditional.contains_key(&(*command, f.as_str())), "{command} declares {f} and wrote {written:?}");
+        }
+    }
+    for (command, f) in conditional.keys() {
+        assert!(!seen[command].contains(*f), "{command} wrote {f}: it is not a conditional write");
+    }
+    let checkpoint = w.export_checkpoint();
+    let leases = checkpoint.get("decision_leases").and_then(Value::as_list).unwrap();
+    assert!(leases.iter().any(|l| l.get("scope").and_then(Value::as_str) == Some("person:2")), "the provider holds person:2's decisions: {leases:?}");
+}

@@ -21,6 +21,7 @@ use crate::ops::EMIT;
 use crate::package::WorldPackage;
 use crate::rules::{Content, Effect, Expr, RuleTrigger, DEFAULT_UNIT};
 use crate::schema::{self, CommandSpec, EventSpec, NameShape};
+use nexus::ownership::family;
 use nexus::{ErrorCode, Intent, NexusError, Reference, Result, Symbol, SymbolKind, Value, Vocabulary};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,6 +56,44 @@ pub const RECORD_FIELD_SYMBOLS: &[(&str, &str, SymbolKind)] = &[
     ("authority_grants", "scope", SymbolKind::AuthorityScope),
 ];
 
+/// The shared state family (`nexus::ownership::family`) each part of the world's state belongs to: the state's own
+/// maps (`entities`, `accounts`, `relationships`) and the record collections commands write. A command's `writes`
+/// ([`crate::schema::CommandSpec::writes`]) are the families of what it changes. The engine's own bookkeeping (the
+/// clock, identifiers, sequences, random streams, schedules, receipts) and what it derives for itself (projections,
+/// end conditions, rule cooldowns, module state) belong to no family: no command asks for them.
+pub const RECORD_FAMILIES: &[(&str, &str)] = &[
+    ("entities", family::ENTITIES),
+    ("individuals", family::ENTITIES),
+    ("places", family::ENTITIES),
+    ("place_links", family::ENTITIES),
+    ("offers", family::ENTITIES),
+    ("offer_slots", family::ENTITIES),
+    (crate::general::COLLECTIONS, family::ENTITIES),
+    (crate::general::INCARNATIONS, family::ENTITIES),
+    ("accounts", family::RESOURCES),
+    ("commitments", family::RESOURCES),
+    ("reservations", family::RESOURCES),
+    ("relationships", family::RELATIONSHIPS),
+    ("dimensions", family::RELATIONSHIPS),
+    ("relationship_dimensions", family::RELATIONSHIPS),
+    ("institutions", family::INSTITUTIONS),
+    ("memberships", family::MEMBERSHIPS),
+    ("offices", family::OFFICES),
+    ("appointments", family::OFFICES),
+    ("authority_grants", family::CAPABILITIES),
+    ("holds", family::CAPABILITIES),
+    (crate::general::ACTIVE_RULES, family::CAPABILITIES),
+    ("fact_definitions", family::FACTS),
+    ("facts", family::FACTS),
+    ("channels", family::FACTS),
+    ("pending_deliveries", family::FACTS),
+    ("beliefs", family::BELIEFS),
+    ("goals", family::GOALS),
+    ("external_tasks", family::HISTORY),
+    (crate::general::WINDOWS, family::HISTORY),
+    (crate::general::PENDING, family::HISTORY),
+];
+
 fn object(pairs: Vec<(&str, Value)>) -> Value {
     Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
@@ -86,7 +125,12 @@ fn action_symbol(c: &CommandSpec) -> Symbol {
         })
         .collect();
     let emits = c.emits.iter().map(|e| Value::from(*e)).collect();
-    let definition = object(vec![("parameters", Value::List(parameters)), ("emits", Value::List(emits))]);
+    // The state families the command changes (NEXUS 7, 15): an `authority_scope` NEXUS defines for each. A
+    // composition reads them to judge who may ask for the command (`nexus::compose::Composition::declare_operations`):
+    // a command that changes only the beliefs or goals the world keeps for agency is an authorised update of an actor's
+    // decision state; any other is an action.
+    let authority = c.writes.iter().map(|f| Value::from(*f)).collect();
+    let definition = object(vec![("parameters", Value::List(parameters)), ("emits", Value::List(emits)), ("authority", Value::List(authority))]);
     builtin(SymbolKind::Action, c.command, definition).with_label(c.summary)
 }
 
@@ -101,7 +145,9 @@ fn builtin(kind: SymbolKind, id: &str, definition: Value) -> Symbol {
 
 /// Every name the engine itself defines and that content or another part may use, owned by `edict:core` at the
 /// crate's version. Built from the catalog in [`crate::schema`] and the engine's constants:
-/// - an `action` for each core and society command, with its parameters and the events it can commit;
+/// - an `action` for each core and society command, with its parameters, the events it can commit and, as its
+///   `authority`, the shared state families it changes (NEXUS's `authority_scope` names: the vocabulary resolves with
+///   NEXUS's own, [`nexus::builtin_vocabulary`]);
 /// - an `event` for each event type the engine commits by itself, with its payload fields;
 /// - the `entity_type` of the entity behind an individual;
 /// - no `observer_policy`: `public` and `witnessed` are the provider contract's, owned by NEXUS;
