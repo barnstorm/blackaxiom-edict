@@ -45,6 +45,12 @@ pub struct WorldConfig {
     /// leave a broken invariant is refused whole and rolled back. `None` (the default): the checks run only when
     /// asked; the conservation of declared resources is enforced at every commit whatever this says.
     pub invariant_check_interval: Option<Tick>,
+    /// Addendum 01 E15: "Compare a reference rule evaluator with an optimized evaluator over the same inputs." `true`
+    /// runs the reference evaluator: for each committed event the reaction phase scans every rule of the content in
+    /// content order and fires those whose trigger is that event type (an event or a state-transition trigger).
+    /// `false` (the default) is the optimized evaluator: the event-type index built once from the content
+    /// ([`World::rules_triggered_by`]). Both give the same state, journal and rule traces (`tests/verification.rs`).
+    pub reference_rule_evaluator: bool,
 }
 
 impl WorldConfig {
@@ -62,6 +68,7 @@ impl WorldConfig {
             sparse_advancement: true,
             checkpoint_full_log: false,
             invariant_check_interval: None,
+            reference_rule_evaluator: false,
         }
     }
 }
@@ -477,6 +484,16 @@ impl Clone for World {
             commit_points: self.commit_points,
             settled: self.settled,
         }
+    }
+}
+
+/// Whether a committed event of `event_type` triggers `rule` at the reaction phase: an event trigger or a
+/// state-transition trigger naming that type (the reference evaluator's test, made of each rule for each event).
+fn triggers_on(rule: &crate::rules::Rule, event_type: &str) -> bool {
+    match &rule.trigger_kind {
+        crate::rules::RuleTrigger::Event(t) => t == event_type,
+        crate::rules::RuleTrigger::StateTransition { event_type: t } => t == event_type,
+        _ => false,
     }
 }
 
@@ -2517,8 +2534,13 @@ impl World {
             }
             let seq: usize = eid.strip_prefix("event:").and_then(|n| n.parse().ok()).ok_or_else(|| internal("bad event id"))?;
             let ev = self.journal.get(seq - 1).cloned().ok_or_else(|| internal("missing event"))?;
-            // Only the rules this event type triggers, in content order (the index built from the content).
-            let triggered: Vec<usize> = self.rules_by_event.get(&ev.event_type).cloned().unwrap_or_default();
+            // Only the rules this event type triggers, in content order: the index built from the content, or the
+            // reference evaluator's scan of every rule (`WorldConfig::reference_rule_evaluator`; E15).
+            let triggered: Vec<usize> = if self.cfg.reference_rule_evaluator {
+                self.content.rules.iter().enumerate().filter(|(_, r)| triggers_on(r, &ev.event_type)).map(|(ri, _)| ri).collect()
+            } else {
+                self.rules_by_event.get(&ev.event_type).cloned().unwrap_or_default()
+            };
             for ri in triggered {
                 let rule = &self.content.rules[ri];
                 if seen.contains(&(rule.id.clone(), ev.event_id.clone())) {

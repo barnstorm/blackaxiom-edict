@@ -146,6 +146,12 @@ impl WorldPackage {
     pub fn instantiate(&self, diagnostics: bool) -> Result<World> {
         let mut cfg = self.config();
         cfg.diagnostics_enabled = diagnostics;
+        self.instantiate_with(cfg)
+    }
+
+    /// [`Self::instantiate`] under a configuration the caller chose (the package's world id, seed and profile, with
+    /// other settings of its own, such as `WorldConfig::reference_rule_evaluator`).
+    pub fn instantiate_with(&self, cfg: WorldConfig) -> Result<World> {
         let mut w = World::create(cfg, self.content.clone())?;
         let commands = self.commands();
         for c in &commands {

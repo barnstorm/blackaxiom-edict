@@ -27,6 +27,11 @@ fn package(deck: [&str; 4]) -> WorldPackage {
     "rules": [
       {"id": "gen:big", "trigger": "resource.transferred", "condition": {"op": "ge", "args": [{"event_field": "quantity"}, 3]},
        "effects": [{"type": "core:emit", "args": {"event_type": "gen:big_transfer"}}]},
+      {"id": "gen:moved", "trigger": {"state_transition": "resource.transferred"}, "cooldown": 2,
+       "effects": [{"type": "core:emit", "args": {"event_type": "gen:moved"}}]},
+      {"id": "gen:tally", "trigger": "resource.produced", "max_applications_per_tick": 2,
+       "effects": [{"type": "core:emit", "args": {"event_type": "gen:produced_seen"}}]},
+      {"id": "gen:big_chain", "trigger": "gen:big_transfer", "effects": [{"type": "core:emit", "args": {"event_type": "gen:big_seen"}}]},
       {"id": "gen:interest", "trigger": {"scheduled": {"every": 3}},
        "effects": [{"type": "core:produce", "args": {"account": "acct:bank", "resource": "gen:coin", "quantity": 1}}]},
       {"id": "gen:bell", "trigger": {"host": "bell"},
@@ -112,6 +117,8 @@ impl Gen {
 #[derive(Clone, Debug)]
 enum Unit {
     Command(Intent),
+    /// A decision lease for a seat granted to `holder`, or transferred to it when the seat is already leased.
+    Lease(String, String),
     Cancel(String),
     Boundary(Vec<Intent>),
     Advance(i64),
@@ -129,10 +136,38 @@ fn window(w: &World, id: &str) -> Option<(String, String, i64)> {
     Some((r.get("status")?.as_str()?.to_string(), r.get("procedure")?.as_str()?.to_string(), r.get("priority").and_then(Value::as_int).unwrap_or(0)))
 }
 
-/// Draws the next unit for `w`. `n` numbers the ids; `queued` holds commands submitted for a later tick.
-fn generate(g: &mut Gen, w: &World, n: usize, queued: &mut Vec<String>, windows: &mut Vec<String>) -> Unit {
+/// The decision lease the generator last saw granted for each seat: holder and epoch.
+type Leases = BTreeMap<String, (String, u64)>;
+
+const HOLDERS: [&str; 2] = ["host:ai1", "host:ai2"];
+
+/// Draws the next unit for `w`. `n` numbers the ids; `queued` holds commands submitted for a later tick; `leases`
+/// the decision leases granted so far.
+fn generate(g: &mut Gen, w: &World, n: usize, queued: &mut Vec<String>, windows: &mut Vec<String>, leases: &Leases) -> Unit {
     let id = |k: &str| format!("g:{n}:{k}");
-    match g.below(16) {
+    match g.below(18) {
+        16 => Unit::Lease(g.pick(&SEATS).to_string(), g.pick(&HOLDERS).to_string()),
+        17 => {
+            // A command for a seat's actor: from its lease holder with its epoch, from another issuer with none, with a
+            // stale epoch, or from the holder for a later tick (a transfer before then revokes the epoch it carries).
+            let seat = g.pick(&SEATS);
+            let account = if seat == "player:a" { "acct:a" } else { "acct:b" };
+            let mut c = cmd(&id("leased"), "core:produce", qty(account, "gen:coin", g.below(3)));
+            c.actor_ref = Some(seat.to_string());
+            if let Some((holder, epoch)) = leases.get(seat) {
+                match g.below(4) {
+                    0 => (c.issuer_id, c.execution_epoch) = (holder.clone(), Some(*epoch)),
+                    1 => {}
+                    2 => (c.issuer_id, c.execution_epoch) = (holder.clone(), Some(epoch.saturating_sub(1))),
+                    _ => {
+                        (c.issuer_id, c.execution_epoch) = (holder.clone(), Some(*epoch));
+                        c.effective_tick = Some(w.tick() + 2 + g.below(3) as i64);
+                        queued.push(c.operation_id.clone());
+                    }
+                }
+            }
+            Unit::Command(c)
+        }
         0 | 1 => Unit::Command(cmd(&id("produce"), "core:produce", qty(g.pick(&ACCOUNTS), "gen:coin", g.below(5)))),
         2 => Unit::Command(cmd(&id("consume"), "core:consume", qty(g.pick(&ACCOUNTS), "gen:coin", g.below(8)))),
         3 => {
@@ -209,8 +244,13 @@ fn generate(g: &mut Gen, w: &World, n: usize, queued: &mut Vec<String>, windows:
 }
 
 /// Applies a unit. A refusal of the unit itself (a cancellation of a command that already ran) changes nothing.
-fn apply(w: &mut World, u: &Unit) {
+/// Returns the lease a lease unit granted.
+fn apply(w: &mut World, u: &Unit) -> Option<nexus::Lease> {
     match u {
+        Unit::Lease(seat, holder) => {
+            let granted = w.register_decision_provider(seat, holder).or_else(|_| w.transfer_decision_authority(seat, holder)).unwrap();
+            return Some(granted);
+        }
         Unit::Command(c) => {
             w.submit_command(c).unwrap();
         }
@@ -235,6 +275,7 @@ fn apply(w: &mut World, u: &Unit) {
             w.record_checkpoint();
         }
     }
+    None
 }
 
 /// Conservation, checked from the journal alone and against the ledger: for each conserved resource, what was
@@ -338,12 +379,13 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
         let mut twin = package(DECK_REVERSED).instantiate(false).unwrap();
         assert_ne!(w.state_hash(), twin.state_hash(), "the twins differ in concealed state");
         assert_eq!(seat_b_view(&w), seat_b_view(&twin));
-        let (mut queued, mut windows) = (Vec::new(), Vec::new());
+        let (mut queued, mut windows, mut leases) = (Vec::new(), Vec::new(), Leases::new());
         let mut frontiers: BTreeMap<i64, String> = BTreeMap::new();
         let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
-        for n in 0..90 {
-            let unit = generate(&mut g, &w, n, &mut queued, &mut windows);
+        for n in 0..120 {
+            let unit = generate(&mut g, &w, n, &mut queued, &mut windows, &leases);
             *kinds.entry(match &unit {
+                Unit::Lease(..) => "lease",
                 Unit::Command(_) => "command",
                 Unit::Cancel(_) => "cancel",
                 Unit::Boundary(_) => "boundary",
@@ -352,7 +394,9 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
                 Unit::Checkpoint => "checkpoint",
             }).or_default() += 1;
             let tick_before = w.tick();
-            apply(&mut w, &unit);
+            if let Some(l) = apply(&mut w, &unit) {
+                leases.insert(l.scope.clone(), (l.holder.clone(), l.epoch));
+            }
             apply(&mut twin, &unit);
             if w.tick() != tick_before {
                 frontiers.insert(w.tick(), w.state_hash());
@@ -367,14 +411,20 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
                 "seed {seed}: an outcome depends on concealed state"
             );
         }
-        assert!(kinds.len() == 6, "seed {seed}: every kind of unit was generated: {kinds:?}");
+        assert!(kinds.len() == 7, "seed {seed}: every kind of unit was generated: {kinds:?}");
         for e in w.events() {
             if matches!(e.event_type.as_str(), "operation.completed" | "operation.cancelled" | "operation.expired" | "operation.failed" | "resource.reserved" | "resource.released" | "collection.shuffled" | "collection.inserted" | "gen:big_transfer" | "gen:echo") {
                 *outcomes.entry(e.event_type.clone()).or_default() += 1;
             }
         }
-        for r in w.state().receipts.values() {
+        for (id, r) in w.state().receipts.iter() {
             *outcomes.entry(format!("receipt.{}", r.receipt.status.as_str())).or_default() += 1;
+            // Commands for leased actors: the holder's with its epoch commit; another issuer's without one, or a stale
+            // epoch, are refused at admission; a revoked epoch is refused at its commit.
+            if id.ends_with(":leased") {
+                let fenced = r.receipt.code == Some(ErrorCode::NotAuthorised);
+                *outcomes.entry(format!("leased.{}{}", r.receipt.status.as_str(), if fenced { ".not_authorised" } else { "" })).or_default() += 1;
+            }
         }
         let end = w.tick();
         w.advance_to(end + 4, None).unwrap();
@@ -391,7 +441,10 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
         }
     }
     // The sequences reached every outcome the properties are about.
-    for k in ["operation.completed", "operation.cancelled", "operation.expired", "resource.reserved", "resource.released", "collection.shuffled", "collection.inserted", "gen:big_transfer", "gen:echo", "receipt.completed", "receipt.failed", "receipt.rejected", "receipt.cancelled"] {
+    for k in [
+        "operation.completed", "operation.cancelled", "operation.expired", "resource.reserved", "resource.released", "collection.shuffled", "collection.inserted", "gen:big_transfer",
+        "gen:echo", "receipt.completed", "receipt.failed", "receipt.rejected", "receipt.cancelled", "leased.completed", "leased.rejected.not_authorised", "leased.failed.not_authorised",
+    ] {
         assert!(outcomes.get(k).copied().unwrap_or(0) > 0, "no {k} in any sequence: {outcomes:?}");
     }
 }
@@ -485,4 +538,43 @@ fn a_boundary_failed_before_or_after_any_of_its_commitment_points_commits_nothin
 fn a_host_trigger_failed_before_or_after_any_of_its_commitment_points_commits_nothing() {
     let w = package(DECK).instantiate(false).unwrap();
     strike_every_point("host trigger", &w, 2, |w| w.trigger_host_rules("bell", Value::map([])).map(|_| ()));
+}
+
+/// Addendum 01 E15: "Compare a reference rule evaluator with an optimized evaluator over the same inputs." The
+/// reaction phase's optimized evaluator looks the rules an event triggers up in the event-type index built once from
+/// the content; the reference evaluator (`WorldConfig::reference_rule_evaluator`) scans every rule of the content in
+/// content order for each committed event. The same generated inputs (the 12 seeds of 120 units of the sequences above: commands,
+/// cancellations, transfers, boundaries, host triggers, leases, leased commands, checkpoints, advances) run through
+/// both give the same state and journal after every unit and the same rule traces: each rule fired, skipped by its
+/// condition, its per-tick limit or its cooldown, or failed, for the same event in the same order. The fixture has
+/// two rules on one event type (an event and a state-transition trigger), a rule per-tick limit, a cooldown, a
+/// conditional rule, a reaction chain, an interval rule and host rules.
+#[test]
+fn the_indexed_reaction_lookup_equals_a_reference_scan_of_every_rule_over_generated_inputs() {
+    let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    for seed in 1..=12u64 {
+        let p = package(DECK);
+        let mut cfg = p.config();
+        cfg.diagnostics_enabled = true;
+        let mut indexed = p.instantiate_with(cfg.clone()).unwrap();
+        cfg.reference_rule_evaluator = true;
+        let mut reference = p.instantiate_with(cfg).unwrap();
+        let mut g = Gen(seed);
+        let (mut queued, mut windows, mut leases) = (Vec::new(), Vec::new(), Leases::new());
+        for n in 0..120 {
+            let unit = generate(&mut g, &indexed, n, &mut queued, &mut windows, &leases);
+            if let Some(l) = apply(&mut indexed, &unit) {
+                leases.insert(l.scope.clone(), (l.holder.clone(), l.epoch));
+            }
+            apply(&mut reference, &unit);
+            assert_eq!((indexed.state_hash(), indexed.journal_hash()), (reference.state_hash(), reference.journal_hash()), "seed {seed}, unit {n} ({unit:?})");
+            assert_eq!(indexed.rule_traces(), reference.rule_traces(), "seed {seed}, unit {n} ({unit:?}): the rule traces differ");
+        }
+        for t in indexed.rule_traces() {
+            *outcomes.entry(format!("{}:{}", t.rule_id, t.outcome)).or_default() += 1;
+        }
+    }
+    for k in ["gen:big:fired", "gen:big:condition_false", "gen:moved:fired", "gen:moved:skipped_cooldown", "gen:tally:fired", "gen:tally:skipped_limit", "gen:big_chain:fired"] {
+        assert!(outcomes.get(k).copied().unwrap_or(0) > 0, "no {k} in any sequence: {outcomes:?}");
+    }
 }
