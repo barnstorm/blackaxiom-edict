@@ -40,6 +40,11 @@ pub struct WorldConfig {
     /// Whether `export_checkpoint` carries the whole accepted command log (`true`) or only the suffix after the
     /// checkpoint's tick (`false`, the default; BA-CAR-001 ED-04; EDICT 18, 23).
     pub checkpoint_full_log: bool,
+    /// Spec 29.1: "Run invariant checks ... at configurable intervals in production." `Some(n)`: each executed tick
+    /// whose number is a multiple of `n` runs [`World::check_invariants`] before it commits, and a tick that would
+    /// leave a broken invariant is refused whole and rolled back. `None` (the default): the checks run only when
+    /// asked; the conservation of declared resources is enforced at every commit whatever this says.
+    pub invariant_check_interval: Option<Tick>,
 }
 
 impl WorldConfig {
@@ -56,6 +61,7 @@ impl WorldConfig {
             profile: crate::ext::DomainProfile::PersistentSociety,
             sparse_advancement: true,
             checkpoint_full_log: false,
+            invariant_check_interval: None,
         }
     }
 }
@@ -1382,7 +1388,12 @@ impl World {
         self.commit_points = 0;
         let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len(), self.rule_traces.len(), self.recorded_decisions.clone());
         let before = (self.state.revision, self.state.next_event_seq);
-        match self.step_inner() {
+        let checked = self.cfg.invariant_check_interval.filter(|n| *n > 0);
+        match self.step_inner().and_then(|r| match checked {
+            // Spec 29.1: at the configured interval, the tick commits only if every invariant holds after it.
+            Some(n) if self.state.tick % n == 0 => self.check_invariants().map(|_| r).map_err(|e| NexusError::new(e.code, format!("tick {} refused by the invariant checks: {}", self.state.tick, e.message))),
+            _ => Ok(r),
+        }) {
             Ok(r) => {
                 // A tick that committed nothing leaves the next tick the same state to read (`Self::settled`).
                 let after = (self.state.revision, self.state.next_event_seq);
@@ -2019,6 +2030,7 @@ impl World {
         // a transaction that breaks a content invariant is refused whole (Addendum 01 E6).
         let needs_backup = ops.len() > 1
             || !self.content.invariants.is_empty()
+            || self.content.resource_defs.values().any(|d| d.conserved || d.conserved_total.is_some())
             || ops.iter().any(|o| matches!(o, Op::General { .. }) || matches!(o, Op::Domain { command, .. } if domain::MULTI_STEP.contains(&command.as_str())));
         let backup = needs_backup.then(|| self.state.clone());
         let mut pend = Vec::new();
@@ -2039,11 +2051,93 @@ impl World {
             }
             return Err(e);
         }
+        // ED-03.T1: a unit that would break the conservation of a declared resource is refused before it commits.
+        if let Err(m) = self.ledger_check(&pend) {
+            if let Some(b) = backup {
+                self.state = b;
+            }
+            return Err(NexusError::new(ErrorCode::InvalidTransition, m));
+        }
         self.state.revision += 1;
         self.commit(pend, causes, corr, actor)
     }
 
+    /// The conservation of the resources the content declares `conserved` or with a `conserved_total`, checked for a
+    /// commitment of `pend` against the totals of the last commitment (`State::ledger_totals`; EDICT 12.2: "Production
+    /// and consumption shall use explicit source and sink records"; Addendum 01 E6: "Storage invariants must hold at
+    /// every commitment boundary"; BA-CAR-001 ED-03). For each such resource:
+    /// - the change in what its accounts hold in all equals what the committed ledger events record: produced, less
+    ///   consumed, less expired. Nothing is created or destroyed except by a ledger operation that records it;
+    /// - with a declared total, nothing of it is consumed: the quantity, once issued, is kept (an expired quantity
+    ///   leaves the accounts through its own sink and still counts in the total), and what the accounts hold plus what
+    ///   has expired never exceeds the declared total. The total is issued by production, in one or several units,
+    ///   up to the declared total and no further.
+    ///
+    /// Returns the totals after the commitment, or what it would break.
+    fn ledger_check(&self, pend: &[ops::Pending]) -> std::result::Result<Vec<(String, (i64, i64))>, String> {
+        let mut out = Vec::new();
+        for (res, def) in &self.content.resource_defs {
+            if !def.conserved && def.conserved_total.is_none() {
+                continue;
+            }
+            let (before, expired_before) = self.state.ledger_totals.get(res).copied().unwrap_or((0, 0));
+            let mut after: i64 = 0;
+            for a in self.state.accounts.values() {
+                after = after.checked_add(a.balance(res)).ok_or_else(|| format!("conservation total overflow for {res}"))?;
+            }
+            let (mut produced, mut consumed, mut expired) = (0i64, 0i64, 0i64);
+            for p in pend {
+                if p.payload.get("resource").and_then(Value::as_str) != Some(res.as_str()) {
+                    continue;
+                }
+                let q = p.payload.get("quantity").and_then(Value::as_int).unwrap_or(0);
+                match p.event_type.as_str() {
+                    "resource.produced" => produced += q,
+                    "resource.consumed" => consumed += q,
+                    "resource.expired" => expired += q,
+                    _ => {}
+                }
+            }
+            let recorded = produced - consumed - expired;
+            if after - before != recorded {
+                return Err(format!(
+                    "conservation of {res}: the accounts' total would move from {before} to {after}, but the ledger records {recorded} (produced {produced}, consumed {consumed}, expired {expired})"
+                ));
+            }
+            if let Some(total) = def.conserved_total {
+                if consumed > 0 {
+                    return Err(format!("conservation of {res}: its conserved total is declared ({total}); a unit may not destroy any of it (consumed {consumed})"));
+                }
+                let issued = after + expired_before + expired;
+                if issued > total {
+                    return Err(format!("conservation of {res}: the unit would take the total to {issued}, above the declared conserved total {total}"));
+                }
+            }
+            out.push((res.clone(), (after, expired_before + expired)));
+        }
+        Ok(out)
+    }
+
+    /// The totals `State::ledger_totals` holds for a state restored with `journal` (expired quantities are read off it).
+    fn rebuild_ledger_totals(content: &Content, st: &mut State, journal: &[Event]) {
+        st.ledger_totals.clear();
+        for (res, def) in &content.resource_defs {
+            if !def.conserved && def.conserved_total.is_none() {
+                continue;
+            }
+            let held = st.accounts.values().fold(0i64, |n, a| n.saturating_add(a.balance(res)));
+            let expired = journal
+                .iter()
+                .filter(|e| e.event_type == "resource.expired" && e.payload.get("resource").and_then(Value::as_str) == Some(res.as_str()))
+                .fold(0i64, |n, e| n.saturating_add(e.payload.get("quantity").and_then(Value::as_int).unwrap_or(0)));
+            st.ledger_totals.insert(res.clone(), (held, expired));
+        }
+    }
+
     fn commit(&mut self, pend: Vec<ops::Pending>, causes: &[String], corr: Option<String>, actor: Option<String>) -> Result<Vec<Event>> {
+        // ED-03.T1 at every commitment point: an operation was refused before this (`Self::transact`); anything else
+        // that would break a declared resource's conservation aborts its unit, which rolls back whole.
+        let totals = self.ledger_check(&pend).map_err(|m| NexusError::new(ErrorCode::Internal, format!("a commitment would break {m}")))?;
         self.fault_at(FaultPoint::Before)?;
         for c in causes {
             let n = c.strip_prefix("event:").and_then(|n| n.parse::<u64>().ok());
@@ -2091,6 +2185,7 @@ impl World {
             out.push(ev);
         }
         self.tick_events += out.len();
+        self.state.ledger_totals.extend(totals);
         self.fault_at(FaultPoint::After)?;
         Ok(out)
     }
@@ -2843,7 +2938,7 @@ impl World {
                     .checked_add(acct.balance(res))
                     .ok_or_else(|| bad(&format!("conservation total overflow for {res}")))?;
             }
-            let (mut net, mut expired): (i64, i64) = (0, 0);
+            let (mut net, mut expired, mut consumed): (i64, i64, i64) = (0, 0, 0);
             for e in &self.journal {
                 if e.payload.get("resource").and_then(Value::as_str) != Some(res.as_str()) {
                     continue;
@@ -2855,6 +2950,7 @@ impl World {
                     }
                     "resource.consumed" => {
                         net = net.checked_sub(qty).ok_or_else(|| bad(&format!("conservation consumed underflow for {res}")))?;
+                        consumed = consumed.saturating_add(qty);
                     }
                     "resource.expired" => {
                         net = net.checked_sub(qty).ok_or_else(|| bad(&format!("conservation expired underflow for {res}")))?;
@@ -2863,15 +2959,21 @@ impl World {
                     _ => {}
                 }
             }
-            if def.conserved && actual != net {
+            // A declared total is conserved as well: the transaction manager holds it to both (`World::ledger_check`).
+            if actual != net {
                 return Err(bad(&format!(
                     "conservation violated for {res}: account total {actual} differs from produced-minus-consumed-minus-expired {net}"
                 )));
             }
             if let Some(expected) = def.conserved_total {
-                if actual.checked_add(expired) != Some(expected) {
+                // Issued up to the declared total, never beyond it, and never destroyed: once issued in full, what the
+                // accounts hold plus what has expired is the declared total.
+                if consumed > 0 {
+                    return Err(bad(&format!("conservation violated for {res}: {consumed} consumed of a resource whose conserved total is declared ({expected})")));
+                }
+                if actual.checked_add(expired).map_or(true, |t| t > expected) {
                     return Err(bad(&format!(
-                        "conservation violated for {res}: account total {actual} (with {expired} expired) differs from declared conserved total {expected}"
+                        "conservation violated for {res}: account total {actual} (with {expired} expired) exceeds the declared conserved total {expected}"
                     )));
                 }
             }
@@ -3000,7 +3102,7 @@ impl World {
         for from in version..state::FORMAT_VERSION {
             migrate_state(from, &mut state_value)?;
         }
-        let st = State::from_value(&state_value)?;
+        let mut st = State::from_value(&state_value)?;
         let journal = req(checkpoint, "journal")?
             .as_list()
             .ok_or_else(|| bad("journal must be a list"))?
@@ -3031,6 +3133,7 @@ impl World {
                 }
             }
         }
+        World::rebuild_ledger_totals(&content, &mut st, &journal);
         // A version 1 or 2 checkpoint has no leases: none is held.
         let leases = match checkpoint.get("decision_leases") {
             None | Some(Value::Null) => Vec::new(),

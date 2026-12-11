@@ -579,9 +579,15 @@ pub struct ResourceDef {
     /// `balance` left). A debit takes the credit that expires first; a reserved quantity does not expire while it
     /// is reserved. `None`: the type never expires and its accounts are what they were before expiry existed.
     pub expiry_ticks: Option<nexus::Tick>,
-    /// Whether `check_invariants` enforces that account balances sum to produced minus consumed (EDICT 12.2; BA-CAR-001 ED-03.T1).
+    /// Whether account balances sum to produced minus consumed minus expired (EDICT 12.2; BA-CAR-001 ED-03.T1): the
+    /// transaction manager refuses at commit a unit that would change the accounts' total other than through the
+    /// ledger events it commits, and `check_invariants` checks it against the journal.
     pub conserved: bool,
-    /// Optional declared conserved total checked by `check_invariants` across all accounts (BA-CAR-001 ED-03.T1).
+    /// Optional declared conserved total across all accounts (BA-CAR-001 ED-03.T1). The resource is then conserved
+    /// as with `conserved`, and the transaction manager refuses at commit (`INVALID_TRANSITION`) a unit that would
+    /// take what the accounts hold plus what has expired above it, or consume any of it: the total is issued by
+    /// production, in one unit or several, up to the declared total, and kept once issued. `check_invariants` checks
+    /// the same.
     pub conserved_total: Option<i64>,
 }
 

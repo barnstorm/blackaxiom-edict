@@ -232,6 +232,12 @@ pub struct State {
     /// §7) holds many times the records, and a tick must not copy them all (EDICT §17: an equivalent recoverable
     /// transaction).
     pub records: BTreeMap<String, std::sync::Arc<BTreeMap<String, std::sync::Arc<Value>>>>,
+    /// For each resource the content declares `conserved` or with a `conserved_total`: what its accounts held in all,
+    /// and how much of it had expired, at the last commitment (EDICT 12.2; BA-CAR-001 ED-03.T1). Derived, not state:
+    /// never hashed or exported; rebuilt from the accounts and the journal by a restore. It is a field of the state so
+    /// that a rollback, which puts back an earlier state, puts it back too. The transaction manager compares each
+    /// commitment's change of these totals with the ledger events it commits (`World::commit`).
+    pub ledger_totals: BTreeMap<String, (i64, i64)>,
 }
 
 impl State {
@@ -253,6 +259,7 @@ impl State {
             receipts: BTreeMap::new(),
             deferred: Vec::new(),
             records: BTreeMap::new(),
+            ledger_totals: BTreeMap::new(),
         }
     }
 
