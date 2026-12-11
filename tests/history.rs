@@ -896,3 +896,186 @@ fn reactions_deferred_across_a_recorded_checkpoint_are_processed_in_the_reconstr
     assert_eq!(w.query_at_frontier(3, &q, &Observer::unrestricted("t")).unwrap().state_hash, live3);
     assert_eq!(w.query_at_frontier(4, &q, &Observer::unrestricted("t")).unwrap().cursor, w.events().iter().filter(|e| e.tick <= 4).count() as u64);
 }
+
+fn event_ids(items: &[Value]) -> Vec<String> {
+    items.iter().map(|v| v.get("event_id").and_then(Value::as_str).expect("an event carries its id").to_string()).collect()
+}
+
+fn changes_since(cursor: i64, limit: i64) -> Value {
+    Value::map([("kind", "changes_since".into()), ("cursor", cursor.into()), ("limit", limit.into())])
+}
+
+/// ED-04.T1, a journal read at a recorded frontier: `changes_since` at the frontier of every tick, before and after a
+/// recorded checkpoint, from cursor 0, from a cursor before the checkpoint's, at it, after it and at the frontier's
+/// head, through `query_at_frontier` and `nexus::Provider::query_at` with that tick's frontier, returns exactly the
+/// events the live world's journal held after that cursor at that tick (EDICT 20: "Support journal queries by
+/// sequence range"; 21.3). A reconstruction from a recorded checkpoint holds only the events after it, and the read
+/// is answered from the world's own journal up to the frontier's cursor, never by a panic: a cursor beyond the
+/// frontier's head is STALE_CURSOR.
+#[test]
+fn changes_since_at_every_frontier_around_a_recorded_checkpoint_returns_the_events_the_world_held_then() {
+    let mut w = setup_world(WorldConfig::new("hist-changes", 7), food_content());
+    for t in [5, 12, 18] {
+        w.submit_command(&at(produce(&format!("p:{t}"), 3), t)).unwrap();
+    }
+    let obs = Observer::unrestricted("test:observer");
+    // The journal and frontier the live world had at each tick.
+    let mut live: Vec<(Vec<String>, nexus::Frontier)> = Vec::new();
+    let mut checkpoint_cursor = 0;
+    for t in 1..=20 {
+        w.advance_to(t, None).unwrap();
+        live.push((w.events().iter().map(|e| e.event_id.clone()).collect(), w.frontier()));
+        if t == 10 {
+            w.record_checkpoint();
+            checkpoint_cursor = w.events().len();
+        }
+    }
+    assert!(checkpoint_cursor >= 3, "the checkpoint has events before it: {checkpoint_cursor}");
+    assert!(live[19].0.len() > checkpoint_cursor + 2, "and the world committed more after it");
+    for t in 1..=19i64 {
+        let (held, frontier) = &live[t as usize - 1];
+        let head = held.len();
+        let mut cursors = vec![0, 1, checkpoint_cursor.saturating_sub(1), checkpoint_cursor, checkpoint_cursor + 1, head];
+        cursors.retain(|&c| c <= head);
+        for c in cursors {
+            let want = held[c..].to_vec();
+            let r = w.query_at_frontier(t, &changes_since(c as i64, 1000), &obs).unwrap_or_else(|e| panic!("changes_since {c} at {t}: {e:?}"));
+            assert_eq!((r.tick, r.cursor), (t, head as u64), "the frontier of tick {t}");
+            assert_eq!(event_ids(&r.page.items), want, "changes_since {c} at the frontier of tick {t}");
+            assert_eq!(r.page.frontier, *frontier, "the page is that frontier's");
+            let via = w.query_at(Some(frontier), &changes_since(c as i64, 1000), &obs).unwrap();
+            assert_eq!(event_ids(&via.items), want, "Provider::query_at, changes_since {c} at tick {t}");
+            // A limit bounds the range read, from the cursor.
+            let two = w.query_at_frontier(t, &changes_since(c as i64, 2), &obs).unwrap();
+            assert_eq!(event_ids(&two.page.items), held[c..head.min(c + 2)].to_vec(), "changes_since {c} limit 2 at tick {t}");
+        }
+        let beyond = w.query_at_frontier(t, &changes_since(head as i64 + 1, 1000), &obs).unwrap_err();
+        assert_eq!(beyond.code, nexus::ErrorCode::StaleCursor, "a cursor beyond the frontier's head at tick {t}");
+    }
+    // Nothing the queries did changed the live world.
+    assert_eq!((w.tick(), w.frontier()), (20, live[19].1.clone()));
+    assert_eq!(w.events().iter().map(|e| e.event_id.clone()).collect::<Vec<_>>(), live[19].0);
+}
+
+fn conserved_content() -> Content {
+    let mut c = Content::new();
+    let mut food = edict::ResourceDef::new("example:food").unwrap();
+    food.conserved = true;
+    food.expiry_ticks = Some(6);
+    c.add_resource_def(food).unwrap();
+    let mut token = edict::ResourceDef::new("example:token").unwrap();
+    token.conserved_total = Some(10);
+    c.add_resource_def(token).unwrap();
+    c.add_rule(
+        &json::parse(
+            r#"{"id":"example:stock_notice","trigger":"resource.produced",
+                "condition":{"op":"ge","args":[{"event_field":"balance"},6]},
+                "effects":[{"type":"core:emit","args":{"event_type":"example:stock_high","payload":{"map":{"account":{"event_field":"account"},"balance":{"event_field":"balance"}}}}}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    c
+}
+
+fn conserved_world(cfg: WorldConfig) -> World {
+    let mut w = World::create(cfg, conserved_content()).unwrap();
+    for (id, ty, p) in [
+        ("c:e", "core:create_entity", Value::map([("id", "store:a".into()), ("type", "store".into())])),
+        ("c:a", "core:create_account", Value::map([("id", "account:a".into()), ("owner", "store:a".into())])),
+        ("c:e2", "core:create_entity", Value::map([("id", "store:b".into()), ("type", "store".into())])),
+        ("c:b", "core:create_account", Value::map([("id", "account:b".into()), ("owner", "store:b".into())])),
+    ] {
+        assert_eq!(w.submit_command(&cmd(id, ty, p)).unwrap().status, Status::Queued);
+    }
+    fn food(id: &str, ty: &str, extra: Vec<(&'static str, Value)>, t: i64) -> Intent {
+        let mut p = vec![("resource", Value::from("example:food"))];
+        p.extend(extra);
+        at(cmd(id, ty, Value::map(p)), t)
+    }
+    for i in [
+        food("f:1", "core:produce", vec![("account", "account:a".into()), ("quantity", 4.into())], 1),
+        food("f:3", "core:transfer", vec![("from", "account:a".into()), ("to", "account:b".into()), ("quantity", 2.into())], 3),
+        food("f:4", "core:consume", vec![("account", "account:b".into()), ("quantity", 1.into())], 4),
+        food("f:9", "core:produce", vec![("account", "account:a".into()), ("quantity", 5.into())], 9),
+        food("f:12", "core:produce", vec![("account", "account:b".into()), ("quantity", 3.into())], 12),
+        food("f:13", "core:consume", vec![("account", "account:a".into()), ("quantity", 2.into())], 13),
+        at(cmd("t:2", "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:token".into()), ("quantity", 4.into())])), 2),
+        at(cmd("t:14", "core:produce", Value::map([("account", "account:b".into()), ("resource", "example:token".into()), ("quantity", 3.into())])), 14),
+        at(cmd("t:15", "core:transfer", Value::map([("from", "account:b".into()), ("to", "account:a".into()), ("resource", "example:token".into()), ("quantity", 1.into())])), 15),
+    ] {
+        w.submit_command(&i).unwrap();
+    }
+    w
+}
+
+/// Takes the checkpoint's balance of `resource` in `account` to `balance`, with its hashes made good again: a state
+/// the world's own operations could never reach.
+fn tamper_balance(cp: &Value, account: &str, resource: &str, balance: i64) -> Value {
+    let mut root = cp.as_map().unwrap().clone();
+    root.remove("checksum");
+    let mut st = root["state"].as_map().unwrap().clone();
+    let mut accounts = st["accounts"].as_map().unwrap().clone();
+    let mut acct = accounts[account].as_map().unwrap().clone();
+    let mut balances = acct["balances"].as_map().unwrap().clone();
+    balances.insert(resource.into(), Value::Int(balance));
+    acct.insert("balances".into(), Value::Map(balances));
+    accounts.insert(account.into(), Value::Map(acct));
+    st.insert("accounts".into(), Value::Map(accounts));
+    let st = Value::Map(st);
+    root.insert("state_hash".into(), Value::Str(json::hash(&st)));
+    root.insert("state".into(), st);
+    let checksum = json::hash(&Value::Map(root.clone()));
+    root.insert("checksum".into(), Value::Str(checksum));
+    Value::Map(root)
+}
+
+/// ED-04.T1 with spec 29.1's production interval (`invariant_check_interval`): a world that checks its invariants
+/// every tick, with a conserved resource that is produced, transferred, consumed and expires, and one with a declared
+/// conserved total, answers a historical query at the frontier of every tick, before and after a recorded checkpoint,
+/// with the state the live world had there. The reconstruction from the checkpoint runs the same checks on the ticks
+/// it replays, over the whole ledger (the events before the checkpoint as the world recorded them, and those after
+/// it), and a tampered state is still refused live (29.1: "Run them at configurable intervals in production").
+#[test]
+fn with_the_invariant_interval_every_frontier_around_a_recorded_checkpoint_is_the_live_state() {
+    for interval in [1, 3] {
+        let mut cfg = WorldConfig::new("hist-interval", 7);
+        cfg.invariant_check_interval = Some(interval);
+        let mut w = conserved_world(cfg.clone());
+        let mut live: Vec<(String, u64)> = Vec::new();
+        let mut cp10 = Value::Null;
+        for t in 1..=20 {
+            w.advance_to(t, None).unwrap();
+            live.push((w.state_hash(), w.state().revision));
+            if t == 10 {
+                cp10 = w.record_checkpoint();
+            }
+        }
+        let expired_before = w.events().iter().filter(|e| e.tick <= 10 && e.event_type == "resource.expired").count();
+        let expired_after = w.events().iter().filter(|e| e.tick > 10 && e.event_type == "resource.expired").count();
+        assert!(expired_before > 0 && expired_after > 0, "food expired on both sides of the checkpoint");
+        w.check_invariants().unwrap();
+        let obs = Observer::unrestricted("test:observer");
+        let q = Value::map([("kind", "balance".into()), ("account", "account:a".into()), ("resource", "example:food".into())]);
+        for t in 1..=19i64 {
+            let r = w.query_at_frontier(t, &q, &obs).unwrap_or_else(|e| panic!("interval {interval}, frontier {t}: {e:?}"));
+            assert_eq!((r.state_hash, r.revision), live[t as usize - 1], "interval {interval}, frontier {t}");
+        }
+        // Spec 29.1 live: the same interval refuses a tick over a state whose ledger does not add up.
+        // (The token: a food balance out of step with its expiring credits is refused at restore already.)
+        let bad = tamper_balance(&cp10, "account:a", "example:token", 5);
+        let mut tampered = World::restore(cfg, conserved_content(), &bad).unwrap();
+        let mut refused = None;
+        for _ in 0..interval {
+            let before = (tampered.tick(), tampered.state_hash(), tampered.journal_hash());
+            if let Err(e) = tampered.step() {
+                assert_eq!((tampered.tick(), tampered.state_hash(), tampered.journal_hash()), before, "the refused tick was rolled back");
+                refused = Some(e);
+                break;
+            }
+        }
+        let e = refused.expect("a tick at the interval is refused");
+        assert!(e.message.contains("conservation") && e.message.contains("example:token"), "{}", e.message);
+        assert_eq!((tampered.tick() + 1) % interval, 0, "the refused tick was the one at the interval");
+    }
+}

@@ -362,6 +362,63 @@ pub struct LineageRef {
     pub correlation_id: Option<String>,
 }
 
+/// A run of a world's committed events: `events[i]` is the event of sequence `base + i + 1`.
+#[derive(Clone, Copy)]
+struct JournalView<'a> {
+    events: &'a [Event],
+    base: usize,
+}
+
+impl<'a> JournalView<'a> {
+    /// The events after cursor `after` through cursor `end`, if this run holds them all.
+    fn range(&self, after: u64, end: u64) -> Option<&'a [Event]> {
+        let lo = (after as usize).checked_sub(self.base)?;
+        let hi = (end as usize).checked_sub(self.base)?;
+        self.events.get(lo..hi)
+    }
+}
+
+/// What the ledger events of a run of the journal record for one conserved resource (EDICT 12.2; spec 29.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LedgerSums {
+    /// Produced, less consumed, less expired.
+    net: i64,
+    consumed: i64,
+    expired: i64,
+}
+
+/// `sums` (what the journal before `journal` recorded, per resource) with the ledger events of `journal` added, for
+/// each resource `content` declares `conserved` or with a `conserved_total`. `Err` names an overflow.
+fn ledger_sums(content: &Content, journal: &[Event], mut sums: BTreeMap<String, LedgerSums>) -> std::result::Result<BTreeMap<String, LedgerSums>, String> {
+    for (res, def) in &content.resource_defs {
+        if !def.conserved && def.conserved_total.is_none() {
+            continue;
+        }
+        let sum = sums.entry(res.clone()).or_default();
+        for e in journal {
+            if e.payload.get("resource").and_then(Value::as_str) != Some(res.as_str()) {
+                continue;
+            }
+            let qty = e.payload.get("quantity").and_then(Value::as_int).unwrap_or(0);
+            match e.event_type.as_str() {
+                "resource.produced" => {
+                    sum.net = sum.net.checked_add(qty).ok_or_else(|| format!("conservation produced overflow for {res}"))?;
+                }
+                "resource.consumed" => {
+                    sum.net = sum.net.checked_sub(qty).ok_or_else(|| format!("conservation consumed underflow for {res}"))?;
+                    sum.consumed = sum.consumed.saturating_add(qty);
+                }
+                "resource.expired" => {
+                    sum.net = sum.net.checked_sub(qty).ok_or_else(|| format!("conservation expired underflow for {res}"))?;
+                    sum.expired = sum.expired.checked_add(qty).ok_or_else(|| format!("conservation expired overflow for {res}"))?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(sums)
+}
+
 /// A checkpoint a world keeps for its historical queries (BA-CAR-001 ED-04.T3): the state of its frontier, shared,
 /// and how much of the world's journal and accepted-input log it had. The journal and the log are the world's own and
 /// only grow between units of work (a failed unit takes back only what it added), so their prefix at the checkpoint is
@@ -373,6 +430,10 @@ struct HistoryPoint {
     log_len: usize,
     /// The decision leases the world held then (E12.3: the checkpoint holds the decision authority epochs).
     leases: Vec<nexus::Lease>,
+    /// What the ledger events of the journal to `journal_len` record for each conserved resource: a reconstruction
+    /// from this checkpoint, which holds only the events after it, checks conservation against them and the events it
+    /// commits (spec 29.1; [`World::check_invariants`]).
+    ledger: std::result::Result<BTreeMap<String, LedgerSums>, String>,
 }
 
 /// A decision lease as a checkpoint envelope carries it (`decision_leases`; Addendum 01 E12.3).
@@ -511,6 +572,9 @@ pub struct World {
     /// empty in every other world (`World::restore_point`; BA-CAR-001 ED-04.T3).
     journal_base: usize,
     prior_events: BTreeMap<u64, Event>,
+    /// In such a reconstruction, what the ledger events of the first `journal_base` events recorded
+    /// ([`HistoryPoint::ledger`]); empty in every other world.
+    ledger_base: std::result::Result<BTreeMap<String, LedgerSums>, String>,
     /// Tick at which this world was restored from a checkpoint, if any (`None` when created from genesis).
     restored_from_tick: Option<Tick>,
     /// Decision outputs a replay or a reconstruction read from a log ([`DECISION_OUTPUTS`]), by the tick whose
@@ -549,6 +613,7 @@ impl Clone for World {
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),
             journal_base: self.journal_base,
             prior_events: self.prior_events.clone(),
+            ledger_base: self.ledger_base.clone(),
             restored_from_tick: self.restored_from_tick,
             recorded_decisions: self.recorded_decisions.clone(),
             fault: self.fault,
@@ -631,6 +696,7 @@ impl World {
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),
             journal_base: 0,
             prior_events: BTreeMap::new(),
+            ledger_base: Ok(BTreeMap::new()),
             restored_from_tick: None,
             recorded_decisions: BTreeMap::new(),
             fault: None,
@@ -2776,6 +2842,11 @@ impl World {
     /// `pending_tasks` (optional `task_kind`).
     /// Results are copies. Attributes prefixed `private.` are hidden from non-privileged observers.
     pub fn query(&self, query: &Value, observer: &Observer) -> Result<ProjectionPage> {
+        self.query_in(query, observer, self.journal_view())
+    }
+
+    /// [`Self::query`], with a journal read (`changes_since`) answered from `journal`.
+    fn query_in(&self, query: &Value, observer: &Observer, journal: JournalView<'_>) -> Result<ProjectionPage> {
         if let Some(shared) = nexus::SharedQuery::try_from_value(query)? {
             return self.query_shared(shared, observer);
         }
@@ -2972,7 +3043,7 @@ impl World {
             "changes_since" => {
                 let after = query.get("cursor").and_then(Value::as_int).unwrap_or(0).max(0) as u64;
                 let lim = query.get("limit").and_then(Value::as_int).unwrap_or(1000).max(0) as usize;
-                let page = self.read_events(nexus::journal::WORLD, after, None, &EventFilter::any(), observer, lim)?;
+                let page = self.read_events_in(journal, nexus::journal::WORLD, after, None, &EventFilter::any(), observer, lim)?;
                 for ev in page.events {
                     items.push(ev.to_value());
                 }
@@ -3031,6 +3102,20 @@ impl World {
     /// The world journal after `after` through `through` (none: the head) that pass `filter` and that `observer`
     /// may read, examining at most `limit` events (NEXUS 8). The cursor advances past what is not returned.
     pub fn read_events(&self, scope: &str, after: u64, through: Option<u64>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
+        self.read_events_in(self.journal_view(), scope, after, through, filter, observer, limit)
+    }
+
+    /// This world's journal as it holds it: all of it, or in a reconstruction made for a historical query the events
+    /// after its checkpoint ([`Self::journal_base`]).
+    fn journal_view(&self) -> JournalView<'_> {
+        JournalView { events: &self.journal, base: self.journal_base }
+    }
+
+    /// [`Self::read_events`] over `journal`, which holds this world's committed events from `journal.base + 1`. A
+    /// range that starts before what `journal` holds is `STALE_CURSOR` (spec 21.3: "Return a stale-cursor error if the
+    /// requested revision is no longer available"): a reconstruction answers a historical journal read from the
+    /// world's own journal instead (`Self::query_at_frontier`). A `through` before `after` reads nothing.
+    fn read_events_in(&self, journal: JournalView<'_>, scope: &str, after: u64, through: Option<u64>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
         if scope != nexus::journal::WORLD {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("the world keeps the {} journal, not {scope}", nexus::journal::WORLD)));
         }
@@ -3039,8 +3124,10 @@ impl World {
         if after > head || through > head {
             return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
         }
-        let end = through.min(after.saturating_add(limit as u64));
-        let slice = &self.journal[after as usize..end as usize];
+        let end = through.min(after.saturating_add(limit as u64)).max(after);
+        let slice = journal.range(after, end).ok_or_else(|| {
+            NexusError::new(ErrorCode::StaleCursor, format!("events {}..={end} are not held here: this reconstruction holds the journal after event {}", after + 1, journal.base))
+        })?;
         let events = slice.iter().filter(|e| event_readable(e, observer) && filter.matches(e)).cloned().collect();
         Ok(EventPage { events, next_cursor: end, frontier: self.frontier() })
     }
@@ -3100,7 +3187,11 @@ impl World {
         }
         // Ledger conservation for resources declaring `conserved` or `conserved_total` (EDICT 12.2; BA-CAR-001 ED-03.T1).
         // An expired quantity (EDICT 12.1) leaves the accounts through its own sink, `resource.expired`: it is
-        // accounted beside consumption, and a declared total is what the accounts hold plus what has expired.
+        // accounted beside consumption, and a declared total is what the accounts hold plus what has expired. The
+        // ledger is the whole journal's: in a reconstruction that holds the journal after its checkpoint, what the
+        // events before it recorded and the events after it (`Self::ledger_base`; ED-04.T1).
+        let base = self.ledger_base.clone().map_err(|m| bad(&m))?;
+        let ledger = ledger_sums(&self.content, &self.journal, base).map_err(|m| bad(&m))?;
         for (res, def) in &self.content.resource_defs {
             if !def.conserved && def.conserved_total.is_none() {
                 continue;
@@ -3111,27 +3202,7 @@ impl World {
                     .checked_add(acct.balance(res))
                     .ok_or_else(|| bad(&format!("conservation total overflow for {res}")))?;
             }
-            let (mut net, mut expired, mut consumed): (i64, i64, i64) = (0, 0, 0);
-            for e in &self.journal {
-                if e.payload.get("resource").and_then(Value::as_str) != Some(res.as_str()) {
-                    continue;
-                }
-                let qty = e.payload.get("quantity").and_then(Value::as_int).unwrap_or(0);
-                match e.event_type.as_str() {
-                    "resource.produced" => {
-                        net = net.checked_add(qty).ok_or_else(|| bad(&format!("conservation produced overflow for {res}")))?;
-                    }
-                    "resource.consumed" => {
-                        net = net.checked_sub(qty).ok_or_else(|| bad(&format!("conservation consumed underflow for {res}")))?;
-                        consumed = consumed.saturating_add(qty);
-                    }
-                    "resource.expired" => {
-                        net = net.checked_sub(qty).ok_or_else(|| bad(&format!("conservation expired underflow for {res}")))?;
-                        expired = expired.checked_add(qty).ok_or_else(|| bad(&format!("conservation expired overflow for {res}")))?;
-                    }
-                    _ => {}
-                }
-            }
+            let LedgerSums { net, consumed, expired } = ledger.get(res).copied().unwrap_or_default();
             // A declared total is conserved as well: the transaction manager holds it to both (`World::ledger_check`).
             if actual != net {
                 return Err(bad(&format!(
@@ -3151,12 +3222,12 @@ impl World {
                 }
             }
         }
-        // Monotonic event sequence & causal acyclicity
-        if self.journal.len() as u64 != self.state.next_event_seq - 1 {
+        // Monotonic event sequence & causal acyclicity, over the journal this world holds (from `journal_base`).
+        if (self.journal_base + self.journal.len()) as u64 != self.state.next_event_seq - 1 {
             return Err(bad("journal length does not match next_event_seq"));
         }
         for (i, e) in self.journal.iter().enumerate() {
-            if e.sequence != i as u64 + 1 {
+            if e.sequence != (self.journal_base + i) as u64 + 1 {
                 return Err(bad(&format!("non-monotonic event sequence at index {i}")));
             }
             for c in &e.cause_event_ids {
@@ -3231,6 +3302,7 @@ impl World {
             journal_len: self.journal.len(),
             log_len: self.log.len(),
             leases: self.decision_leases.iter().cloned().collect(),
+            ledger: ledger_sums(&self.content, &self.journal, BTreeMap::new()),
         };
         self.history_checkpoints.insert((tick, after_inputs as u8), point);
         cp
@@ -3329,7 +3401,7 @@ impl World {
         // The checkpoint a world is restored from is a recorded frontier of it: a later historical query replays
         // from it with the log after it. What lies before it is not retained here (`query_at_frontier`).
         let after_inputs = log_accepted.iter().any(|&a| a >= restored_tick);
-        let point = HistoryPoint { state: std::sync::Arc::new(st.clone()), journal_len: journal.len(), log_len: log.len(), leases };
+        let point = HistoryPoint { state: std::sync::Arc::new(st.clone()), journal_len: journal.len(), log_len: log.len(), leases, ledger: ledger_sums(&content, &journal, BTreeMap::new()) };
         let history_checkpoints = BTreeMap::from([((restored_tick, after_inputs as u8), point)]);
         Ok(World {
             cfg,
@@ -3352,6 +3424,7 @@ impl World {
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),
             journal_base: 0,
             prior_events: BTreeMap::new(),
+            ledger_base: Ok(BTreeMap::new()),
             restored_from_tick: Some(restored_tick),
             recorded_decisions: BTreeMap::new(),
             fault: None,
@@ -3558,7 +3631,7 @@ impl World {
         }
         if let Some((cached_tick, cached_world, cached_hash)) = self.history_cache.borrow().as_ref() {
             if *cached_tick == target_tick {
-                let page = cached_world.query(query, observer)?;
+                let page = cached_world.query_in(query, observer, self.journal_to(cached_world))?;
                 let lineage = self.lineage((cached_world.state.next_event_seq - 1) as usize, query, &page, observer);
                 return Ok(HistoricalQueryResult {
                     tick: cached_world.state.tick,
@@ -3571,7 +3644,7 @@ impl World {
             }
         }
         let reconstructed = self.reconstruct(target_tick, false)?;
-        let page = reconstructed.query(query, observer)?;
+        let page = reconstructed.query_in(query, observer, self.journal_to(&reconstructed))?;
         let lineage = self.lineage((reconstructed.state.next_event_seq - 1) as usize, query, &page, observer);
         let res = HistoricalQueryResult {
             tick: reconstructed.state.tick,
@@ -3583,6 +3656,14 @@ impl World {
         };
         *self.history_cache.borrow_mut() = Some((target_tick, Box::new(reconstructed), res.state_hash.clone()));
         Ok(res)
+    }
+
+    /// This world's journal up to `frontier`'s cursor: the journal a reconstruction of one of its frontiers had then.
+    /// The journal only grows and its events are immutable (EDICT 20), so its prefix is that journal, and a journal
+    /// read at a recorded frontier is answered from it, whatever part of it the reconstruction itself holds.
+    fn journal_to<'a>(&'a self, frontier: &World) -> JournalView<'a> {
+        let cursor = ((frontier.state.next_event_seq - 1) as usize).min(self.journal.len());
+        JournalView { events: &self.journal[..cursor], base: 0 }
     }
 
     /// The world as it stood at the frontier of `target_tick`, at or before the current tick: restored from the
@@ -3647,8 +3728,10 @@ impl World {
     /// built from the state it kept and the prefixes of this world's journal and log, with the modules attached.
     ///
     /// With `full_journal` false the world holds the journal after the checkpoint and, from before it, only the events
-    /// a tick may read again ([`Self::prior_events_for`]): what a historical query reconstructs. Its journal is not
-    /// the whole journal, so it is used for queries of state only.
+    /// a tick may read again ([`Self::prior_events_for`]), and what the ledger events before it recorded
+    /// ([`HistoryPoint::ledger`]): what a historical query reconstructs. Its journal is not the whole journal: a
+    /// journal read at its frontier is answered from this world's ([`Self::journal_to`]), and its own invariant checks
+    /// count the events before the checkpoint from the ledger the checkpoint kept.
     fn restore_point(&self, point: &HistoryPoint, full_journal: bool) -> Result<World> {
         let tick = point.state.tick;
         let (log, log_accepted): (Vec<Intent>, Vec<Tick>) = self.log[..point.log_len]
@@ -3679,6 +3762,7 @@ impl World {
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),
             journal_base: if full_journal { 0 } else { point.journal_len },
             prior_events: if full_journal { BTreeMap::new() } else { self.prior_events_for(point) },
+            ledger_base: if full_journal { Ok(BTreeMap::new()) } else { point.ledger.clone() },
             restored_from_tick: Some(tick),
             recorded_decisions: BTreeMap::new(),
             fault: None,

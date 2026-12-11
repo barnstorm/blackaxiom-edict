@@ -380,8 +380,11 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
         assert_ne!(w.state_hash(), twin.state_hash(), "the twins differ in concealed state");
         assert_eq!(seat_b_view(&w), seat_b_view(&twin));
         let (mut queued, mut windows, mut leases) = (Vec::new(), Vec::new(), Leases::new());
-        let mut frontiers: BTreeMap<i64, String> = BTreeMap::new();
+        // Each frontier the live world reached: its state hash and its frontier (the journal it held is the prefix of
+        // the journal to its cursor).
+        let mut frontiers: BTreeMap<i64, (String, nexus::Frontier)> = BTreeMap::new();
         let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut checkpoint_ticks: Vec<i64> = Vec::new();
         for n in 0..120 {
             let unit = generate(&mut g, &w, n, &mut queued, &mut windows, &leases);
             *kinds.entry(match &unit {
@@ -394,12 +397,15 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
                 Unit::Checkpoint => "checkpoint",
             }).or_default() += 1;
             let tick_before = w.tick();
+            if matches!(unit, Unit::Checkpoint) {
+                checkpoint_ticks.push(tick_before);
+            }
             if let Some(l) = apply(&mut w, &unit) {
                 leases.insert(l.scope.clone(), (l.holder.clone(), l.epoch));
             }
             apply(&mut twin, &unit);
             if w.tick() != tick_before {
-                frontiers.insert(w.tick(), w.state_hash());
+                frontiers.insert(w.tick(), (w.state_hash(), w.frontier()));
             }
             conserved(&w);
             conserved(&twin);
@@ -428,7 +434,9 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
         }
         let end = w.tick();
         w.advance_to(end + 4, None).unwrap();
-        frontiers.insert(w.tick(), w.state_hash());
+        frontiers.insert(w.tick(), (w.state_hash(), w.frontier()));
+        let first_checkpoint = *checkpoint_ticks.first().expect("a checkpoint was recorded");
+        assert!(frontiers.keys().filter(|t| **t > first_checkpoint).count() >= 2, "seed {seed}: frontiers after a recorded checkpoint");
 
         // Replay from genesis of the accepted inputs.
         let replayed = World::replay(w.config().clone(), w.content().clone(), w.command_log(), w.tick()).unwrap();
@@ -437,9 +445,26 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
         // what a scan of the journal to that frontier gives, for an unrestricted and a scoped observer.
         let q = Value::map([("kind", s("balance")), ("account", s("acct:a")), ("resource", s("gen:coin"))]);
         let q2 = Value::map([("kind", s("entity")), ("id", s("creature:x"))]);
-        for (t, hash) in &frontiers {
+        for (t, (hash, frontier)) in &frontiers {
             let r = w.query_at_frontier(*t, &q, &Observer::unrestricted("audit")).unwrap();
             assert_eq!(&r.state_hash, hash, "seed {seed}: the frontier of tick {t}");
+            // A journal read at the frontier (ED-04.T1; EDICT 20), most of them reconstructed from one of the recorded
+            // checkpoints, which hold the journal after them only: changes_since from the start, from the middle, from
+            // the last event and from the head give exactly what the live journal held after that cursor then, as
+            // the observer may read it, through query_at_frontier and through the provider contract at that frontier.
+            let head = frontier.cursor as usize;
+            assert_eq!(r.cursor as usize, head);
+            for c in [0, head / 3, head / 2, head.saturating_sub(1), head] {
+                for obs in [Observer::unrestricted("audit"), Observer::scoped("player:b", &[])] {
+                    let want: Vec<String> = w.events()[c..head].iter().filter(|e| edict::event_readable(e, &obs)).map(|e| e.event_id.clone()).collect();
+                    let cs = Value::map([("kind", s("changes_since")), ("cursor", (c as i64).into()), ("limit", 100_000.into())]);
+                    let got = w.query_at_frontier(*t, &cs, &obs).unwrap_or_else(|e| panic!("seed {seed}: changes_since {c} at tick {t}: {e:?}"));
+                    let ids = |items: &[Value]| items.iter().map(|v| v.get("event_id").and_then(Value::as_str).unwrap().to_string()).collect::<Vec<_>>();
+                    assert_eq!(ids(&got.page.items), want, "seed {seed}: changes_since {c} at the frontier of tick {t}");
+                    let via = nexus::Provider::query_at(&w, Some(frontier), &cs, &obs).unwrap();
+                    assert_eq!(ids(&via.items), want, "seed {seed}: changes_since {c} through the contract at tick {t}");
+                }
+            }
             for (query, subjects) in [(&q, vec!["acct:a"]), (&q2, vec!["creature:x"])] {
                 for obs in [Observer::unrestricted("audit"), Observer::scoped("player:b", &[])] {
                     let r = w.query_at_frontier(*t, query, &obs).unwrap();
