@@ -128,3 +128,80 @@ fn an_advance_the_budget_stops_short_answers_the_frontier_it_reached() {
         assert_eq!(f.tick, 10);
     }
 }
+
+fn produce(id: &str, account: &str, q: i64) -> Intent {
+    cmd(id, "core:produce", Value::map([("account", account.into()), ("resource", "example:food".into()), ("quantity", q.into())]))
+}
+
+fn food_world(id: &str) -> World {
+    let mut c = Content::new();
+    c.add_resource("example:food").unwrap();
+    let mut w = World::create(WorldConfig::new(id, 3), c).unwrap();
+    w.submit_command(&cmd("c:e", "core:create_entity", Value::map([("id", "store:a".into()), ("type", "store".into())]))).unwrap();
+    w.submit_command(&cmd("c:a", "core:create_account", Value::map([("id", "account:a".into()), ("owner", "store:a".into())]))).unwrap();
+    w.step().unwrap();
+    w
+}
+
+/// BA-CAR-001 SYS-08 and GEN-05 (EDICT's part); NEXUS 9, 11, I-08 and `nexus::contract::WITHDRAW_REASON`: an operation
+/// the coordinator cancels because its tick was aborted is withdrawn. It is answered `cancelled`, then forgotten: its
+/// receipt and payload hash leave the index (`status` answers `UNKNOWN_REFERENCE`), and the same id offered again is a
+/// new operation that runs, not the withdrawn one's `cancelled` receipt. A cancellation for any other reason keeps its
+/// receipt as before. NEXUS's own conformance check holds the world to it, and the withdrawal reaches the replay, the
+/// reconstruction of a later frontier and a restored checkpoint.
+#[test]
+fn an_operation_withdrawn_under_the_abort_reason_is_forgotten_and_its_id_runs_again() {
+    // NEXUS's check: submit queued, cancel under the reason, status unknown, the id taken again as new.
+    let mut w = food_world("withdraw");
+    nexus::conformance::check_withdrawal(&mut w, &produce("op:retry", "account:a", 5)).expect("EDICT withdraws as the contract says");
+    // The id submitted again is queued and runs at the next tick, once.
+    w.step().unwrap();
+    assert_eq!(Provider::status(&w, "op:retry").unwrap().status, nexus::Status::Completed);
+    assert_eq!(w.state().accounts["account:a"].balance("example:food"), 5, "the re-offered operation ran once");
+
+    // The re-offered id may carry another payload: it is a new operation, not a DUPLICATE_CONFLICT.
+    let mut w = food_world("withdraw-2");
+    assert_eq!(w.submit_command(&produce("op:x", "account:a", 2)).unwrap().status, nexus::Status::Queued);
+    let cancelled = Provider::cancel(&mut w, "op:x", nexus::contract::WITHDRAW_REASON).unwrap();
+    assert_eq!((cancelled.status, cancelled.operation_id.as_str()), (nexus::Status::Cancelled, "op:x"));
+    assert_eq!(Provider::status(&w, "op:x").unwrap_err().code, nexus::ErrorCode::UnknownReference);
+    assert_eq!(w.submit_command(&produce("op:x", "account:a", 7)).unwrap().status, nexus::Status::Queued);
+    // A cancellation for another reason keeps its receipt, and the id stays taken (spec 21.1).
+    assert_eq!(w.submit_command(&produce("op:kept", "account:a", 1)).unwrap().status, nexus::Status::Queued);
+    let kept = Provider::cancel(&mut w, "op:kept", "the host changed its mind").unwrap();
+    assert_eq!(kept.status, nexus::Status::Cancelled);
+    assert_eq!(Provider::status(&w, "op:kept").unwrap().status, nexus::Status::Cancelled);
+    let again = w.submit_command(&produce("op:kept", "account:a", 1)).unwrap();
+    assert_eq!((again.status, again.message.as_str()), (nexus::Status::Cancelled, "the host changed its mind"), "the stored receipt answers a repeat");
+    let cp = w.export_checkpoint();
+    w.advance_to(4, None).unwrap();
+    assert_eq!(w.state().accounts["account:a"].balance("example:food"), 7, "only the second op:x ran");
+    assert_eq!(w.command_status("op:x").unwrap().status, nexus::Status::Completed);
+
+    // Replay from genesis, a reconstruction of each frontier, and the restored checkpoint reach the live world.
+    let replayed = World::replay(w.config().clone(), w.content().clone(), w.command_log(), 4).unwrap();
+    assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()));
+    let q = Value::map([("kind", "balance".into()), ("account", "account:a".into()), ("resource", "example:food".into())]);
+    let obs = Observer::unrestricted("t");
+    assert_eq!(w.query_at_frontier(4, &q, &obs).unwrap().state_hash, w.state_hash());
+    let mut restored = World::restore(w.config().clone(), w.content().clone(), &cp).unwrap();
+    restored.advance_to(4, None).unwrap();
+    assert_eq!((restored.state_hash(), restored.journal_hash()), (w.state_hash(), w.journal_hash()));
+}
+
+/// The withdrawal between a recorded checkpoint and a later one: a checkpoint recorded after an operation was
+/// withdrawn and its id offered again (the abort's retry) holds the new operation, and a reconstruction from it does
+/// not withdraw that one again nor submit the first one a second time.
+#[test]
+fn a_checkpoint_recorded_between_a_withdrawal_and_the_retry_reconstructs_the_retry() {
+    let mut w = food_world("withdraw-cp");
+    w.submit_command(&produce("op:r", "account:a", 2)).unwrap();
+    Provider::cancel(&mut w, "op:r", nexus::contract::WITHDRAW_REASON).unwrap();
+    w.submit_command(&produce("op:r", "account:a", 2)).unwrap();
+    w.record_checkpoint();
+    w.advance_to(5, None).unwrap();
+    assert_eq!(w.state().accounts["account:a"].balance("example:food"), 2);
+    let q = Value::map([("kind", "balance".into()), ("account", "account:a".into()), ("resource", "example:food".into())]);
+    let at5 = w.query_at_frontier(5, &q, &Observer::unrestricted("t")).unwrap();
+    assert_eq!(at5.state_hash, w.state_hash(), "the frontier of tick 5 is the live state");
+}

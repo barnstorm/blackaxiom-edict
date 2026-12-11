@@ -1300,6 +1300,12 @@ impl World {
     /// Cancels a command that is still queued. The command stays in the log, and the cancellation is logged after
     /// it ([`CANCEL_COMMAND`]): the frontiers before the cancellation held the command queued, and their
     /// reconstruction holds it too.
+    ///
+    /// Under [`nexus::contract::WITHDRAW_REASON`] (a coordinator cancelling an operation of a tick that did not
+    /// commit; NEXUS 9, 11, I-08) the operation is withdrawn: answered `cancelled`, then forgotten. Its receipt and
+    /// payload hash leave the index, so `status` answers `UNKNOWN_REFERENCE` and the same id submitted again is a new
+    /// operation, which the agency restored by the abort offers again. Any other reason keeps the `cancelled` receipt,
+    /// and a repeat of the id is answered with it (spec 21.1).
     pub fn cancel_command(&mut self, operation_id: &str, reason: &str) -> Result<Receipt> {
         let key = self.state.scheduled.iter().find(|(_, i)| i.operation_id == operation_id).map(|(k, _)| *k);
         match key {
@@ -1307,6 +1313,12 @@ impl World {
                 self.state.scheduled.remove(&k);
                 let tick = self.state.tick;
                 self.log_input(CANCEL_COMMAND, Value::map([("operation_id", operation_id.into()), ("reason", reason.into())]), tick, tick);
+                if reason == nexus::contract::WITHDRAW_REASON {
+                    let mut r = self.state.receipts.remove(operation_id).map(|st| st.receipt).unwrap_or_else(|| Receipt::new(operation_id, Status::Queued));
+                    r.status = Status::Cancelled;
+                    r.message = reason.to_string();
+                    return Ok(r);
+                }
                 let st = self.state.receipts.get_mut(operation_id).unwrap();
                 st.receipt.status = Status::Cancelled;
                 st.receipt.message = reason.to_string();
@@ -3063,7 +3075,9 @@ impl World {
             CANCEL_COMMAND => {
                 self.advance_to(tick, None)?;
                 let id = text("operation_id");
-                if self.state.receipts.get(&id).is_some_and(|r| r.receipt.status == Status::Cancelled) {
+                // Already cancelled; or, under the withdraw reason, already withdrawn (the index no longer has the id).
+                let held = self.state.receipts.get(&id).map(|r| r.receipt.status);
+                if held == Some(Status::Cancelled) || (held.is_none() && text("reason") == nexus::contract::WITHDRAW_REASON) {
                     return Ok(());
                 }
                 self.cancel_command(&id, &text("reason")).map_err(|e| NexusError::new(e.code, format!("replayed cancellation of {id} failed: {}", e.message)))?;
@@ -3254,8 +3268,14 @@ impl World {
                 format!("frontier tick {target_tick} is in the future (world at {})", self.state.tick),
             ));
         }
+        // The inputs a recorded checkpoint was taken after are in its state: they are not replayed on top of it (an id
+        // withdrawn and offered again before it would otherwise be withdrawn again).
+        let mut applied = 0;
         let mut reconstructed = match self.history_checkpoints.range(..=(target_tick, 0)).next_back() {
-            Some((_, point)) => self.restore_point(point)?,
+            Some((_, point)) => {
+                applied = point.log_len;
+                self.restore_point(point)?
+            }
             None => {
                 if self.restored_from_tick.is_some() {
                     return Err(NexusError::new(
@@ -3269,7 +3289,7 @@ impl World {
             }
         };
         let from_tick = reconstructed.state.tick;
-        for (i, accepted) in self.log.iter().zip(&self.log_accepted) {
+        for (i, accepted) in self.log.iter().zip(&self.log_accepted).skip(applied) {
             // What the checkpoint's world had already run is in its state; what it still held queued is answered
             // from its receipt and not queued twice.
             // A boundary shares the tick it ran at with the end of that tick; the frontier at a tick is the state its
