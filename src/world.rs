@@ -4185,7 +4185,15 @@ impl Provider for World {
             scopes.extend([family::BELIEFS, family::GOALS].iter().map(|s| s.to_string()));
         }
         d.authority_scopes = scopes;
+        // The action schemas a request may name (NEXUS 6, 12.3): the built-in commands and every content action of the
+        // loaded world, the world's own permitted changes (spec 14.2), since `submit` accepts each of them. A narrative
+        // request for a content action is then validated and committed by the world like a host's.
         d.schemas = COMMAND_TYPES.iter().map(|s| s.to_string()).chain([EMIT.to_string()]).collect();
+        for action in &self.content.actions {
+            if !d.schemas.contains(&action.id) {
+                d.schemas.push(action.id.clone());
+            }
+        }
         d.capabilities = [
             cap::STATE_QUERY,
             cap::HISTORY_READ,

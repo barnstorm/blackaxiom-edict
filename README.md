@@ -158,6 +158,13 @@ command. This is spec 14.2-14.3 and 15.2-15.3. At phase 7, intents resolve in st
 
 Every outcome leaves a receipt.
 
+A host command may name a content action too (spec 14.2): it is resolved the same way, as `actor_ref` or the issuer,
+without the capability check. `Provider::describe` registers as action `schemas` the built-in commands, `core:emit`
+and every content action of the loaded world, so a narrative request for one (NEXUS 12.3: "Map graph requests to
+world operations through registered action schemas") is routed by a composition to the world, which checks its
+precondition and commits it at its next tick or fails it with the code; a request for an action the world does not
+define is refused `UNKNOWN_REFERENCE` before the world sees it (`tests/narrative_requests.rs`).
+
 ## Holds, witnesses and places that offer work
 
 Three world-side parts of artificial life (see `blackaxiom-nexus/A_LIFE_REVIEW.md`, gaps G7, G6 and G2). Each is
