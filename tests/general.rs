@@ -1131,3 +1131,43 @@ fn an_invalid_cost_policy_is_refused_when_the_package_loads() {
         assert!(e.message.contains(needle), "{}", e.message);
     }
 }
+
+/// Addendum 01 E7.1 ("cost and reservation disposition"; "Retain the distinction between failure of an operation and
+/// a successful operation with an unfavorable outcome") with spec 12.2 ("Release unused reservations on cancellation or
+/// expiry") and GEN-05 (failure causes no unauthorized state change): an operation whose cost is reserved, and whose
+/// target is renewed to a new incarnation before it resolves, fails at resolution. It is `failed`, not completed; its
+/// reservation is released whole (the balance untouched, nothing reserved, everything available again); nothing of
+/// it is applied; the invariants hold; and a world restored from a checkpoint taken while it was pending fails and
+/// releases it the same way.
+#[test]
+fn a_reserved_cost_is_released_when_its_operation_fails_at_resolution() {
+    let mut w = reserved_package().instantiate(false).unwrap();
+    w.resolve_boundary(&[open("win:r", "duel:reserved")], None).unwrap().receipts.iter().for_each(ok);
+    w.resolve_boundary(&[strike("op:f", "win:r", "player:a", "acct:a", "creature:x", 1, Some(1))], None).unwrap().receipts.iter().for_each(ok);
+    assert_eq!(sparks(&w, "acct:a"), (5, 2, 3), "the cost is reserved at acceptance");
+    assert_eq!(op_status(&w, "op:f"), "waiting");
+    let mut cfg = WorldConfig::new("duel", 41);
+    cfg.profile = DomainProfile::AbstractRules;
+    let mut restored = World::restore(cfg, w.content().clone(), &w.export_checkpoint()).unwrap();
+    assert_eq!(sparks(&restored, "acct:a"), (5, 2, 3));
+
+    for world in [&mut w, &mut restored] {
+        // The target leaves the field: it is a new incarnation when the strike resolves.
+        world.submit_command(&cmd("mv", "core:collection_move", Value::map([("from", s("field:1")), ("to", s("discard:1")), ("item", s("creature:x"))]))).unwrap();
+        world.step().unwrap();
+        let before = world.events().len();
+        let r = world.resolve_boundary(&[pass("fp1", "win:r", "player:a"), pass("fp2", "win:r", "player:b")], None).unwrap();
+        r.receipts.iter().for_each(ok);
+        assert_eq!(op_status(world, "op:f"), "failed", "a revalidation failure is a failed operation");
+        let failed = world.events()[before..].iter().find(|e| e.event_type == "operation.failed").expect("operation.failed committed");
+        assert_eq!(failed.payload.get("code"), Some(&s("INVALID_TRANSITION")));
+        assert!(!world.events()[before..].iter().any(|e| e.event_type == "operation.completed"), "a failure is not a completion");
+        assert_eq!(sparks(world, "acct:a"), (5, 0, 5), "the reservation is released: balance untouched, nothing reserved, all available");
+        let released = world.events()[before..].iter().find(|e| e.event_type == "resource.released").expect("the release is committed");
+        assert_eq!(released.payload.get("quantity"), Some(&Value::Int(2)));
+        assert!(!world.events()[before..].iter().any(|e| e.event_type == "resource.consumed"), "nothing was settled from the reservation");
+        assert_eq!(world.state().entities["creature:x"].attrs["endurance"], Value::Int(3), "nothing of the strike was applied");
+        world.check_invariants().unwrap();
+    }
+    assert_eq!((restored.state_hash(), restored.journal_hash()), (w.state_hash(), w.journal_hash()), "the restored world failed and released it the same way");
+}
