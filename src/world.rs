@@ -3513,7 +3513,15 @@ impl World {
     ) -> Result<World> {
         let mut w = World::restore(cfg, content, checkpoint)?;
         w.attach_modules(modules)?;
-        for i in log {
+        // The checkpoint's own log suffix is what its state already holds (queued commands, a cancellation, a lease
+        // granted in its tick). A log after the checkpoint that begins with that suffix (`command_log_after` of the
+        // checkpoint's tick, taken later) is replayed from where the suffix ends: offering those entries to the state
+        // again would, for a withdrawal and its retry, submit the withdrawn payload against the retry and withdraw
+        // the retry (NEXUS 9). Any other log is replayed whole.
+        let tick = w.state.tick;
+        let held: Vec<&Intent> = w.log.iter().filter(|i| in_suffix(i, tick)).collect();
+        let skip = if log.len() >= held.len() && log.iter().zip(&held).all(|(a, b)| a == *b) { held.len() } else { 0 };
+        for i in &log[skip..] {
             w.replay_entry(i)?;
         }
         w.advance_to(to_tick, None)?;

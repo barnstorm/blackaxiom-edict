@@ -205,3 +205,40 @@ fn a_checkpoint_recorded_between_a_withdrawal_and_the_retry_reconstructs_the_ret
     let at5 = w.query_at_frontier(5, &q, &Observer::unrestricted("t")).unwrap();
     assert_eq!(at5.state_hash, w.state_hash(), "the frontier of tick 5 is the live state");
 }
+
+/// Replay from an exported checkpoint with the log after it (`World::replay_from` with `command_log_after`, EDICT
+/// 18, 20; ED-04.T2) over a withdrawal and its retry in the checkpoint's tick: the log after the checkpoint holds the
+/// first submission, the withdrawal and the retry, which may carry another payload (a withdrawn id is a new
+/// operation; NEXUS 9). The entries the checkpoint already holds are not replayed onto it again, so the first
+/// submission is not offered to a state holding the retry, and the retry is not withdrawn. Checkpoints exported after
+/// the retry, and between the first submission and the withdrawal, both replay to the live world.
+#[test]
+fn a_replay_from_a_checkpoint_in_the_tick_of_a_withdrawal_and_its_retry_reaches_the_live_world() {
+    for (retry, case) in [(7, "another payload"), (2, "the same payload")] {
+        // Exported after the retry.
+        let mut w = food_world("withdraw-replay");
+        w.submit_command(&produce("op:r", "account:a", 2)).unwrap();
+        Provider::cancel(&mut w, "op:r", nexus::contract::WITHDRAW_REASON).unwrap();
+        assert_eq!(w.submit_command(&produce("op:r", "account:a", retry)).unwrap().status, nexus::Status::Queued);
+        let tick = w.state().tick;
+        let after_retry = w.export_checkpoint();
+        w.advance_to(4, None).unwrap();
+        assert_eq!(w.state().accounts["account:a"].balance("example:food"), retry, "{case}: only the retry ran");
+        let replayed = World::replay_from(w.config().clone(), w.content().clone(), &after_retry, &w.command_log_after(tick), 4)
+            .unwrap_or_else(|e| panic!("{case}: replay from the checkpoint after the retry: {}", e.message));
+        assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()), "{case}: after the retry");
+        assert_eq!(replayed.command_status("op:r").unwrap().status, nexus::Status::Completed, "{case}");
+
+        // Exported between the first submission and the withdrawal.
+        let mut w = food_world("withdraw-replay");
+        w.submit_command(&produce("op:r", "account:a", 2)).unwrap();
+        let before_withdrawal = w.export_checkpoint();
+        Provider::cancel(&mut w, "op:r", nexus::contract::WITHDRAW_REASON).unwrap();
+        w.submit_command(&produce("op:r", "account:a", retry)).unwrap();
+        w.advance_to(4, None).unwrap();
+        let replayed = World::replay_from(w.config().clone(), w.content().clone(), &before_withdrawal, &w.command_log_after(tick), 4)
+            .unwrap_or_else(|e| panic!("{case}: replay from the checkpoint before the withdrawal: {}", e.message));
+        assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()), "{case}: before the withdrawal");
+        assert_eq!(replayed.state().accounts["account:a"].balance("example:food"), retry, "{case}");
+    }
+}
