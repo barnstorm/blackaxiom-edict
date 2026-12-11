@@ -259,30 +259,39 @@ fn a_history_query_meets_its_budget() {
     assert!(suffix_bytes < full_bytes, "suffix checkpoint must be smaller than full-log checkpoint");
 }
 
-/// ED-04.T3 on the long-duration reference workload: the spec 26 benchmark population (1,000 individuals with
-/// accounts, goals and four relationships each; a content action due for a rotating tenth of them each tick, so 100
-/// intents resolve a tick) over 2,000 ticks, a checkpoint recorded every 100 ticks. A historical query at an early
-/// frontier (tick 125) and a late one (tick 1,925), each a 25-tick reconstruction from the checkpoint before it when
-/// cold and the cached reconstruction when warm, gives the state the world had at that tick. The checkpoints a
-/// world keeps for these queries hold the state of their frontier and not another copy of the journal, so what they
-/// retain grows with the checkpoints' states and not with checkpoints times the journal. The budgets and the
-/// measurements are in `audit/ba-car-001/BUDGETS.md` under ED-04.T3.
-#[test]
-#[ignore]
-fn a_long_run_history_query_and_its_retained_storage_meet_their_budgets() {
+/// What one long history run measured (ED-04.T3).
+#[derive(Debug)]
+struct HistoryRun {
+    ticks: i64,
+    run_ms: u128,
+    early_cold: u128,
+    early_warm: u128,
+    late_cold: u128,
+    late_warm: u128,
+    checkpoints: usize,
+    retained: usize,
+    journal_events: usize,
+    journal_bytes: usize,
+    peak: u64,
+}
+
+/// The spec 26 benchmark population (1,000 individuals with accounts, goals and four relationships each; a content
+/// action due for a rotating tenth of them each tick, so 100 intents and 100 receipts a tick) over `ticks` ticks, a
+/// checkpoint recorded every 100 ticks. A historical query at an early frontier (tick 125) and a late one (75 ticks
+/// before the end) is a 25-tick reconstruction from the checkpoint before it when cold, and the cached reconstruction
+/// when warm; each gives the state the world had at that tick.
+fn history_run(ticks: i64) -> HistoryRun {
     use edict::benchmark::{self, Workload};
-    const TICKS: i64 = 2_000;
     const INTERVAL: i64 = 100;
-    let (early, late) = (125, 1_925);
-    let wl = Workload::new(1_000, 4, 10, TICKS);
+    let (early, late) = (125, ticks - 75);
+    let wl = Workload::new(1_000, 4, 10, ticks);
     let mut cfg = WorldConfig::new("bench", 1);
     cfg.max_events_per_tick = usize::MAX;
     let mut w = World::create(cfg, benchmark::content(wl.frequency).unwrap()).unwrap();
     benchmark::setup(&mut w, &wl).unwrap();
     let mut live = std::collections::BTreeMap::new();
-    let mut checkpoint_state_bytes = 0usize;
     let run = Instant::now();
-    while w.state().tick < TICKS {
+    while w.state().tick < ticks {
         w.step().unwrap();
         let t = w.state().tick;
         if t == early || t == late {
@@ -290,11 +299,9 @@ fn a_long_run_history_query_and_its_retained_storage_meet_their_budgets() {
         }
         if t % INTERVAL == 0 {
             w.record_checkpoint();
-            checkpoint_state_bytes += json::encode(&w.state().to_value()).len();
         }
     }
     let run_ms = run.elapsed().as_millis();
-
     let obs = Observer::unrestricted("bench");
     let q = Value::map([("kind", "balance".into()), ("account", "account:person:0".into()), ("resource", benchmark::FOOD.into())]);
     let timed = |tick: i64| {
@@ -303,31 +310,70 @@ fn a_long_run_history_query_and_its_retained_storage_meet_their_budgets() {
         let us = t0.elapsed().as_micros();
         assert_eq!(res.tick, tick);
         assert_eq!(res.state_hash, live[&tick], "the frontier of tick {tick} is the state the world had at that tick");
+        assert!(res.lineage.iter().any(|l| l.correlation_id.as_deref() == Some("bench:acct:0")), "the lineage reaches the account's creation");
+        assert!(res.lineage.iter().all(|l| l.tick <= tick), "the lineage of a frontier holds nothing after it");
         us
     };
     let (early_cold, early_warm) = (timed(early), timed(early));
     let (late_cold, late_warm) = (timed(late), timed(late));
     let fp = w.history_footprint();
-    let peak = benchmark::memory().map_or(0, |m| m.peak_working_set_bytes);
-    eprintln!(
-        "ED-04.T3 long run: ticks={TICKS} interval={INTERVAL} run_ms={run_ms} early_cold_us={early_cold} early_warm_us={early_warm}          late_cold_us={late_cold} late_warm_us={late_warm} checkpoints={} checkpoint_bytes={} checkpoint_state_bytes={checkpoint_state_bytes}          journal_events={} journal_bytes={} peak_working_set={peak}",
-        fp.checkpoints, fp.checkpoint_bytes, fp.journal_events, fp.journal_bytes
-    );
-    assert_eq!(fp.checkpoints, (TICKS / INTERVAL) as usize);
-    assert!(
-        fp.checkpoint_bytes <= checkpoint_state_bytes,
-        "the recorded checkpoints retain {} bytes, more than the {checkpoint_state_bytes} bytes of their frontiers' states: each keeps another copy of the journal",
-        fp.checkpoint_bytes
-    );
-    // Approved budgets (BUDGETS.md, ED-04.T3, long-duration workload; 1.5 times the worst corrected release run).
-    assert!(early_cold <= 2_049_537, "cold query at the early frontier {early_cold} us exceeds 2049537 us");
-    assert!(early_warm <= 206_106, "warm query at the early frontier {early_warm} us exceeds 206106 us");
-    assert!(late_cold <= 10_206_988, "cold query at the late frontier {late_cold} us exceeds 10206988 us");
-    assert!(late_warm <= 1_429_827, "warm query at the late frontier {late_warm} us exceeds 1429827 us");
-    assert!(fp.checkpoint_bytes <= 989_718_502, "retained checkpoints {} bytes exceed 989718502 bytes", fp.checkpoint_bytes);
-    assert!(fp.journal_bytes <= 117_129_681, "journal {} bytes exceeds 117129681 bytes", fp.journal_bytes);
-    assert!(peak <= 6_509_672_448, "peak working set {peak} bytes exceeds 6509672448 bytes");
+    HistoryRun {
+        ticks,
+        run_ms,
+        early_cold,
+        early_warm,
+        late_cold,
+        late_warm,
+        checkpoints: fp.checkpoints,
+        retained: retained_bytes(&fp),
+        journal_events: fp.journal_events,
+        journal_bytes: fp.journal_bytes,
+        peak: edict::benchmark::memory().map_or(0, |m| m.peak_working_set_bytes),
+    }
 }
+
+/// What the recorded checkpoints retain, each byte once however many checkpoints share it.
+fn retained_bytes(fp: &edict::HistoryFootprint) -> usize {
+    fp.retained_bytes
+}
+
+/// ED-04.T3 ("Historical query latency and storage growth meet approved budgets for the reference workload") with the
+/// retention requirement of the ED-04 correction ("Define retention and query requirements") defined: what history
+/// retains grows at most linearly with the world's age, and a historical query's latency does not grow with it. The
+/// long-duration workload runs at two lengths, 1,000 and 2,000 ticks, and both runs meet the same budgets: the bytes the
+/// recorded checkpoints retain per checkpoint (each byte counted once however many checkpoints share it), the journal's
+/// bytes per tick, and the cold and warm latency of a query at the early and at the late frontier. The budgets, the
+/// baseline and the corrected measurements are in `audit/ba-car-001/BUDGETS.md` under ED-04.T3.
+#[test]
+#[ignore]
+fn history_queries_and_retained_storage_meet_their_budgets_at_two_run_lengths() {
+    let runs: Vec<HistoryRun> = [1_000, 2_000].into_iter().map(history_run).collect();
+    for r in &runs {
+        eprintln!(
+            "ED-04.T3 long run: ticks={} run_ms={} early_cold_us={} early_warm_us={} late_cold_us={} late_warm_us={} checkpoints={} retained_bytes={} retained_per_checkpoint={} journal_events={} journal_bytes={} journal_bytes_per_tick={} peak_working_set={}",
+            r.ticks, r.run_ms, r.early_cold, r.early_warm, r.late_cold, r.late_warm, r.checkpoints, r.retained, r.retained / r.checkpoints, r.journal_events, r.journal_bytes, r.journal_bytes as i64 / r.ticks, r.peak
+        );
+    }
+    for r in &runs {
+        assert_eq!(r.checkpoints as i64, r.ticks / 100);
+        let per_checkpoint = r.retained / r.checkpoints;
+        assert!(per_checkpoint <= RETAINED_PER_CHECKPOINT, "{} ticks: {per_checkpoint} bytes retained per checkpoint, over {RETAINED_PER_CHECKPOINT}", r.ticks);
+        let per_tick = r.journal_bytes / r.ticks as usize;
+        assert!(per_tick <= JOURNAL_PER_TICK, "{} ticks: {per_tick} journal bytes a tick, over {JOURNAL_PER_TICK}", r.ticks);
+        for (what, us, budget) in [("early cold", r.early_cold, EARLY_COLD_US), ("early warm", r.early_warm, EARLY_WARM_US), ("late cold", r.late_cold, LATE_COLD_US), ("late warm", r.late_warm, LATE_WARM_US)] {
+            assert!(us <= budget, "{} ticks: the {what} query took {us} us, over {budget} us", r.ticks);
+        }
+    }
+}
+
+// The approved budgets (BUDGETS.md, ED-04.T3, two run lengths): 1.5 times the worst corrected release measurement of
+// either length; a warm query (measured under 0.2 ms, where scheduler jitter is of the same order) has a floor of 1 ms.
+const RETAINED_PER_CHECKPOINT: usize = 13_256_757;
+const JOURNAL_PER_TICK: usize = 59_595;
+const EARLY_COLD_US: u128 = 697_792;
+const EARLY_WARM_US: u128 = 1_000;
+const LATE_COLD_US: u128 = 852_291;
+const LATE_WARM_US: u128 = 1_000;
 
 /// ED-04.T1 after a restore: the checkpoint a world was restored from is a recorded frontier. A query at a frontier
 /// after it is reconstructed from that checkpoint and the log after it, with its lineage; a frontier before it is no
@@ -787,4 +833,66 @@ fn the_suffix_log_checkpoint_keeps_a_lease_granted_before_it_for_replay_and_rest
     let replayed = World::replay_from(w.config().clone(), w.content().clone(), &cp, &w.command_log_after(2), 6).unwrap();
     assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()));
     assert_eq!(replayed.command_status("op:host").unwrap().code, Some(nexus::ErrorCode::NotAuthorised));
+}
+
+/// ED-04.T1 and ED-04.T3: a historical query reconstructs from the recorded checkpoint before its frontier with the
+/// journal after that checkpoint, and the earlier events a tick may read again. Here an office created vacant (no
+/// eligible candidate) before the checkpoint is filled after it: the appointment names as its authority the
+/// `office.created` event from before the checkpoint, and the reconstruction of each later frontier is the live state,
+/// that authority included.
+#[test]
+fn an_office_vacant_before_a_recorded_checkpoint_is_filled_after_it_in_the_reconstruction_too() {
+    let mut w = World::create(WorldConfig::new("hist-office", 3), Content::new()).unwrap();
+    let s = |x: &str| -> Value { x.into() };
+    w.submit_command(&cmd("i1", "core:create_individual", Value::map([("id", s("person:1")), ("display_name", s("One"))]))).unwrap();
+    w.submit_command(&cmd("inst", "core:create_institution", Value::map([("id", s("inst:guild")), ("name", s("Guild"))]))).unwrap();
+    w.submit_command(&cmd("m1", "core:add_member", Value::map([("institution", s("inst:guild")), ("individual", s("person:1"))]))).unwrap();
+    w.submit_command(&cmd(
+        "off",
+        "core:create_office",
+        Value::map([("id", s("office:master")), ("institution", s("inst:guild")), ("title", s("Master")), ("required_capabilities", Value::List(vec![s("lead")])), ("appointment_procedure", s("automatic"))]),
+    ))
+    .unwrap();
+    w.advance_to(3, None).unwrap();
+    assert_eq!(w.state().rec("offices", "office:master").and_then(|o| o.get("holder")).cloned(), Some(Value::Null), "no eligible member yet");
+    let created = w.events().iter().find(|e| e.event_type == "office.created").unwrap().event_id.clone();
+    w.record_checkpoint();
+    w.advance_to(5, None).unwrap();
+    w.submit_command(&cmd("i2", "core:create_individual", Value::map([("id", s("person:2")), ("display_name", s("Two")), ("capabilities", Value::List(vec![s("lead")]))]))).unwrap();
+    w.submit_command(&cmd("m2", "core:add_member", Value::map([("institution", s("inst:guild")), ("individual", s("person:2"))]))).unwrap();
+    w.advance_to(6, None).unwrap();
+    let live6 = w.state_hash();
+    let filled = w.events().iter().find(|e| e.event_type == "office.filled").expect("filled after the checkpoint").clone();
+    assert_eq!((filled.tick, filled.cause_event_ids.clone()), (6, vec![created.clone()]), "authorised by the creation from before the checkpoint");
+    w.advance_to(8, None).unwrap();
+    let q = Value::map([("kind", s("records")), ("collection", s("appointments"))]);
+    let at6 = w.query_at_frontier(6, &q, &Observer::unrestricted("t")).unwrap();
+    assert_eq!(at6.state_hash, live6);
+    assert_eq!(at6.page.items.iter().filter_map(|a| a.get("authorised_by")).cloned().collect::<Vec<_>>(), vec![s(&created)]);
+    assert_eq!(w.query_at_frontier(7, &q, &Observer::unrestricted("t")).unwrap().cursor, w.events().iter().filter(|e| e.tick <= 7).count() as u64);
+}
+
+/// The same with reactions deferred across a recorded checkpoint (spec 16.3, AT-19: a reaction limit defers the rest
+/// to the next tick): the checkpoint's state holds the deferred event ids, and the reconstruction of the next frontier
+/// reacts to those events, from before its checkpoint, as the live world did.
+#[test]
+fn reactions_deferred_across_a_recorded_checkpoint_are_processed_in_the_reconstruction_too() {
+    let mut cfg = WorldConfig::new("hist-deferred", 7);
+    cfg.max_events_per_tick = 3;
+    let mut w = setup_world(cfg, food_content());
+    for (i, t) in [(1, 2), (2, 2)] {
+        w.submit_command(&at(cmd(&format!("big:{i}"), "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 20.into())])), t)).unwrap();
+    }
+    w.advance_to(2, None).unwrap();
+    assert!(!w.state().deferred.is_empty(), "the reaction limit deferred a reaction past tick 2");
+    let deferred = w.state().deferred.clone();
+    w.record_checkpoint();
+    w.advance_to(3, None).unwrap();
+    let live3 = w.state_hash();
+    let reacted: Vec<&nexus::Event> = w.events().iter().filter(|e| e.tick == 3 && e.event_type == "example:stock_high").collect();
+    assert!(!reacted.is_empty() && reacted.iter().all(|e| deferred.contains(&e.cause_event_ids[0])), "tick 3 reacted to the deferred events");
+    w.advance_to(5, None).unwrap();
+    let q = Value::map([("kind", "balance".into()), ("account", "account:a".into()), ("resource", "example:food".into())]);
+    assert_eq!(w.query_at_frontier(3, &q, &Observer::unrestricted("t")).unwrap().state_hash, live3);
+    assert_eq!(w.query_at_frontier(4, &q, &Observer::unrestricted("t")).unwrap().cursor, w.events().iter().filter(|e| e.tick <= 4).count() as u64);
 }

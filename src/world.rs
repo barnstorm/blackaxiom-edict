@@ -389,15 +389,72 @@ fn lease_from_value(v: &Value) -> Result<nexus::Lease> {
     })
 }
 
-/// What a world retains for its historical queries (BA-CAR-001 ED-04.T3): the recorded checkpoints and the bytes they
-/// hold (the canonical JSON of the state each holds; in memory, the records the states have in common are shared),
-/// and the journal and its bytes. Measured, not state.
+/// What a world retains for its historical queries (BA-CAR-001 ED-04.T3): the recorded checkpoints, and the journal
+/// and its bytes. Measured, not state. Bytes are canonical JSON bytes.
+/// - `checkpoint_bytes`: what the checkpoints' states would weigh if each kept its own copy of everything (the sum of
+///   their canonical JSON), as exported checkpoints do.
+/// - `retained_bytes`: what they retain, each shared part once: for each checkpoint, its state without the receipt
+///   index, and the receipts in its index's own head; and each receipt segment the checkpoints share
+///   (`state::Receipts`), once. (Record collections the states share are counted for each checkpoint all the same:
+///   an upper bound.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryFootprint {
     pub checkpoints: usize,
     pub checkpoint_bytes: usize,
+    pub retained_bytes: usize,
     pub journal_events: usize,
     pub journal_bytes: usize,
+}
+
+/// An index of the journal for lineage (BA-CAR-001 ED-04.T3): the events naming each subject, and the events naming
+/// each event as a cause, so a query's lineage is found from its subjects and not by scanning the journal. Kept as
+/// events are committed, and taken back with them by a rollback; a restored world's index is built from its journal
+/// when first read. Derived from the journal, never state.
+#[derive(Default)]
+struct LineageIndex {
+    len: usize,
+    by_subject: std::collections::HashMap<String, Vec<u64>>,
+    effects: std::collections::HashMap<u64, Vec<u64>>,
+}
+
+impl LineageIndex {
+    fn push(&mut self, e: &Event) {
+        for s in &e.subject_ids {
+            self.by_subject.entry(s.clone()).or_default().push(e.sequence);
+        }
+        for c in &e.cause_event_ids {
+            if let Some(n) = c.strip_prefix("event:").and_then(|n| n.parse::<u64>().ok()) {
+                self.effects.entry(n).or_default().push(e.sequence);
+            }
+        }
+        self.len += 1;
+    }
+
+    fn extend(&mut self, journal: &[Event]) {
+        for e in &journal[self.len.min(journal.len())..] {
+            self.push(e);
+        }
+    }
+
+    /// Takes back the entries of `journal[len..]`, the newest first: each is the last of its lists.
+    fn pop_to(&mut self, journal: &[Event], len: usize) {
+        if self.len <= len {
+            return;
+        }
+        for e in journal[len..self.len].iter().rev() {
+            for s in &e.subject_ids {
+                if let Some(v) = self.by_subject.get_mut(s) {
+                    v.pop();
+                }
+            }
+            for c in &e.cause_event_ids {
+                if let Some(v) = c.strip_prefix("event:").and_then(|n| n.parse::<u64>().ok()).and_then(|n| self.effects.get_mut(&n)) {
+                    v.pop();
+                }
+            }
+        }
+        self.len = len;
+    }
 }
 
 /// Result of querying authoritative state at a recorded frontier (`World::query_at`; BA-CAR-001 ED-04.T1).
@@ -405,6 +462,8 @@ pub struct HistoryFootprint {
 pub struct HistoricalQueryResult {
     pub tick: Tick,
     pub revision: u64,
+    /// The frontier's event cursor: the sequence of the last event it holds (its journal is the world's to there).
+    pub cursor: u64,
     pub state_hash: String,
     pub page: ProjectionPage,
     pub lineage: Vec<LineageRef>,
@@ -442,7 +501,16 @@ pub struct World {
     /// of the journal and the log it had, not an export of them ([`HistoryPoint`]; ED-04.T3).
     history_checkpoints: BTreeMap<(Tick, u8), HistoryPoint>,
     /// Single-entry cache of the most recent historical reconstruction (non-authoritative; never hashed).
-    history_cache: std::cell::RefCell<Option<(Tick, Box<World>)>>,
+    /// With the reconstruction its state hash, computed once: a frontier's state does not change.
+    history_cache: std::cell::RefCell<Option<(Tick, Box<World>, String)>>,
+    /// The journal's lineage index ([`LineageIndex`]).
+    lineage_index: std::cell::RefCell<LineageIndex>,
+    /// A reconstruction made for a historical query holds the journal after its checkpoint only: `journal` then holds
+    /// the events after the first `journal_base`, and `prior_events` the earlier ones a tick may read (the events of
+    /// deferred reactions, the acceptance of each pending operation, the creation or vacancy of each office). Zero and
+    /// empty in every other world (`World::restore_point`; BA-CAR-001 ED-04.T3).
+    journal_base: usize,
+    prior_events: BTreeMap<u64, Event>,
     /// Tick at which this world was restored from a checkpoint, if any (`None` when created from genesis).
     restored_from_tick: Option<Tick>,
     /// Decision outputs a replay or a reconstruction read from a log ([`DECISION_OUTPUTS`]), by the tick whose
@@ -478,6 +546,9 @@ impl Clone for World {
             rules_by_event: self.rules_by_event.clone(),
             history_checkpoints: self.history_checkpoints.clone(),
             history_cache: std::cell::RefCell::new(None),
+            lineage_index: std::cell::RefCell::new(LineageIndex::default()),
+            journal_base: self.journal_base,
+            prior_events: self.prior_events.clone(),
             restored_from_tick: self.restored_from_tick,
             recorded_decisions: self.recorded_decisions.clone(),
             fault: self.fault,
@@ -557,6 +628,9 @@ impl World {
             rules_by_event,
             history_checkpoints: BTreeMap::new(),
             history_cache: std::cell::RefCell::new(None),
+            lineage_index: std::cell::RefCell::new(LineageIndex::default()),
+            journal_base: 0,
+            prior_events: BTreeMap::new(),
             restored_from_tick: None,
             recorded_decisions: BTreeMap::new(),
             fault: None,
@@ -663,7 +737,7 @@ impl World {
             }
             Err(e) => {
                 self.state = backup.0;
-                self.journal.truncate(backup.1);
+                self.truncate_journal(backup.1);
                 self.modules = backup.2;
                 self.rule_traces.truncate(backup.3);
                 self.tick_events = backup.4;
@@ -802,13 +876,11 @@ impl World {
         let actor = s_of(&op, "actor").to_string();
         let action = s_of(&op, "definition").to_string();
         let params = op.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new()));
-        let cause: Vec<String> = self
-            .journal
-            .iter()
-            .rev()
-            .find(|e| matches!(e.event_type.as_str(), "operation.accepted" | "operation.revealed") && e.subject_ids.first().map(String::as_str) == Some(id))
-            .map(|e| vec![e.event_id.clone()])
-            .unwrap_or_default();
+        let cause: Vec<String> = Self::latest_event(&self.journal, &self.prior_events, |e| {
+            matches!(e.event_type.as_str(), "operation.accepted" | "operation.revealed") && e.subject_ids.first().map(String::as_str) == Some(id)
+        })
+        .into_iter()
+        .collect();
         let outcome = crate::general::revalidate(&mut self.state, &self.content, id).and_then(|_| match self.content.actions.iter().find(|a| a.id == action).cloned() {
             Some(mut act) => {
                 act.required_capabilities.clear();
@@ -1039,7 +1111,7 @@ impl World {
     /// optionally reseeded (`crate::branch`).
     pub(crate) fn branch_world(&self, at: Option<Tick>, seed: Option<u64>, issuer: &str) -> Result<World> {
         let mut w = match at {
-            Some(t) if t != self.state.tick => self.reconstruct(t)?,
+            Some(t) if t != self.state.tick => self.reconstruct(t, true)?,
             _ => self.clone(),
         };
         w.detach_for_branch(seed, issuer);
@@ -1428,7 +1500,7 @@ impl World {
                     self.decision_hook = Some(hook);
                 }
                 self.state = backup.0;
-                self.journal.truncate(backup.1);
+                self.truncate_journal(backup.1);
                 self.log.truncate(backup.2);
                 self.log_accepted.truncate(backup.2);
                 self.modules = backup.3;
@@ -1782,8 +1854,8 @@ impl World {
             }
         }
         // Spec 10.3: each vacant office's appointment procedure, caused by the event that made it vacant.
-        let journal = &self.journal;
-        let appts = domain::fill_vacancies(&mut self.state, &|office| Self::vacancy_cause(journal, office))?;
+        let (journal, prior) = (&self.journal, &self.prior_events);
+        let appts = domain::fill_vacancies(&mut self.state, &|office| Self::vacancy_cause(journal, prior, office))?;
         if !appts.is_empty() {
             self.state.revision += 1;
             for work in appts {
@@ -1923,12 +1995,8 @@ impl World {
 
     /// The event that made `office` vacant: its last `office.vacated`, else its `office.created`. It
     /// authorises what the appointment procedure does with the vacancy (spec 10.3: the event that authorised it).
-    fn vacancy_cause(journal: &[Event], office: &str) -> Option<String> {
-        journal
-            .iter()
-            .rev()
-            .find(|e| matches!(e.event_type.as_str(), "office.created" | "office.vacated") && e.subject_ids.first().map(String::as_str) == Some(office))
-            .map(|e| e.event_id.clone())
+    fn vacancy_cause(journal: &[Event], prior: &BTreeMap<u64, Event>, office: &str) -> Option<String> {
+        Self::latest_event(journal, prior, |e| matches!(e.event_type.as_str(), "office.created" | "office.vacated") && e.subject_ids.first().map(String::as_str) == Some(office))
     }
 
     fn execute(&mut self, intent: &Intent) -> Result<Vec<Event>> {
@@ -2198,6 +2266,10 @@ impl World {
                 visibility: p.visibility,
                 schema_version: 1,
             };
+            let index = self.lineage_index.get_mut();
+            if index.len == self.journal.len() {
+                index.push(&ev);
+            }
             self.journal.push(ev.clone());
             out.push(ev);
         }
@@ -2205,6 +2277,85 @@ impl World {
         self.state.ledger_totals.extend(totals);
         self.fault_at(FaultPoint::After)?;
         Ok(out)
+    }
+
+    /// Takes back the journal to its first `len` events (a failed unit), and the lineage index with it.
+    fn truncate_journal(&mut self, len: usize) {
+        self.lineage_index.get_mut().pop_to(&self.journal, len);
+        self.journal.truncate(len);
+    }
+
+    /// The committed event of sequence `seq`, in this world's journal or, in a reconstruction made for a query, among
+    /// the earlier events it kept ([`Self::journal_base`]).
+    fn event_at(&self, seq: u64) -> Option<&Event> {
+        match (seq as usize).checked_sub(self.journal_base + 1) {
+            Some(i) => self.journal.get(i),
+            None => self.prior_events.get(&seq),
+        }
+    }
+
+    /// The latest committed event that `pred` accepts, from the journal and then the earlier events kept.
+    fn latest_event(journal: &[Event], prior: &BTreeMap<u64, Event>, pred: impl Fn(&Event) -> bool) -> Option<String> {
+        journal.iter().rev().find(|e| pred(e)).or_else(|| prior.values().rev().find(|e| pred(e))).map(|e| e.event_id.clone())
+    }
+
+    /// The events before `point`'s journal length that a tick run from its state may read again: those of the
+    /// reactions it deferred, the latest acceptance or reveal of each pending operation (the cause of its resolution),
+    /// and the latest creation or vacancy of each office (the cause of an appointment). Found through the lineage
+    /// index, so the cost follows those records and not the journal's length.
+    fn prior_events_for(&self, point: &HistoryPoint) -> BTreeMap<u64, Event> {
+        let len = point.journal_len as u64;
+        let mut index = self.lineage_index.borrow_mut();
+        index.extend(&self.journal);
+        let mut wanted: BTreeSet<u64> = point.state.deferred.iter().filter_map(|id| id.strip_prefix("event:").and_then(|n| n.parse::<u64>().ok())).collect();
+        let latest = |subject: &str, types: &[&str]| -> Option<u64> {
+            index.by_subject.get(subject)?.iter().rev().copied().filter(|&n| n <= len).find(|&n| {
+                let e = &self.journal[n as usize - 1];
+                types.contains(&e.event_type.as_str()) && e.subject_ids.first().map(String::as_str) == Some(subject)
+            })
+        };
+        for (id, _) in point.state.recs(crate::general::PENDING) {
+            wanted.extend(latest(id, &["operation.accepted", "operation.revealed"]));
+        }
+        for (id, _) in point.state.recs("offices") {
+            wanted.extend(latest(id, &["office.created", "office.vacated"]));
+        }
+        wanted.into_iter().filter(|&n| n >= 1 && n <= len).map(|n| (n, self.journal[n as usize - 1].clone())).collect()
+    }
+
+    /// The observer-readable causal lineage of a query's subjects among the first `limit` events of this world's
+    /// journal (a recorded frontier's journal is a prefix of it): each readable event that names one of the query's or
+    /// the page's subjects, and each readable event caused by one already in the lineage, in sequence order. Read off
+    /// the lineage index, so its cost follows the lineage, not the journal's length. A query that names no subject
+    /// takes every readable event.
+    fn lineage(&self, limit: usize, query: &Value, page: &ProjectionPage, observer: &Observer) -> Vec<LineageRef> {
+        let subjects = lineage_subjects(query, page);
+        let limit = limit.min(self.journal.len());
+        if subjects.is_empty() {
+            return lineage_for_query(&self.journal[..limit], query, page, observer);
+        }
+        let mut index = self.lineage_index.borrow_mut();
+        index.extend(&self.journal);
+        let mut candidates: BTreeSet<u64> = subjects.iter().filter_map(|s| index.by_subject.get(s)).flatten().copied().filter(|&n| n as usize <= limit).collect();
+        let mut out = Vec::new();
+        while let Some(seq) = candidates.pop_first() {
+            let e = &self.journal[seq as usize - 1];
+            if !event_readable(e, observer) {
+                continue;
+            }
+            out.push(LineageRef {
+                event_id: e.event_id.clone(),
+                sequence: e.sequence,
+                tick: e.tick,
+                event_type: e.event_type.clone(),
+                cause_event_ids: e.cause_event_ids.clone(),
+                correlation_id: e.correlation_id.clone(),
+            });
+            if let Some(effects) = index.effects.get(&seq) {
+                candidates.extend(effects.iter().copied().filter(|&n| n as usize <= limit));
+            }
+        }
+        out
     }
 
     fn rule_on_cooldown(&self, rule_id: &str, cooldown: Option<Tick>) -> bool {
@@ -2320,7 +2471,7 @@ impl World {
             }
             Err(e) => {
                 self.state = backup.0;
-                self.journal.truncate(backup.1);
+                self.truncate_journal(backup.1);
                 self.modules = backup.2;
                 self.rule_traces.truncate(backup.3);
                 self.tick_events = backup.4;
@@ -2533,7 +2684,7 @@ impl World {
                 break;
             }
             let seq: usize = eid.strip_prefix("event:").and_then(|n| n.parse().ok()).ok_or_else(|| internal("bad event id"))?;
-            let ev = self.journal.get(seq - 1).cloned().ok_or_else(|| internal("missing event"))?;
+            let ev = self.event_at(seq as u64).cloned().ok_or_else(|| internal("missing event"))?;
             // Only the rules this event type triggers, in content order: the index built from the content, or the
             // reference evaluator's scan of every rule (`WorldConfig::reference_rule_evaluator`; E15).
             let triggered: Vec<usize> = if self.cfg.reference_rule_evaluator {
@@ -3087,9 +3238,20 @@ impl World {
 
     /// What this world retains for its historical queries ([`HistoryFootprint`]).
     pub fn history_footprint(&self) -> HistoryFootprint {
+        let mut segments: BTreeSet<usize> = BTreeSet::new();
+        let mut retained = 0usize;
+        for p in self.history_checkpoints.values() {
+            retained += json::encode(&p.state.to_value_without_receipts()).len() + p.state.receipts.head_bytes();
+            for seg in p.state.receipts.segments() {
+                if segments.insert(std::sync::Arc::as_ptr(seg) as usize) {
+                    retained += state::Receipts::segment_bytes(seg);
+                }
+            }
+        }
         HistoryFootprint {
             checkpoints: self.history_checkpoints.len(),
             checkpoint_bytes: self.history_checkpoints.values().map(|p| json::encode(&p.state.to_value()).len()).sum(),
+            retained_bytes: retained,
             journal_events: self.journal.len(),
             journal_bytes: self.journal.iter().map(|e| json::encode(&e.to_value()).len()).sum(),
         }
@@ -3187,6 +3349,9 @@ impl World {
             rules_by_event,
             history_checkpoints,
             history_cache: std::cell::RefCell::new(None),
+            lineage_index: std::cell::RefCell::new(LineageIndex::default()),
+            journal_base: 0,
+            prior_events: BTreeMap::new(),
             restored_from_tick: Some(restored_tick),
             recorded_decisions: BTreeMap::new(),
             fault: None,
@@ -3373,39 +3538,42 @@ impl World {
         // (a command, a boundary, a cancellation...): then it is reconstructed like any past frontier.
         if target_tick == self.state.tick && !self.log_accepted.last().is_some_and(|&a| a >= target_tick) {
             let page = self.query(query, observer)?;
-            let lineage = lineage_for_query(&self.journal, query, &page, observer);
+            let lineage = self.lineage(self.journal.len(), query, &page, observer);
             return Ok(HistoricalQueryResult {
                 tick: self.state.tick,
                 revision: self.state.revision,
+                cursor: self.state.next_event_seq - 1,
                 state_hash: self.state.hash(),
                 page,
                 lineage,
             });
         }
-        if let Some((cached_tick, cached_world)) = self.history_cache.borrow().as_ref() {
+        if let Some((cached_tick, cached_world, cached_hash)) = self.history_cache.borrow().as_ref() {
             if *cached_tick == target_tick {
                 let page = cached_world.query(query, observer)?;
-                let lineage = lineage_for_query(&cached_world.journal, query, &page, observer);
+                let lineage = self.lineage((cached_world.state.next_event_seq - 1) as usize, query, &page, observer);
                 return Ok(HistoricalQueryResult {
                     tick: cached_world.state.tick,
                     revision: cached_world.state.revision,
-                    state_hash: cached_world.state.hash(),
+                    cursor: cached_world.state.next_event_seq - 1,
+                    state_hash: cached_hash.clone(),
                     page,
                     lineage,
                 });
             }
         }
-        let reconstructed = self.reconstruct(target_tick)?;
+        let reconstructed = self.reconstruct(target_tick, false)?;
         let page = reconstructed.query(query, observer)?;
-        let lineage = lineage_for_query(&reconstructed.journal, query, &page, observer);
+        let lineage = self.lineage((reconstructed.state.next_event_seq - 1) as usize, query, &page, observer);
         let res = HistoricalQueryResult {
             tick: reconstructed.state.tick,
             revision: reconstructed.state.revision,
+            cursor: reconstructed.state.next_event_seq - 1,
             state_hash: reconstructed.state.hash(),
             page,
             lineage,
         };
-        *self.history_cache.borrow_mut() = Some((target_tick, Box::new(reconstructed)));
+        *self.history_cache.borrow_mut() = Some((target_tick, Box::new(reconstructed), res.state_hash.clone()));
         Ok(res)
     }
 
@@ -3418,7 +3586,11 @@ impl World {
     /// re-executed the same way: a cancellation, a host trigger, work a host scheduled and a reservation's record
     /// at the tick they were made, and a decision hook's outputs at the tick that collected them. No decision hook
     /// is installed: a reconstruction asks nobody, and resolves the outputs recorded for each tick.
-    pub(crate) fn reconstruct(&self, target_tick: Tick) -> Result<World> {
+    ///
+    /// `full_journal`: the reconstruction holds the journal to its frontier, as a branch must; otherwise (a
+    /// historical query) it holds the events after its checkpoint and the earlier ones a tick may read, so its cost
+    /// does not grow with the world's age ([`Self::restore_point`]).
+    pub(crate) fn reconstruct(&self, target_tick: Tick, full_journal: bool) -> Result<World> {
         if target_tick > self.state.tick {
             return Err(NexusError::new(
                 ErrorCode::PreconditionFailed,
@@ -3431,7 +3603,7 @@ impl World {
         let mut reconstructed = match self.history_checkpoints.range(..=(target_tick, 0)).next_back() {
             Some((_, point)) => {
                 applied = point.log_len;
-                self.restore_point(point)?
+                self.restore_point(point, full_journal)?
             }
             None => {
                 if self.restored_from_tick.is_some() {
@@ -3465,7 +3637,11 @@ impl World {
     /// The world restored from a checkpoint this world recorded: what [`Self::restore`] gives for the checkpoint
     /// [`Self::export_checkpoint`] wrote then (its state, the journal to its cursor, the accepted inputs it carried),
     /// built from the state it kept and the prefixes of this world's journal and log, with the modules attached.
-    fn restore_point(&self, point: &HistoryPoint) -> Result<World> {
+    ///
+    /// With `full_journal` false the world holds the journal after the checkpoint and, from before it, only the events
+    /// a tick may read again ([`Self::prior_events_for`]): what a historical query reconstructs. Its journal is not
+    /// the whole journal, so it is used for queries of state only.
+    fn restore_point(&self, point: &HistoryPoint, full_journal: bool) -> Result<World> {
         let tick = point.state.tick;
         let (log, log_accepted): (Vec<Intent>, Vec<Tick>) = self.log[..point.log_len]
             .iter()
@@ -3478,7 +3654,7 @@ impl World {
             cfg: self.cfg.clone(),
             content: self.content.clone(),
             state: (*point.state).clone(),
-            journal: self.journal[..point.journal_len].to_vec(),
+            journal: if full_journal { self.journal[..point.journal_len].to_vec() } else { Vec::new() },
             log,
             log_accepted,
             tick_events: 0,
@@ -3492,6 +3668,9 @@ impl World {
             rules_by_event: self.rules_by_event.clone(),
             history_checkpoints: BTreeMap::from([((tick, after_inputs as u8), point.clone())]),
             history_cache: std::cell::RefCell::new(None),
+            lineage_index: std::cell::RefCell::new(LineageIndex::default()),
+            journal_base: if full_journal { 0 } else { point.journal_len },
+            prior_events: if full_journal { BTreeMap::new() } else { self.prior_events_for(point) },
             restored_from_tick: Some(tick),
             recorded_decisions: BTreeMap::new(),
             fault: None,
@@ -3593,8 +3772,8 @@ impl World {
     }
 }
 
-/// Extracts observer-readable causal lineage references for the subjects touched by `query` and `page`.
-fn lineage_for_query(journal: &[Event], query: &Value, page: &ProjectionPage, observer: &Observer) -> Vec<LineageRef> {
+/// The subjects a query's lineage follows: those the query names and those of the page's items.
+fn lineage_subjects(query: &Value, page: &ProjectionPage) -> BTreeSet<String> {
     let mut subjects: BTreeSet<String> = BTreeSet::new();
     for key in ["id", "account", "from", "to", "individual", "entity"] {
         if let Some(s) = query.get(key).and_then(Value::as_str) {
@@ -3606,6 +3785,13 @@ fn lineage_for_query(journal: &[Event], query: &Value, page: &ProjectionPage, ob
             subjects.insert(s.to_string());
         }
     }
+    subjects
+}
+
+/// Extracts observer-readable causal lineage references for the subjects touched by `query` and `page`, scanning
+/// `journal` (the reference definition [`World::lineage`] reads off its index).
+fn lineage_for_query(journal: &[Event], query: &Value, page: &ProjectionPage, observer: &Observer) -> Vec<LineageRef> {
+    let subjects = lineage_subjects(query, page);
     let mut included: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for e in journal {

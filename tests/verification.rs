@@ -433,11 +433,21 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
         // Replay from genesis of the accepted inputs.
         let replayed = World::replay(w.config().clone(), w.content().clone(), w.command_log(), w.tick()).unwrap();
         assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()), "seed {seed}: replay");
-        // Every recorded frontier is reconstructed as it was.
+        // Every recorded frontier is reconstructed as it was, and its lineage (read off the journal's lineage index) is
+        // what a scan of the journal to that frontier gives, for an unrestricted and a scoped observer.
         let q = Value::map([("kind", s("balance")), ("account", s("acct:a")), ("resource", s("gen:coin"))]);
+        let q2 = Value::map([("kind", s("entity")), ("id", s("creature:x"))]);
         for (t, hash) in &frontiers {
             let r = w.query_at_frontier(*t, &q, &Observer::unrestricted("audit")).unwrap();
             assert_eq!(&r.state_hash, hash, "seed {seed}: the frontier of tick {t}");
+            for (query, subjects) in [(&q, vec!["acct:a"]), (&q2, vec!["creature:x"])] {
+                for obs in [Observer::unrestricted("audit"), Observer::scoped("player:b", &[])] {
+                    let r = w.query_at_frontier(*t, query, &obs).unwrap();
+                    let scanned = lineage_by_scan(&w.events()[..r.cursor as usize], &subjects, &obs);
+                    assert_eq!(r.lineage.iter().map(|l| l.event_id.clone()).collect::<Vec<_>>(), scanned, "seed {seed}: the lineage of tick {t}");
+                    assert!(!scanned.is_empty());
+                }
+            }
         }
     }
     // The sequences reached every outcome the properties are about.
@@ -447,6 +457,23 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
     ] {
         assert!(outcomes.get(k).copied().unwrap_or(0) > 0, "no {k} in any sequence: {outcomes:?}");
     }
+}
+
+/// The reference lineage: a scan of the journal in sequence order, taking each readable event that names a subject
+/// or names as a cause an event already taken.
+fn lineage_by_scan(journal: &[nexus::Event], subjects: &[&str], obs: &Observer) -> Vec<String> {
+    let mut taken: std::collections::BTreeSet<String> = Default::default();
+    let mut out = Vec::new();
+    for e in journal {
+        if !edict::event_readable(e, obs) {
+            continue;
+        }
+        if e.subject_ids.iter().any(|s| subjects.contains(&s.as_str())) || e.cause_event_ids.iter().any(|c| taken.contains(c)) {
+            taken.insert(e.event_id.clone());
+            out.push(e.event_id.clone());
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------------------------------------ fault injection

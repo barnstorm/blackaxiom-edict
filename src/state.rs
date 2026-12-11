@@ -206,6 +206,219 @@ pub struct StoredReceipt {
     pub receipt: Receipt,
 }
 
+/// A receipt in the receipt index, with its canonical JSON as a member of the index's object (`"id":{"hash":...,
+/// "receipt":...}`) made once when first needed, so that hashing a state whose segments are shared does not encode
+/// the same receipts again. An entry is only ever stored under its own id.
+#[derive(Clone, Debug)]
+pub struct ReceiptEntry {
+    receipt: StoredReceipt,
+    json: std::sync::OnceLock<String>,
+}
+
+impl ReceiptEntry {
+    fn new(receipt: StoredReceipt) -> Self {
+        ReceiptEntry { receipt, json: std::sync::OnceLock::new() }
+    }
+
+    fn json(&self, id: &str) -> &str {
+        self.json.get_or_init(|| {
+            let mut out = nexus::json::encode(&Value::Str(id.to_string()));
+            out.push(':');
+            out.push_str(&nexus::json::encode(&receipt_value(&self.receipt)));
+            out
+        })
+    }
+}
+
+/// One segment of the receipt index: an id and its receipt, or `None` where a newer segment withdrew it.
+pub type ReceiptSegment = BTreeMap<String, Option<std::sync::Arc<ReceiptEntry>>>;
+
+/// How many recent writes the receipt index keeps in its own head before it seals them into a shared segment.
+const RECEIPT_HEAD: usize = 256;
+
+/// The largest segment a merge makes. A segment this size is never merged again: every copy made after it shares it,
+/// so what a world's recorded checkpoints retain of the receipts grows linearly with the receipts, not with their
+/// number times the merges since (BA-CAR-001 ED-04.T3).
+const RECEIPT_SEGMENT_MAX: usize = 65_536;
+
+/// The receipt index of spec 21.1 ("Use `command_id` as an idempotency key. Store its canonical payload hash and
+/// receipt"): every operation id the world has answered, with its payload hash and its receipt. It behaves as a map
+/// from id to [`StoredReceipt`] in id order, and is stored so that a copy costs what the last few writes cost, not
+/// what the world's age does (BA-CAR-001 ED-01, ED-04.T3): sealed segments, immutable and shared by every copy (the
+/// backup a tick takes, a checkpoint the world records), and a small head of recent writes, which each copy owns.
+/// A write goes to the head. A full head is sealed into a segment, and a segment no larger than the one sealed after
+/// it is merged with it into a new segment (the old ones stay with whatever copy shares them) up to a largest size,
+/// so a world with n receipts has O(n / 65,536 + log n) segments and each receipt is copied a bounded number of times
+/// over its life (at most 8 merges). A lookup reads the head,
+/// then the segments from the newest. A receipt withdrawn while an older segment holds it is shadowed by an empty
+/// entry, dropped when it reaches the oldest segment. Each receipt keeps its canonical JSON once made, so the state
+/// hash ([`State::hash`]) streams it instead of encoding every receipt again.
+#[derive(Clone, Debug, Default)]
+pub struct Receipts {
+    sealed: Vec<std::sync::Arc<ReceiptSegment>>,
+    head: ReceiptSegment,
+    len: usize,
+}
+
+impl Receipts {
+    fn entry(&self, id: &str) -> Option<&Option<std::sync::Arc<ReceiptEntry>>> {
+        self.head.get(id).or_else(|| self.sealed.iter().rev().find_map(|seg| seg.get(id)))
+    }
+
+    pub fn get(&self, id: &str) -> Option<&StoredReceipt> {
+        self.entry(id).and_then(|e| e.as_deref()).map(|e| &e.receipt)
+    }
+
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.get(id).is_some()
+    }
+
+    /// The receipt of `id`, writable: copied into the head first when a shared segment holds it.
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut StoredReceipt> {
+        if !self.head.contains_key(id) {
+            let found = self.sealed.iter().rev().find_map(|seg| seg.get(id)).cloned().flatten()?;
+            self.head.insert(id.into(), Some(found));
+        }
+        let entry = std::sync::Arc::make_mut(self.head.get_mut(id)?.as_mut()?);
+        entry.json = std::sync::OnceLock::new();
+        Some(&mut entry.receipt)
+    }
+
+    pub fn insert(&mut self, id: String, receipt: StoredReceipt) {
+        if !self.contains_key(&id) {
+            self.len += 1;
+        }
+        self.head.insert(id, Some(std::sync::Arc::new(ReceiptEntry::new(receipt))));
+        self.seal();
+    }
+
+    /// Forgets `id` (a withdrawn operation; NEXUS `WITHDRAW_REASON`) and returns what was stored for it.
+    pub fn remove(&mut self, id: &str) -> Option<StoredReceipt> {
+        let held = self.get(id).cloned()?;
+        self.len -= 1;
+        if self.sealed.iter().any(|seg| seg.contains_key(id)) {
+            self.head.insert(id.into(), None);
+            self.seal();
+        } else {
+            self.head.remove(id);
+        }
+        Some(held)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn seal(&mut self) {
+        if self.head.len() < RECEIPT_HEAD {
+            return;
+        }
+        self.sealed.push(std::sync::Arc::new(std::mem::take(&mut self.head)));
+        while self.sealed.len() >= 2 && {
+            let (older, newer) = (self.sealed[self.sealed.len() - 2].len(), self.sealed[self.sealed.len() - 1].len());
+            older <= newer && older + newer <= RECEIPT_SEGMENT_MAX
+        } {
+            let newer = self.sealed.pop().unwrap();
+            let older = self.sealed.pop().unwrap();
+            let mut merged: ReceiptSegment = (*older).clone();
+            merged.extend(newer.iter().map(|(k, v)| (k.clone(), v.clone())));
+            if self.sealed.is_empty() {
+                merged.retain(|_, v| v.is_some());
+            }
+            self.sealed.push(std::sync::Arc::new(merged));
+        }
+    }
+
+    /// Calls `f` for every receipt in id order: a merge of the segments and the head, the newest holder of an id
+    /// winning, a withdrawn id skipped.
+    fn walk<'a>(&'a self, mut f: impl FnMut(&'a String, &'a ReceiptEntry)) {
+        let mut sources: Vec<std::iter::Peekable<std::collections::btree_map::Iter<'a, String, Option<std::sync::Arc<ReceiptEntry>>>>> =
+            self.sealed.iter().map(|s| s.iter().peekable()).chain(std::iter::once(self.head.iter().peekable())).collect();
+        loop {
+            let mut least: Option<&'a String> = None;
+            for src in sources.iter_mut() {
+                if let Some((k, _)) = src.peek() {
+                    if least.map_or(true, |l| *k < l) {
+                        least = Some(*k);
+                    }
+                }
+            }
+            let Some(key) = least else { break };
+            // Sources run oldest to newest: the last one holding the key has its current entry.
+            let mut current = None;
+            for src in sources.iter_mut() {
+                if src.peek().is_some_and(|(k, _)| *k == key) {
+                    current = src.next().map(|(_, v)| v);
+                }
+            }
+            if let Some(Some(e)) = current {
+                f(key, e);
+            }
+        }
+    }
+
+    /// Every receipt, in id order.
+    pub fn iter(&self) -> std::vec::IntoIter<(&String, &StoredReceipt)> {
+        let mut out = Vec::with_capacity(self.len);
+        self.walk(|k, e| out.push((k, &e.receipt)));
+        out.into_iter()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.iter().map(|(k, _)| k)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &StoredReceipt> {
+        self.iter().map(|(_, v)| v)
+    }
+
+    /// The canonical JSON of the index as a map from id to `{"hash", "receipt"}`, fed to `hasher` piece by piece: what
+    /// `nexus::json::encode` writes for the `receipts` value of [`State::to_value`].
+    fn hash_into(&self, hasher: &mut Sha256) {
+        hasher.update(b"{");
+        let mut first = true;
+        self.walk(|k, e| {
+            if !first {
+                hasher.update(b",");
+            }
+            first = false;
+            hasher.update(e.json(k).as_bytes());
+        });
+        hasher.update(b"}");
+    }
+
+    /// The segments this index shares with its copies, each once, with the head: what a measure of retained bytes
+    /// counts once however many copies share a segment (`World::history_footprint`).
+    pub fn segments(&self) -> impl Iterator<Item = &std::sync::Arc<ReceiptSegment>> {
+        self.sealed.iter()
+    }
+
+    /// The canonical JSON bytes of a segment's entries (a withdrawn entry counts as its id).
+    pub fn segment_bytes(seg: &ReceiptSegment) -> usize {
+        seg.iter().map(|(k, v)| v.as_ref().map_or(k.len(), |e| e.json(k).len())).sum()
+    }
+
+    pub fn head_bytes(&self) -> usize {
+        Self::segment_bytes(&self.head)
+    }
+}
+
+impl<'a> IntoIterator for &'a Receipts {
+    type Item = (&'a String, &'a StoredReceipt);
+    type IntoIter = std::vec::IntoIter<(&'a String, &'a StoredReceipt)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+fn receipt_value(r: &StoredReceipt) -> Value {
+    Value::map([("hash", r.payload_hash.as_str().into()), ("receipt", r.receipt.to_value())])
+}
+
 #[derive(Clone, Debug)]
 pub struct State {
     pub world_id: String,
@@ -222,7 +435,7 @@ pub struct State {
     pub scheduled: BTreeMap<(Tick, u64), Intent>,
     /// Phase-aware scheduled work ordered by (due_tick, phase, priority, sequence) (spec 17, AT-20).
     pub phase_work: BTreeMap<(Tick, u8, i64, u64), Intent>,
-    pub receipts: BTreeMap<String, StoredReceipt>,
+    pub receipts: Receipts,
     /// Committed events whose reactions were deferred by a limit.
     pub deferred: Vec<String>,
     /// Domain records by collection (individuals, places, institutions, ...), each behind an `Arc` so that the
@@ -256,7 +469,7 @@ impl State {
             rng: BTreeMap::new(),
             scheduled: BTreeMap::new(),
             phase_work: BTreeMap::new(),
-            receipts: BTreeMap::new(),
+            receipts: Receipts::default(),
             deferred: Vec::new(),
             records: BTreeMap::new(),
             ledger_totals: BTreeMap::new(),
@@ -322,6 +535,16 @@ impl State {
     }
 
     pub fn to_value(&self) -> Value {
+        self.value(true)
+    }
+
+    /// The canonical value of everything but the receipt index: what a measure of retained bytes counts per copy,
+    /// the receipts' shared segments being counted once (`World::history_footprint`).
+    pub fn to_value_without_receipts(&self) -> Value {
+        self.value(false)
+    }
+
+    fn value(&self, with_receipts: bool) -> Value {
         let mut m = BTreeMap::new();
         m.insert("world_id".to_string(), self.world_id.as_str().into());
         m.insert("tick".into(), self.tick.into());
@@ -365,19 +588,36 @@ impl State {
                 ),
             );
         }
-        m.insert(
-            "receipts".into(),
-            map_values(&self.receipts, |r| {
-                Value::map([("hash", r.payload_hash.as_str().into()), ("receipt", r.receipt.to_value())])
-            }),
-        );
+        if with_receipts {
+            m.insert("receipts".into(), Value::Map(self.receipts.iter().map(|(k, r)| (k.clone(), receipt_value(r))).collect()));
+        }
         m.insert("deferred".into(), Value::List(self.deferred.iter().map(|s| s.as_str().into()).collect()));
         m.insert("records".into(), Value::Map(self.records.iter().map(|(k, v)| (k.clone(), Value::Map(v.iter().map(|(i, r)| (i.clone(), r.as_ref().clone())).collect()))).collect()));
         Value::Map(m)
     }
 
+    /// The canonical state hash: SHA-256 of the canonical JSON of [`Self::to_value`] (`nexus::json::hash`), computed
+    /// without building the receipt index's value: the state's other fields are encoded as a value, split where the
+    /// `receipts` key falls in canonical order, and the receipts are streamed between the two halves from the JSON
+    /// each keeps ([`Receipts`]). The same bytes, so the same hash.
     pub fn hash(&self) -> String {
-        nexus::json::hash(&self.to_value())
+        let Value::Map(mut rest) = self.to_value_without_receipts() else { unreachable!("a state is an object") };
+        let after: BTreeMap<String, Value> = rest.split_off("receipts");
+        let (head, tail) = (nexus::json::encode(&Value::Map(rest)), nexus::json::encode(&Value::Map(after)));
+        let mut h = Sha256::new();
+        h.update(&head.as_bytes()[..head.len() - 1]);
+        if head.len() > 2 {
+            h.update(b",");
+        }
+        h.update(b"\"receipts\":");
+        self.receipts.hash_into(&mut h);
+        if tail.len() > 2 {
+            h.update(b",");
+            h.update(&tail.as_bytes()[1..]);
+        } else {
+            h.update(b"}");
+        }
+        nexus::json::hex(&h.finalize())
     }
 
     pub fn from_value(v: &Value) -> Result<State> {
