@@ -5,7 +5,9 @@ use nexus::{ErrorCode, Intent, NexusError, Receipt, Result, Tick, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub const FORMAT_VERSION: i64 = 2;
+/// The checkpoint envelope's format. 3 adds `decision_leases` (Addendum 01 E12.3: "decision authority epochs"); a
+/// version 1 or 2 checkpoint restores with none.
+pub const FORMAT_VERSION: i64 = 3;
 pub const ENGINE_VERSION: &str = "0.1.0";
 
 /// Default tick phases (spec 17).

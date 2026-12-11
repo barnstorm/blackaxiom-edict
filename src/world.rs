@@ -358,6 +358,22 @@ struct HistoryPoint {
     state: std::sync::Arc<State>,
     journal_len: usize,
     log_len: usize,
+    /// The decision leases the world held then (E12.3: the checkpoint holds the decision authority epochs).
+    leases: Vec<nexus::Lease>,
+}
+
+/// A decision lease as a checkpoint envelope carries it (`decision_leases`; Addendum 01 E12.3).
+fn lease_value(l: &nexus::Lease) -> Value {
+    Value::map([("scope", l.scope.as_str().into()), ("holder", l.holder.as_str().into()), ("epoch", (l.epoch as i64).into()), ("active", l.active.into())])
+}
+
+fn lease_from_value(v: &Value) -> Result<nexus::Lease> {
+    Ok(nexus::Lease {
+        scope: v.get("scope").and_then(Value::as_str).ok_or_else(|| bad("a decision lease has no scope"))?.to_string(),
+        holder: v.get("holder").and_then(Value::as_str).ok_or_else(|| bad("a decision lease has no holder"))?.to_string(),
+        epoch: v.get("epoch").and_then(Value::as_int).filter(|e| *e >= 1).ok_or_else(|| bad("a decision lease has no epoch"))? as u64,
+        active: v.get("active").and_then(Value::as_bool).ok_or_else(|| bad("a decision lease has no active flag"))?,
+    })
 }
 
 /// What a world retains for its historical queries (BA-CAR-001 ED-04.T3): the recorded checkpoints and the bytes they
@@ -2919,6 +2935,10 @@ impl World {
             })
             .collect();
         body.insert("command_log".into(), Value::List(log_entries));
+        // The decision authority epochs (E12.3): who decides for which scope, at which epoch, and whether it is active.
+        // The command fence and the reference module's standing down read them, and the log suffix no longer holds
+        // a lease granted before the checkpoint's tick.
+        body.insert("decision_leases".into(), Value::List(self.decision_leases.iter().map(lease_value).collect()));
         let checksum = json::hash(&Value::Map(body.clone()));
         body.insert("checksum".into(), checksum.into());
         Value::Map(body)
@@ -2931,7 +2951,12 @@ impl World {
         let cp = self.export_checkpoint();
         let tick = self.state.tick;
         let after_inputs = self.log_accepted.last().is_some_and(|&a| a >= tick);
-        let point = HistoryPoint { state: std::sync::Arc::new(self.state.clone()), journal_len: self.journal.len(), log_len: self.log.len() };
+        let point = HistoryPoint {
+            state: std::sync::Arc::new(self.state.clone()),
+            journal_len: self.journal.len(),
+            log_len: self.log.len(),
+            leases: self.decision_leases.iter().cloned().collect(),
+        };
         self.history_checkpoints.insert((tick, after_inputs as u8), point);
         cp
     }
@@ -3006,11 +3031,18 @@ impl World {
                 }
             }
         }
+        // A version 1 or 2 checkpoint has no leases: none is held.
+        let leases = match checkpoint.get("decision_leases") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => v.as_list().ok_or_else(|| bad("decision_leases must be a list"))?.iter().map(lease_from_value).collect::<Result<Vec<_>>>()?,
+        };
+        let mut decision_leases = nexus::LeaseManager::new();
+        decision_leases.restore(leases.clone());
         let rules_by_event = index_rules(&content);
         // The checkpoint a world is restored from is a recorded frontier of it: a later historical query replays
         // from it with the log after it. What lies before it is not retained here (`query_at_frontier`).
         let after_inputs = log_accepted.iter().any(|&a| a >= restored_tick);
-        let point = HistoryPoint { state: std::sync::Arc::new(st.clone()), journal_len: journal.len(), log_len: log.len() };
+        let point = HistoryPoint { state: std::sync::Arc::new(st.clone()), journal_len: journal.len(), log_len: log.len(), leases };
         let history_checkpoints = BTreeMap::from([((restored_tick, after_inputs as u8), point)]);
         Ok(World {
             cfg,
@@ -3026,7 +3058,7 @@ impl World {
             decision_hook: None,
             decision_observer: Observer::unrestricted("edict:decision"),
             current_phase: 0,
-            decision_leases: nexus::LeaseManager::new(),
+            decision_leases,
             rules_by_event,
             history_checkpoints,
             history_cache: std::cell::RefCell::new(None),
@@ -3331,7 +3363,7 @@ impl World {
             decision_hook: None,
             decision_observer: Observer::unrestricted("edict:decision"),
             current_phase: 0,
-            decision_leases: nexus::LeaseManager::new(),
+            decision_leases: { let mut m = nexus::LeaseManager::new(); m.restore(point.leases.clone()); m },
             rules_by_event: self.rules_by_event.clone(),
             history_checkpoints: BTreeMap::from([((tick, after_inputs as u8), point.clone())]),
             history_cache: std::cell::RefCell::new(None),
@@ -3482,6 +3514,8 @@ fn migrate_state(from: i64, v: &mut Value) -> Result<()> {
             }
             _ => Err(bad("state must be an object")),
         },
+        // Version 3 adds the envelope's `decision_leases`; the state is unchanged (a missing list is none).
+        2 => Ok(()),
         other => Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("no migration from checkpoint format {other}"))),
     }
 }

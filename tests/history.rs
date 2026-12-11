@@ -674,3 +674,117 @@ fn a_checkpoint_taken_after_inputs_at_its_tick_is_not_that_ticks_frontier() {
     let e = restored.query_at_frontier(3, &balance_query(), &Observer::unrestricted("t")).unwrap_err();
     assert_eq!(e.code, nexus::ErrorCode::StaleCursor);
 }
+
+/// The leased forager of `tests/addendum_01.rs`: a pantry of 100 food, `person:a` with a goal and an account, and the
+/// world action the reference module chooses for it every tick it is not leased. Tick 1 has run.
+fn forager_world(id: &str) -> World {
+    let mut c = Content::new();
+    c.add_resource("example:food").unwrap();
+    c.add_action(
+        &json::parse(
+            r#"{"id": "example:forage", "command": "core:emit",
+                "precondition": {"op": "ge", "args": [{"balance": {"account": "account:pantry", "resource": "example:food"}}, 1]},
+                "goal_contribution": 10,
+                "effects": [{"type": "core:consume", "args": {"account": "account:pantry", "resource": "example:food", "quantity": 1}}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut w = World::create(WorldConfig::new(id, 5), c).unwrap();
+    for (cid, ty, p) in [
+        ("s:e", "core:create_entity", Value::map([("id", "store:pantry".into()), ("type", "example:store".into())])),
+        ("s:a", "core:create_account", Value::map([("id", "account:pantry".into()), ("owner", "store:pantry".into())])),
+        ("s:p", "core:produce", Value::map([("account", "account:pantry".into()), ("resource", "example:food".into()), ("quantity", 100.into())])),
+        ("s:i", "core:create_individual", Value::map([("id", "person:a".into()), ("display_name", "A".into())])),
+        ("s:g", "core:set_goal", Value::map([("individual", "person:a".into()), ("name", "example:eat".into())])),
+        ("s:ga", "core:create_account", Value::map([("id", "acct:g".into()), ("owner", "person:a".into())])),
+    ] {
+        assert_eq!(w.submit_command(&cmd(cid, ty, p)).unwrap().status, Status::Queued, "{cid}");
+    }
+    w.step().unwrap();
+    assert_eq!(pantry(&w), 99);
+    w
+}
+
+fn pantry(w: &World) -> i64 {
+    w.state().accounts["account:pantry"].balance("example:food")
+}
+
+fn for_forager(id: &str, issuer: &str, epoch: Option<u64>, q: i64) -> Intent {
+    let mut i = cmd(id, "core:produce", Value::map([("account", "acct:g".into()), ("resource", "example:food".into()), ("quantity", q.into())]));
+    i.issuer_id = issuer.into();
+    i.actor_ref = Some("person:a".into());
+    i.execution_epoch = epoch;
+    i
+}
+
+fn pantry_query() -> Value {
+    Value::map([("kind", "balance".into()), ("account", "account:pantry".into()), ("resource", "example:food".into())])
+}
+
+/// ED-04.T1 ("A historical query reconstructs the required state at a specified recorded frontier") with a decision
+/// lease granted before a recorded checkpoint (E12.3: the checkpoint holds the decision authority epochs). The
+/// reconstruction from the checkpoint keeps the lease: the refusal it caused after the checkpoint is a refusal again,
+/// the reference module stands down for the leased forager in the reconstruction as it did live, and each later
+/// frontier is the state the world had then.
+#[test]
+fn a_lease_granted_before_a_recorded_checkpoint_reaches_the_reconstruction_of_later_frontiers() {
+    let mut w = forager_world("hist-lease");
+    let lease = w.register_decision_provider("person:a", "host:view").unwrap();
+    w.advance_to(2, None).unwrap();
+    w.record_checkpoint();
+    w.advance_to(3, None).unwrap();
+    let refused = w.submit_command(&for_forager("op:host", "host", None, 5)).unwrap();
+    assert_eq!((refused.status, refused.code), (Status::Rejected, Some(nexus::ErrorCode::NotAuthorised)));
+    assert_eq!(w.submit_command(&for_forager("op:holder", "host:view", Some(lease.epoch), 2)).unwrap().status, Status::Queued);
+    w.advance_to(4, None).unwrap();
+    let live4 = w.state_hash();
+    w.advance_to(6, None).unwrap();
+    assert_eq!(pantry(&w), 99, "the reference module stood down live");
+    assert_eq!(w.state().accounts["acct:g"].balance("example:food"), 2, "only the holder's command committed");
+
+    let obs = Observer::unrestricted("t");
+    let at4 = w.query_at_frontier(4, &pantry_query(), &obs).unwrap();
+    assert_eq!(at4.state_hash, live4, "the frontier of tick 4 is the state the world had then");
+    assert_eq!(at4.page.items[0].get("balance").and_then(Value::as_int), Some(99), "the module stood down in the reconstruction");
+    assert_eq!(w.query_at_frontier(5, &pantry_query(), &obs).unwrap().state_hash.len(), 64);
+    // The frontier of tick 6 after an input accepted at 6 is reconstructed too, and equals the live state then.
+    let live6 = w.state_hash();
+    w.submit_command(&at(for_forager("op:holder2", "host:view", Some(lease.epoch), 1), 8)).unwrap();
+    assert_eq!(w.query_at_frontier(6, &pantry_query(), &obs).unwrap().state_hash, live6);
+    w.advance_to(8, None).unwrap();
+    let at7 = w.query_at_frontier(7, &pantry_query(), &obs).unwrap();
+    assert_eq!(at7.page.items[0].get("balance").and_then(Value::as_int), Some(99));
+    assert_eq!(w.query_at_frontier(8, &pantry_query(), &obs).unwrap().state_hash, w.state_hash());
+}
+
+/// ED-04.T2 ("Retention or compaction does not invalidate ... supported replay operations"): the default suffix
+/// log of a checkpoint drops the lease entry granted before its tick, and the checkpoint carries the lease itself.
+/// Replay from the checkpoint with the log after it, and a restore followed by the same inputs, both reach the live
+/// state and journal hashes; the command the live world refuses is refused in both.
+#[test]
+fn the_suffix_log_checkpoint_keeps_a_lease_granted_before_it_for_replay_and_restore() {
+    let mut w = forager_world("hist-lease-2");
+    let lease = w.register_decision_provider("person:a", "host:view").unwrap();
+    w.advance_to(2, None).unwrap();
+    let cp = w.export_checkpoint();
+    assert!(
+        !w.command_log_after(2).iter().any(|i| i.action_type == "core:decision_lease"),
+        "the suffix drops the lease entry of tick 1: only the checkpoint holds the lease"
+    );
+    let inputs = |world: &mut World| {
+        world.advance_to(3, None).unwrap();
+        let refused = world.submit_command(&for_forager("op:host", "host", None, 5)).unwrap();
+        assert_eq!((refused.status, refused.code), (Status::Rejected, Some(nexus::ErrorCode::NotAuthorised)), "{}", refused.message);
+        assert_eq!(world.submit_command(&for_forager("op:holder", "host:view", Some(lease.epoch), 2)).unwrap().status, Status::Queued);
+        world.advance_to(6, None).unwrap();
+        assert_eq!((pantry(world), world.state().accounts["acct:g"].balance("example:food")), (99, 2));
+    };
+    let mut restored = World::restore(w.config().clone(), w.content().clone(), &cp).unwrap();
+    inputs(&mut w);
+    inputs(&mut restored);
+    assert_eq!((restored.state_hash(), restored.journal_hash()), (w.state_hash(), w.journal_hash()));
+    let replayed = World::replay_from(w.config().clone(), w.content().clone(), &cp, &w.command_log_after(2), 6).unwrap();
+    assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()));
+    assert_eq!(replayed.command_status("op:host").unwrap().code, Some(nexus::ErrorCode::NotAuthorised));
+}

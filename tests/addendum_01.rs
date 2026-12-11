@@ -342,3 +342,95 @@ fn at(mut i: Intent, t: i64) -> Intent {
     i.effective_tick = Some(t);
     i
 }
+
+/// A pantry with 100 food, the forager `person:a` with a goal and its own account, and the world action
+/// `example:forage` (take one unit of the pantry's food) that EDICT's reference decision module chooses for it every
+/// tick unless another authority holds its decision lease. Tick 1 has run: the forager took one unit.
+fn leased_forager_world(id: &str) -> World {
+    let mut c = Content::new();
+    c.add_resource("example:food").unwrap();
+    c.add_action(
+        &json::parse(
+            r#"{"id": "example:forage", "command": "core:emit",
+                "precondition": {"op": "ge", "args": [{"balance": {"account": "account:pantry", "resource": "example:food"}}, 1]},
+                "goal_contribution": 10,
+                "effects": [{"type": "core:consume", "args": {"account": "account:pantry", "resource": "example:food", "quantity": 1}}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut w = World::create(WorldConfig::new(id, 5), c).unwrap();
+    for (cid, ty, p) in [
+        ("s:e", "core:create_entity", Value::map([("id", s("store:pantry")), ("type", s("example:store"))])),
+        ("s:a", "core:create_account", Value::map([("id", s("account:pantry")), ("owner", s("store:pantry"))])),
+        ("s:p", "core:produce", Value::map([("account", s("account:pantry")), ("resource", s("example:food")), ("quantity", 100.into())])),
+        ("s:i", "core:create_individual", Value::map([("id", s("person:a")), ("display_name", s("A"))])),
+        ("s:g", "core:set_goal", Value::map([("individual", s("person:a")), ("name", s("example:eat"))])),
+        ("s:ga", "core:create_account", Value::map([("id", s("acct:g")), ("owner", s("person:a"))])),
+    ] {
+        assert_eq!(w.submit_command(&cmd(cid, ty, p)).unwrap().status, Status::Queued, "{cid}");
+    }
+    w.step().unwrap();
+    assert_eq!(pantry(&w), 99, "the reference module chose the forage for the unleased forager");
+    w
+}
+
+fn pantry(w: &World) -> i64 {
+    w.state().accounts["account:pantry"].balance("example:food")
+}
+
+fn for_forager(id: &str, issuer: &str, epoch: Option<u64>, q: i64) -> Intent {
+    let mut i = as_actor(id, issuer, "person:a", epoch, q);
+    i.actor_ref = Some("person:a".into());
+    i
+}
+
+/// BA-CAR-001 ED-AT-30 ("Checkpoint continuity: rules, pending operations, windows, and receipts restore and replay
+/// consistently") with ED-AT-24 across a save and load; Addendum 01 E12.3: the checkpoint envelope carries the
+/// "decision authority epochs". A checkpoint exported while a decision lease is held carries each lease's scope,
+/// holder, epoch and active flag, and the restored world rebuilds them: a command for the leased actor from another
+/// issuer with no epoch is refused `NOT_AUTHORISED`, an epoch a later transfer revokes is refused at its commit, the
+/// reference module stands down for the actor, and the original and restored worlds reach the same state and journal
+/// hashes after the same inputs. A version-2 checkpoint, written before the envelope had leases, restores with none.
+#[test]
+fn ed_at30_a_restored_checkpoint_keeps_the_decision_leases_their_fence_and_the_stood_down_module() {
+    let mut w = leased_forager_world("lease_cp");
+    let lease = w.register_decision_provider("person:a", "host:view").unwrap();
+    w.step().unwrap();
+    assert_eq!(pantry(&w), 99, "the reference module stands down for the leased forager");
+    // Admitted under the holder's epoch for tick 5, before the save.
+    assert_eq!(w.submit_command(&at(for_forager("op:late", "host:view", Some(lease.epoch), 3), 5)).unwrap().status, Status::Queued);
+    let cp = w.export_checkpoint();
+    let leases = cp.get("decision_leases").and_then(Value::as_list).expect("the envelope carries the decision leases");
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].get("scope"), Some(&s("person:a")));
+    assert_eq!(leases[0].get("holder"), Some(&s("host:view")));
+    assert_eq!(leases[0].get("epoch").and_then(Value::as_int), Some(lease.epoch as i64));
+    assert_eq!(leases[0].get("active").and_then(Value::as_bool), Some(true));
+
+    let mut r = World::restore(w.config().clone(), w.content().clone(), &cp).unwrap();
+    for world in [&mut w, &mut r] {
+        // Another issuer with no epoch: refused, nothing queued.
+        let refused = world.submit_command(&for_forager("op:host", "host", None, 5)).unwrap();
+        assert_eq!((refused.status, refused.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "{}", refused.message);
+        // A transfer revokes the epoch op:late was admitted under; it is refused at its commit.
+        let moved = world.transfer_decision_authority("person:a", "host:other").unwrap();
+        assert_eq!(moved.epoch, lease.epoch + 1, "the epoch continues from the saved one");
+        world.advance_to(6, None).unwrap();
+        let late = world.command_status("op:late").unwrap();
+        assert_eq!((late.status, late.code), (Status::Failed, Some(ErrorCode::NotAuthorised)), "{}", late.message);
+        assert_eq!(world.state().accounts["acct:g"].balance("example:food"), 0, "no stale epoch committed");
+        assert_eq!(pantry(world), 99, "the reference module stood down at every tick");
+    }
+    assert_eq!((r.state_hash(), r.journal_hash()), (w.state_hash(), w.journal_hash()), "the original and restored worlds agree");
+
+    // A version-2 checkpoint has no leases: it migrates to none, and the restored world fences nobody.
+    let mut old = cp.as_map().unwrap().clone();
+    old.remove("decision_leases");
+    old.remove("checksum");
+    old.insert("format_version".into(), Value::Int(2));
+    let sum = json::hash(&Value::Map(old.clone()));
+    old.insert("checksum".into(), sum.into());
+    let mut legacy = World::restore(w.config().clone(), w.content().clone(), &Value::Map(old)).unwrap();
+    assert_eq!(legacy.submit_command(&for_forager("op:free", "host", None, 1)).unwrap().status, Status::Queued);
+}

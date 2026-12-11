@@ -238,7 +238,7 @@ fn version_one_checkpoints_migrate() {
     assert_eq!(w.state().accounts["account:a"].balance("example:food"), 7);
     // a migrated world continues to work, and re-exports at the current version
     assert_eq!(run(&mut w, "core:create_place", Value::map([("name", s("p"))])), Status::Completed);
-    assert_eq!(w.export_checkpoint().get("format_version"), Some(&Value::Int(2)));
+    assert_eq!(w.export_checkpoint().get("format_version"), Some(&Value::Int(3)));
     // tampering is still detected
     let mut bad = cp.clone();
     if let Value::Map(m) = &mut bad {
