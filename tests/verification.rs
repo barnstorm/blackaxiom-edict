@@ -223,17 +223,28 @@ fn generate(g: &mut Gen, w: &World, n: usize, queued: &mut Vec<String>, windows:
             let holder = SEATS[(priority as usize) % 2];
             let account = if holder == "player:a" { "acct:a" } else { "acct:b" };
             let waiting: Vec<String> = w.state().recs("pending_ops").filter(|(_, o)| o.get("window").and_then(Value::as_str) == Some(&wid) && o.get("status").and_then(Value::as_str) == Some("waiting")).map(|(k, _)| k.clone()).collect();
-            let pass = |n: &str, who: &str| cmd(n, "core:pass_window", Value::map([("window", s(&wid)), ("actor", s(who))]));
+            let as_seat = |mut c: Intent, who: &str, g: &mut Gen| {
+                if let Some((lease_holder, epoch)) = leases.get(who) {
+                    if g.below(4) != 0 {
+                        c.issuer_id = lease_holder.clone();
+                        c.execution_epoch = Some(*epoch);
+                    }
+                }
+                c
+            };
+            let pass = |n: &str, who: &str, g: &mut Gen| as_seat(cmd(n, "core:pass_window", Value::map([("window", s(&wid)), ("actor", s(who))])), who, g);
             Unit::Boundary(match g.below(4) {
                 0 if !waiting.is_empty() => vec![cmd(&id("cancel_op"), "core:cancel_operation", Value::map([("operation", s(&waiting[g.below(waiting.len() as u64) as usize]))]))],
                 0 | 1 => {
                     let op = id("op");
-                    vec![cmd(&op, "core:submit_operation", Value::map([("id", s(&op)), ("window", s(&wid)), ("actor", s(holder)), ("operation", s("gen:strike")), ("account", s(account)), ("parameters", Value::map([("target", s("creature:x"))]))]))]
+                    vec![as_seat(cmd(&op, "core:submit_operation", Value::map([("id", s(&op)), ("window", s(&wid)), ("actor", s(holder)), ("operation", s("gen:strike")), ("account", s(account)), ("parameters", Value::map([("target", s("creature:x"))]))])), holder, g)]
                 }
-                2 => vec![pass(&id("pass"), holder)],
+                2 => vec![pass(&id("pass"), holder, g)],
                 _ => {
                     let other = SEATS[(priority as usize + 1) % 2];
-                    vec![pass(&id("pass1"), holder), pass(&id("pass2"), other)]
+                    let p1 = pass(&id("pass1"), holder, g);
+                    let p2 = pass(&id("pass2"), other, g);
+                    vec![p1, p2]
                 }
             })
         }

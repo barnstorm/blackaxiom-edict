@@ -811,3 +811,204 @@ fn ed_a020_reference_decision_module_stands_down_only_for_leased_operations_and_
     assert_eq!((pantry(&sparse_w), shed(&sparse_w)), (98, 0), "no reference decision ran for either actor");
     assert_eq!((sparse_w.state_hash(), sparse_w.journal_hash()), (dense_w.state_hash(), dense_w.journal_hash()), "sparse and dense match exactly");
 }
+
+/// Criteria:
+/// - EDICT Addendum 01 E7.2 / ED-AT-18: "Ineligible actor or operation is rejected without advancing the procedure."
+/// - EDICT Addendum 01 E5.2 stage 1: "Validate the command envelope, operation ID, issuer, lease epoch, and schema."
+/// - EDICT Addendum 01 ED-A020: "Register one active decision authority per entity or collective and declared decision
+///   scope ... Reject overlapping scopes unless an explicit partition establishes disjoint authority."
+/// - BA-CAR-001 NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+/// - GEN-04 & GEN-05: checkpoint/restore and replay preserve exact outcomes; rejected requests commit nothing.
+#[test]
+fn ed_a017_e7_2_boundary_admission_fences_acting_actor_whether_named_by_actor_ref_or_parameter_and_without_epoch() {
+    let mut c = Content::new();
+    c.add_action(
+        &json::parse(
+            r#"{"id":"example:fresh","command":"core:emit",
+                "effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"freshed","value":{"event_field":"actor_id"}}}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    c.add_procedure(
+        &json::parse(r#"{"id":"example:turn","selection":"sequential","order":"fifo","steps":[{"id":"act","operations":[{"action":"example:fresh"}]}]}"#)
+            .unwrap(),
+    )
+    .unwrap();
+
+    let mut w = World::create(WorldConfig::new("boundary_fence", 11), c).unwrap();
+    for (cid, ty, p) in [
+        ("s:a", "core:create_individual", Value::map([("id", s("person:a")), ("display_name", s("A"))])),
+        ("s:b", "core:create_individual", Value::map([("id", s("person:b")), ("display_name", s("B"))])),
+        ("s:t1", "core:create_entity", Value::map([("id", s("target:1")), ("type", s("site"))])),
+        ("s:t2", "core:create_entity", Value::map([("id", s("target:2")), ("type", s("site"))])),
+    ] {
+        w.submit_command(&cmd(cid, ty, p)).unwrap();
+    }
+    w.step().unwrap();
+
+    // Whole-actor lease on person:a held by agency:1 (epoch 1); partition person:a#core:pass_window held by exec:win (epoch 1).
+    let r_whole = w.submit_command(&reg_cmd("reg:whole", "person:a", "agency:1", None)).unwrap();
+    assert_eq!((r_whole.status, r_whole.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+    let r_pass = w.submit_command(&reg_cmd("reg:pass", "person:a", "exec:win", Some(&["core:pass_window"]))).unwrap();
+    assert_eq!((r_pass.status, r_pass.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+
+    // Open a procedure window for person:a, then save a checkpoint before all boundary checks (GEN-04).
+    let open = cmd("w:open", "core:open_window", Value::map([("id", s("win:1")), ("procedure", s("example:turn")), ("actors", Value::List(vec![s("person:a")]))]));
+    let open_res = w.resolve_boundary(&[open], None).unwrap();
+    assert_eq!(open_res.receipts[0].status, Status::Completed);
+    let cp_before = w.export_checkpoint();
+    let mut restored = World::restore(w.config().clone(), w.content().clone(), &cp_before).unwrap();
+
+    let boundary_req = |id: &str, issuer: &str, actor_ref: Option<&str>, action: &str, epoch: Option<u64>, params: Value| Intent {
+        operation_id: id.into(),
+        issuer_id: issuer.into(),
+        actor_ref: actor_ref.map(str::to_string),
+        action_type: action.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: epoch,
+        parameters: params,
+    };
+
+    for world in [&mut w, &mut restored] {
+        let snap_win = |world: &World| world.state().rec("windows", "win:1").unwrap().clone();
+        let win0 = snap_win(world);
+        let rev0 = world.state().revision;
+        let evs0 = world.events().len();
+
+        // 1. core:pass_window (partitioned to exec:win): agency:1 and rogue must be refused under every naming/epoch combination.
+        let pass_params = Value::map([("window", s("win:1")), ("actor", s("person:a"))]);
+        for (id, issuer, aref, epoch) in [
+            ("p:ag_ref_none", "agency:1", Some("person:a"), None),
+            ("p:ag_param_none", "agency:1", None, None),
+            ("p:ag_param_999", "agency:1", None, Some(999)),
+            ("p:ag_param_1", "agency:1", None, Some(1)),
+            ("p:ag_ref_1", "agency:1", Some("person:a"), Some(1)),
+            ("p:rogue_ref_none", "rogue", Some("person:a"), None),
+            ("p:rogue_param_none", "rogue", None, None),
+            ("p:rogue_param_999", "rogue", None, Some(999)),
+            ("p:rogue_param_1", "rogue", None, Some(1)),
+            ("p:mismatch", "exec:win", Some("person:b"), Some(1)),
+        ] {
+            let req = boundary_req(id, issuer, aref, "core:pass_window", epoch, pass_params.clone());
+            let res = world.resolve_boundary(&[req], None).unwrap();
+            assert_eq!((res.receipts[0].status, res.receipts[0].code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "case {id}: {}", res.receipts[0].message);
+            assert!(res.events.is_empty(), "case {id} committed events");
+            assert_eq!(snap_win(world), win0, "case {id} mutated window");
+            assert_eq!((world.state().revision, world.events().len()), (rev0, evs0), "case {id} changed revision/journal");
+        }
+        // Unregistered actor name in core:pass_window is also refused without mutating the window.
+        let ghost_pass = boundary_req("p:ghost", "rogue", None, "core:pass_window", None, Value::map([("window", s("win:1")), ("actor", s("person:ghost"))]));
+        let gres = world.resolve_boundary(&[ghost_pass], None).unwrap();
+        assert_eq!(gres.receipts[0].code, Some(ErrorCode::NotAuthorised));
+        assert!(gres.events.is_empty());
+        assert_eq!(snap_win(world), win0);
+
+        // 2. core:submit_operation (governed by whole-actor lease agency:1): rogue refused under (a) & (b), agency:1 refused with wrong epoch.
+        let sub_params = |op_id: &str, target: &str| {
+            Value::map([
+                ("id", s(op_id)),
+                ("window", s("win:1")),
+                ("actor", s("person:a")),
+                ("operation", s("example:fresh")),
+                ("parameters", Value::map([("target", s(target))])),
+            ])
+        };
+        for (id, issuer, aref, epoch) in [
+            ("sub:rogue_ref_none", "rogue", Some("person:a"), None),
+            ("sub:rogue_param_none", "rogue", None, None),
+            ("sub:rogue_param_999", "rogue", None, Some(999)),
+            ("sub:ag_param_999", "agency:1", None, Some(999)),
+        ] {
+            let req = boundary_req(id, issuer, aref, "core:submit_operation", epoch, sub_params(id, "target:1"));
+            let res = world.resolve_boundary(&[req], None).unwrap();
+            assert_eq!((res.receipts[0].status, res.receipts[0].code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "case {id}: {}", res.receipts[0].message);
+            assert!(res.events.is_empty(), "case {id} committed events");
+            assert!(world.state().rec("pending_ops", id).is_none(), "case {id} created pending op");
+            assert_eq!(snap_win(world), win0);
+        }
+
+        // 3. Partition core:submit_operation and core:cancel_operation to exec:win: now agency:1 and rogue are BOTH refused under (a) & (b).
+        let r_sub = world.submit_command(&reg_cmd("reg:sub_cancel", "person:a", "exec:win", Some(&["core:submit_operation", "core:cancel_operation"]))).unwrap();
+        assert_eq!((r_sub.status, r_sub.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+        for (id, issuer, aref, epoch) in [
+            ("psub:ag_ref_none", "agency:1", Some("person:a"), None),
+            ("psub:ag_param_none", "agency:1", None, None),
+            ("psub:ag_param_999", "agency:1", None, Some(999)),
+            ("psub:ag_param_1", "agency:1", None, Some(1)),
+            ("psub:rogue_ref_none", "rogue", Some("person:a"), None),
+            ("psub:rogue_param_none", "rogue", None, None),
+            ("psub:rogue_param_999", "rogue", None, Some(999)),
+        ] {
+            let req = boundary_req(id, issuer, aref, "core:submit_operation", epoch, sub_params(id, "target:1"));
+            let res = world.resolve_boundary(&[req], None).unwrap();
+            assert_eq!((res.receipts[0].status, res.receipts[0].code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "case {id}: {}", res.receipts[0].message);
+            assert!(res.events.is_empty(), "case {id} committed events");
+            assert!(world.state().rec("pending_ops", id).is_none(), "case {id} created pending op");
+            assert_eq!(snap_win(world), win0);
+        }
+
+        // Tick-path submit_command with actor_ref: None and parameters.actor = person:a is also fenced.
+        let tick_rogue = boundary_req("tick:pass_rogue", "rogue", None, "core:pass_window", None, pass_params.clone());
+        let tick_rej = world.submit_command(&tick_rogue).unwrap();
+        assert_eq!((tick_rej.status, tick_rej.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+        let tick_ag = boundary_req("tick:pass_ag", "agency:1", None, "core:pass_window", None, pass_params.clone());
+        let tick_rej2 = world.submit_command(&tick_ag).unwrap();
+        assert_eq!((tick_rej2.status, tick_rej2.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+
+        // 4. exec:win at epoch 1 commits core:submit_operation (even with actor_ref: None, naming actor in parameters).
+        let sub_ok = boundary_req("op:win_ok", "exec:win", None, "core:submit_operation", Some(1), sub_params("op:win_ok", "target:1"));
+        let sres = world.resolve_boundary(&[sub_ok], None).unwrap();
+        assert_eq!(sres.receipts[0].status, Status::Completed, "exec:win commits submit_operation: {}", sres.receipts[0].message);
+        assert_eq!(world.state().rec("pending_ops", "op:win_ok").and_then(|o| o.get("status")), Some(&s("waiting")));
+
+        // 5. core:cancel_operation with actor_ref: Some("person:a") and epoch: None/stale from agency:1 and rogue is refused.
+        for (id, issuer, epoch) in [
+            ("can:ag_none", "agency:1", None),
+            ("can:ag_1", "agency:1", Some(1)),
+            ("can:rogue_none", "rogue", None),
+            ("can:rogue_999", "rogue", Some(999)),
+        ] {
+            let req = boundary_req(id, issuer, Some("person:a"), "core:cancel_operation", epoch, Value::map([("operation", s("op:win_ok"))]));
+            let res = world.resolve_boundary(&[req], None).unwrap();
+            assert_eq!((res.receipts[0].status, res.receipts[0].code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "case {id}: {}", res.receipts[0].message);
+            assert!(res.events.is_empty());
+            assert_eq!(world.state().rec("pending_ops", "op:win_ok").and_then(|o| o.get("status")), Some(&s("waiting")));
+        }
+
+        // 6. Revoke core:submit_operation and partition inner operation example:fresh to exec:fresh: agency:1 and rogue cannot submit example:fresh.
+        world.revoke_decision_provider_scoped("person:a", "core:submit_operation").unwrap();
+        let r_inner = world.submit_command(&reg_cmd("reg:inner", "person:a", "exec:fresh", Some(&["example:fresh"]))).unwrap();
+        assert_eq!((r_inner.status, r_inner.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+        for (id, issuer, aref, epoch) in [
+            ("inner:ag_none", "agency:1", Some("person:a"), None),
+            ("inner:ag_param", "agency:1", None, None),
+            ("inner:rogue_param", "rogue", None, None),
+        ] {
+            let req = boundary_req(id, issuer, aref, "core:submit_operation", epoch, sub_params(id, "target:2"));
+            let res = world.resolve_boundary(&[req], None).unwrap();
+            assert_eq!((res.receipts[0].status, res.receipts[0].code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "case {id}: {}", res.receipts[0].message);
+            assert!(res.events.is_empty());
+        }
+        let inner_ok = boundary_req("op:inner_ok", "exec:fresh", None, "core:submit_operation", Some(1), sub_params("op:inner_ok", "target:2"));
+        let ires = world.resolve_boundary(&[inner_ok], None).unwrap();
+        assert_eq!(ires.receipts[0].status, Status::Completed, "exec:fresh commits inner partitioned op: {}", ires.receipts[0].message);
+
+        // 7. exec:win at epoch 1 passes the window: each pending op resolves in FIFO order, then the window closes.
+        for pid in ["p:ok1", "p:ok2", "p:ok3"] {
+            let pass_ok = boundary_req(pid, "exec:win", None, "core:pass_window", Some(1), pass_params.clone());
+            let bres = world.resolve_boundary(&[pass_ok], None).unwrap();
+            assert_eq!(bres.receipts[0].status, Status::Completed, "{pid}: {}", bres.receipts[0].message);
+        }
+        assert_eq!(world.state().entities["target:1"].attrs.get("freshed"), Some(&s("person:a")));
+        assert_eq!(world.state().entities["target:2"].attrs.get("freshed"), Some(&s("person:a")));
+        assert_eq!(world.state().rec("windows", "win:1").and_then(|w| w.get("status")), Some(&s("closed")));
+        world.check_invariants().unwrap();
+    }
+
+    assert_eq!((w.state_hash(), w.journal_hash()), (restored.state_hash(), restored.journal_hash()), "restored checkpoint matches uninterrupted run (GEN-04)");
+    let replayed = World::replay(w.config().clone(), w.content().clone(), w.command_log(), w.tick()).unwrap();
+    assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()), "full replay matches live run");
+}

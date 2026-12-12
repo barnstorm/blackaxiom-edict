@@ -903,18 +903,14 @@ impl World {
                 return Err(NexusError::new(ErrorCode::RevisionConflict, format!("expected {rev}, world is at {}", self.revision())));
             }
         }
-        if let (Some(epoch), Some(actor)) = (r.execution_epoch, r.actor_ref.as_deref()) {
-            if let Some(lease) = self.decision_leases.effective(actor, &r.action_type) {
-                self.decision_leases.validate(&lease.scope, &r.issuer_id, epoch)?;
-            }
-        }
-        Op::parse(&r.action_type, &r.parameters)?;
-        let named = r.parameters.get("actor").and_then(Value::as_str);
+        let named = r.parameters.get("actor").and_then(Value::as_str).filter(|s| !s.is_empty());
         if let (Some(by), Some(named)) = (r.actor_ref.as_deref(), named) {
             if by != named {
                 return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{by} cannot act as {named}")));
             }
         }
+        self.lease_fence(r)?;
+        Op::parse(&r.action_type, &r.parameters)?;
         Ok(r.actor_ref.clone().or_else(|| named.map(str::to_string)))
     }
 
@@ -1109,13 +1105,37 @@ impl World {
     }
 
     /// The command fence of a leased actor or operation partition (NEXUS 9: "Validate an execution epoch at the actual
-    /// commit boundary, not only at dispatch"; AUTH-005; ED-A020; I-14): looks up the effective lease for
-    /// `(actor, action_type)` (an active operation partition first, an active whole-actor lease second, then any
-    /// revoked partition or whole-actor lease so stale epochs stay fenced). Checked when a command is admitted and
-    /// again when it commits, so an epoch a transfer or revocation ended in between commits nothing.
+    /// commit boundary, not only at dispatch"; AUTH-005; ED-A020; I-14; Addendum 01 E7.2, E5.2 stage 1): looks up the
+    /// effective lease for `(actor, fence_action)` (an active operation partition first, an active whole-actor lease
+    /// second, then any revoked partition or whole-actor lease so stale epochs stay fenced). For procedure-boundary
+    /// commands (`core:pass_window`, `core:submit_operation`, ...), the acting actor is `actor_ref` or
+    /// `parameters.actor`, and `core:submit_operation` also respects an operation partition on its inner `operation`
+    /// when `core:submit_operation` itself has no active partition. Checked at `admit`, `execute`, and
+    /// `admit_boundary`, so an epoch a transfer or revocation ended commits nothing.
     fn lease_fence(&self, intent: &Intent) -> Result<()> {
-        let Some(actor) = intent.actor_ref.as_deref() else { return Ok(()) };
-        let Some(lease) = self.decision_leases.effective(actor, &intent.action_type) else { return Ok(()) };
+        let is_boundary = crate::general::BOUNDARY_COMMANDS.contains(&intent.action_type.as_str());
+        let named = is_boundary
+            .then(|| intent.parameters.get("actor").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .flatten();
+        if let (Some(by), Some(named)) = (intent.actor_ref.as_deref(), named) {
+            if by != named {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{by} cannot act as {named}")));
+            }
+        }
+        let Some(actor) = intent.actor_ref.as_deref().or(named) else { return Ok(()) };
+        let fence_action = if intent.action_type == "core:submit_operation"
+            && !self.decision_leases.current_scoped(actor, &intent.action_type).is_some_and(|l| l.active)
+        {
+            intent
+                .parameters
+                .get("operation")
+                .and_then(Value::as_str)
+                .filter(|op| !op.is_empty() && self.decision_leases.current_scoped(actor, op).is_some())
+                .unwrap_or(&intent.action_type)
+        } else {
+            &intent.action_type
+        };
+        let Some(lease) = self.decision_leases.effective(actor, fence_action) else { return Ok(()) };
         match intent.execution_epoch {
             Some(epoch) => self.decision_leases.validate(&lease.scope, &intent.issuer_id, epoch),
             None if lease.active && lease.holder != intent.issuer_id => Err(NexusError::new(

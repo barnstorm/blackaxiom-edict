@@ -65,8 +65,16 @@ fn script() -> Vec<(&'static str, Vec<String>)> {
     let pkg = json::encode(&json::parse(PACKAGE).unwrap());
     let b_obs = e(Value::map([("id", s("person:b")), ("policies", Value::List(vec![]))]));
     let open = cmd("win:1", "core:open_window", Value::map([("id", s("win:1")), ("procedure", s("abi:turn")), ("actors", Value::List(vec![s("person:a"), s("person:b")]))]));
-    let strike = cmd("op:1", "core:submit_operation", Value::map([("id", s("op:1")), ("window", s("win:1")), ("actor", s("person:a")), ("operation", s("abi:strike")), ("account", s("acct:a"))]));
-    let pass = |id: &str, who: &str| cmd(id, "core:pass_window", Value::map([("window", s("win:1")), ("actor", s(who))]));
+    let mut strike = cmd("op:1", "core:submit_operation", Value::map([("id", s("op:1")), ("window", s("win:1")), ("actor", s("person:a")), ("operation", s("abi:strike")), ("account", s("acct:a"))]));
+    strike = with(with(strike, "issuer_id", s("host:other")), "execution_epoch", 2.into());
+    let pass = |id: &str, who: &str| {
+        let mut p = cmd(id, "core:pass_window", Value::map([("window", s("win:1")), ("actor", s(who))]));
+        if who == "person:a" {
+            p = with(with(p, "issuer_id", s("host:other")), "execution_epoch", 2.into());
+        }
+        p
+    };
+    let unauth_pass = cmd("p:unauth", "core:pass_window", Value::map([("window", s("win:1")), ("actor", s("person:a"))]));
     let mut actor = with(cmd("h:act", "core:emit", Value::map([("event_type", s("abi:acted"))])), "actor_ref", s("person:a"));
     actor = with(actor, "issuer_id", s("host:gen"));
     let mut later = transfer("h:4", 1);
@@ -108,6 +116,7 @@ fn script() -> Vec<(&'static str, Vec<String>)> {
         ("submit", vec![e(actor)]),
         ("transfer", vec![e(Value::map([("scope", s("person:a")), ("provider", s("host:other"))]))]),
         ("boundary", vec![e(boundary(vec![open]))]),
+        ("boundary", vec![e(boundary(vec![unauth_pass]))]),
         ("boundary", vec![e(boundary(vec![strike]))]),
         ("windows", vec![String::new()]),
         ("pending_ops", vec![b_obs.clone()]),
