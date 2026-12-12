@@ -496,8 +496,10 @@ fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoi
     let mut min_cfg = WorldConfig::new("minimal_leases", 1);
     min_cfg.profile = DomainProfile::Minimal;
     let mut min_w = World::create(min_cfg, Content::new()).unwrap();
-    assert_eq!(min_w.submit_command(&reg_cmd("m:reg", "person:a", "agency:1", Some(&["example:hang"]))).unwrap_err().code, ErrorCode::MissingCapability);
-    assert_eq!(min_w.submit_command(&rev_cmd("m:rev", "person:a", "agency:1", Some(&["example:hang"]))).unwrap_err().code, ErrorCode::MissingCapability);
+    let mr = min_w.submit_command(&reg_cmd("m:reg", "person:a", "agency:1", Some(&["example:hang"]))).unwrap();
+    assert_eq!((mr.status, mr.code), (Status::Rejected, Some(ErrorCode::MissingCapability)));
+    let mv = min_w.submit_command(&rev_cmd("m:rev", "person:a", "agency:1", Some(&["example:hang"]))).unwrap();
+    assert_eq!((mv.status, mv.code), (Status::Rejected, Some(ErrorCode::MissingCapability)));
 
     let mut w = World::create(WorldConfig::new("scoped_fence", 7), c).unwrap();
     for (cid, ty, p) in [
@@ -518,7 +520,8 @@ fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoi
     assert_eq!((r_whole.status, r_whole.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
     let r_whole_again = w.submit_command(&reg_cmd("reg:whole:2", "person:a", "agency:1", None)).unwrap();
     assert_eq!((r_whole_again.status, r_whole_again.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")), "idempotent registration still returns the current epoch");
-    assert_eq!(w.submit_command(&reg_cmd("reg:whole:rival", "person:a", "host:rival", None)).unwrap_err().code, ErrorCode::DuplicateConflict);
+    let r_rival = w.submit_command(&reg_cmd("reg:whole:rival", "person:a", "host:rival", None)).unwrap();
+    assert_eq!((r_rival.status, r_rival.code), (Status::Rejected, Some(ErrorCode::DuplicateConflict)));
 
     // 2. Malformed `operations` and unknown scopes are refused with nothing mutated.
     for (id, ops_val) in [
@@ -529,9 +532,11 @@ fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoi
         ("bad:str", s("example:hang")),
     ] {
         let intent = cmd(id, nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, Value::map([("scope", s("person:a")), ("provider", s("sess:narrative")), ("operations", ops_val)]));
-        assert_eq!(w.submit_command(&intent).unwrap_err().code, ErrorCode::InvalidSchema, "{id}");
+        let r = w.submit_command(&intent).unwrap();
+        assert_eq!((r.status, r.code), (Status::Rejected, Some(ErrorCode::InvalidSchema)), "{id}");
     }
-    assert_eq!(w.submit_command(&reg_cmd("bad:nobody", "person:nobody", "sess:narrative", Some(&["example:hang"]))).unwrap_err().code, ErrorCode::UnknownReference);
+    let r_nobody = w.submit_command(&reg_cmd("bad:nobody", "person:nobody", "sess:narrative", Some(&["example:hang"]))).unwrap();
+    assert_eq!((r_nobody.status, r_nobody.code), (Status::Rejected, Some(ErrorCode::UnknownReference)));
 
     // 3. Disjoint operation partition coexists with whole-actor lease.
     let r_part = w.submit_command(&reg_cmd("reg:part:1", "person:a", "sess:narrative", Some(&["example:hang", "example:proclaim"]))).unwrap();
@@ -541,10 +546,8 @@ fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoi
     let r_part_again = w.submit_command(&reg_cmd("reg:part:2", "person:a", "sess:narrative", Some(&["example:hang"]))).unwrap();
     assert_eq!((r_part_again.status, r_part_again.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
     // Conflicting multi-op registration is all-or-nothing: neither example:fresh nor example:hang changes.
-    assert_eq!(
-        w.submit_command(&reg_cmd("reg:part:conflict", "person:a", "host:rival", Some(&["example:fresh", "example:hang"]))).unwrap_err().code,
-        ErrorCode::DuplicateConflict
-    );
+    let r_conflict = w.submit_command(&reg_cmd("reg:part:conflict", "person:a", "host:rival", Some(&["example:fresh", "example:hang"]))).unwrap();
+    assert_eq!((r_conflict.status, r_conflict.code), (Status::Rejected, Some(ErrorCode::DuplicateConflict)));
     // Verify example:fresh was NOT registered by the failed call: agency:1 still holds it via whole-actor lease.
     assert_eq!(
         w.submit_command(&action_as("op:fresh_by_ag", "agency:1", "person:a", "example:fresh", Some(1), Value::map([("target", s("target:1"))]))).unwrap().status,
@@ -585,13 +588,16 @@ fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoi
         Status::Queued
     );
     // Wrong holder cannot revoke; all-or-nothing revoke leaves active partition untouched if another op is missing.
-    assert_eq!(w.submit_command(&rev_cmd("rev:wrong", "person:a", "host:rival", Some(&["example:hang"]))).unwrap_err().code, ErrorCode::NotAuthorised);
-    assert_eq!(w.submit_command(&rev_cmd("rev:partial", "person:a", "sess:narrative", Some(&["example:hang", "example:no_such_lease"]))).unwrap_err().code, ErrorCode::UnknownReference);
+    let r_wrong = w.submit_command(&rev_cmd("rev:wrong", "person:a", "host:rival", Some(&["example:hang"]))).unwrap();
+    assert_eq!((r_wrong.status, r_wrong.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    let r_partial = w.submit_command(&rev_cmd("rev:partial", "person:a", "sess:narrative", Some(&["example:hang", "example:no_such_lease"]))).unwrap();
+    assert_eq!((r_partial.status, r_partial.code), (Status::Rejected, Some(ErrorCode::UnknownReference)));
     // Record checkpoint BEFORE revocation, then revoke and test commit-boundary refusal and history/replay.
     w.step().unwrap(); // tick 3
     let cp_before_rev = w.record_checkpoint();
     assert_eq!(w.submit_command(&rev_cmd("rev:ok", "person:a", "sess:narrative", Some(&["example:hang"]))).unwrap().status, Status::Completed);
-    assert_eq!(w.submit_command(&rev_cmd("rev:again", "person:a", "sess:narrative", Some(&["example:hang"]))).unwrap_err().code, ErrorCode::InvalidTransition);
+    let r_again = w.submit_command(&rev_cmd("rev:again", "person:a", "sess:narrative", Some(&["example:hang"]))).unwrap();
+    assert_eq!((r_again.status, r_again.code), (Status::Rejected, Some(ErrorCode::InvalidTransition)));
     w.advance_to(5, None).unwrap();
     let late = w.command_status("op:late_hang").unwrap();
     assert_eq!((late.status, late.code), (Status::Failed, Some(ErrorCode::NotAuthorised)), "revoked partition refused at commit boundary: {}", late.message);
@@ -1011,4 +1017,330 @@ fn ed_a017_e7_2_boundary_admission_fences_acting_actor_whether_named_by_actor_re
     assert_eq!((w.state_hash(), w.journal_hash()), (restored.state_hash(), restored.journal_hash()), "restored checkpoint matches uninterrupted run (GEN-04)");
     let replayed = World::replay(w.config().clone(), w.content().clone(), w.command_log(), w.tick()).unwrap();
     assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()), "full replay matches live run");
+}
+
+/// Criteria:
+/// - EDICT §21.1: "Validate the issuer against the host's configured authority. Reject commands with invalid schemas,
+///   unknown types, expired effective ticks, or incompatible revisions."
+/// - EDICT Addendum 01 E5.2 stage 1: "Validate the command envelope, operation ID, issuer, lease epoch, and schema."
+/// - BA-CAR-001 NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+/// - GEN-04 & GEN-05: rejected commands mutate no lease; checkpoint/restore and replay match uninterrupted execution.
+#[test]
+fn nx01_t2_decision_provider_commands_enforce_authorised_issuers_schema_version_and_expected_revision() {
+    let mut c = Content::new();
+    c.add_action(
+        &json::parse(
+            r#"{"id":"example:hang","command":"core:emit",
+                "effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"hanged","value":{"event_field":"actor_id"}}}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    c.add_action(
+        &json::parse(
+            r#"{"id":"example:proclaim","command":"core:emit",
+                "effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"proclaimed","value":{"event_field":"actor_id"}}}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut cfg = WorldConfig::new("lease_auth_check", 17);
+    cfg.authorised_issuers.insert("host:trusted".into());
+    cfg.authorised_issuers.insert("agency:1".into());
+    cfg.authorised_issuers.insert("exec:1".into());
+    let mut w = World::create(cfg.clone(), c.clone()).unwrap();
+
+    let trusted = |id: &str, ty: &str, p: Value| Intent {
+        operation_id: id.into(),
+        issuer_id: "host:trusted".into(),
+        actor_ref: None,
+        action_type: ty.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: p,
+    };
+    for (cid, ty, p) in [
+        ("s:a", "core:create_individual", Value::map([("id", s("person:a")), ("display_name", s("A"))])),
+        ("s:b", "core:create_individual", Value::map([("id", s("person:b")), ("display_name", s("B"))])),
+        ("s:inst", "core:create_institution", Value::map([("id", s("inst:council")), ("name", s("Council"))])),
+        ("s:ent", "core:create_entity", Value::map([("id", s("agent:k")), ("type", s("agent"))])),
+        ("s:t1", "core:create_entity", Value::map([("id", s("target:1")), ("type", s("site"))])),
+    ] {
+        assert_eq!(w.submit_command(&trusted(cid, ty, p)).unwrap().status, Status::Queued);
+    }
+    w.step().unwrap();
+
+    let lease_cmd = |id: &str, issuer: &str, ty: &str, schema_ver: u32, scope: &str, provider: &str, ops: Option<&[&str]>| {
+        let mut m = BTreeMap::new();
+        m.insert("scope".into(), s(scope));
+        m.insert("provider".into(), s(provider));
+        if let Some(ops) = ops {
+            m.insert("operations".into(), Value::List(ops.iter().map(|o| s(o)).collect()));
+        }
+        Intent {
+            operation_id: id.into(),
+            issuer_id: issuer.into(),
+            actor_ref: None,
+            action_type: ty.into(),
+            schema_version: schema_ver,
+            effective_tick: None,
+            expected_revisions: Default::default(),
+            execution_epoch: None,
+            parameters: Value::Map(m),
+        }
+    };
+
+    // Trusted grants whole-actor lease on person:a and partition person:a#example:hang.
+    let r1 = w.submit_command(&lease_cmd("reg:whole", "host:trusted", nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, 1, "person:a", "agency:1", None)).unwrap();
+    assert_eq!((r1.status, r1.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+    let r2 = w.submit_command(&lease_cmd("reg:part", "host:trusted", nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, 1, "person:a", "exec:1", Some(&["example:hang"]))).unwrap();
+    assert_eq!((r2.status, r2.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+
+    let cp_before = w.export_checkpoint();
+    let leases_before = cp_before.get("decision_leases").cloned().unwrap();
+    let mut restored = World::restore(cfg.clone(), c.clone(), &cp_before).unwrap();
+
+    for world in [&mut w, &mut restored] {
+        // 1. Unauthorized issuer ("host:rogue") cannot register (unleased actor, unpartitioned op, collective, generic entity, unregistered name) or revoke active leases (even naming real holder).
+        for (id, ty, scope, prov, ops) in [
+            ("rogue:reg_b", nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, "person:b", "rogue:p", None),
+            ("rogue:reg_op", nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, "person:a", "rogue:p", Some(&["example:proclaim"][..])),
+            ("rogue:reg_inst", nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, "inst:council", "rogue:p", None),
+            ("rogue:reg_ent", nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, "agent:k", "rogue:p", None),
+            ("rogue:reg_ghost", nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, "person:ghost", "rogue:p", None),
+            ("rogue:rev_whole", nexus::contract::REVOKE_DECISION_PROVIDER_ACTION, "person:a", "agency:1", None),
+            ("rogue:rev_part", nexus::contract::REVOKE_DECISION_PROVIDER_ACTION, "person:a", "exec:1", Some(&["example:hang"][..])),
+        ] {
+            let intent = lease_cmd(id, "host:rogue", ty, 1, scope, prov, ops);
+            let r = world.submit_command(&intent).unwrap();
+            assert_eq!((r.status, r.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "{id}: {}", r.message);
+            assert_eq!(world.command_status(id).unwrap(), r, "{id} rejection receipt is stored");
+            assert_eq!(world.export_checkpoint().get("decision_leases").unwrap(), &leases_before, "{id} mutated decision_leases");
+        }
+
+        // 2. Incompatible schema_version (99 and 0) from trusted issuer is rejected IncompatibleVersion with leases unchanged.
+        for (id, ver, ty, scope, prov, ops) in [
+            ("ver:reg_99", 99, nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, "person:b", "agency:2", None),
+            ("ver:reg_0", 0, nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, "person:a", "exec:2", Some(&["example:proclaim"][..])),
+            ("ver:rev_whole_99", 99, nexus::contract::REVOKE_DECISION_PROVIDER_ACTION, "person:a", "agency:1", None),
+            ("ver:rev_part_99", 99, nexus::contract::REVOKE_DECISION_PROVIDER_ACTION, "person:a", "exec:1", Some(&["example:hang"][..])),
+        ] {
+            let intent = lease_cmd(id, "host:trusted", ty, ver, scope, prov, ops);
+            let r = world.submit_command(&intent).unwrap();
+            assert_eq!((r.status, r.code), (Status::Rejected, Some(ErrorCode::IncompatibleVersion)), "{id}: {}", r.message);
+            assert_eq!(world.command_status(id).unwrap(), r);
+            assert_eq!(world.export_checkpoint().get("decision_leases").unwrap(), &leases_before, "{id} mutated decision_leases");
+        }
+
+        // 3. Stale expected_revisions and mismatched effective_tick are rejected with leases unchanged.
+        let mut stale_rev = lease_cmd("stale:reg", "host:trusted", nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, 1, "person:b", "agency:2", None);
+        stale_rev.expected_revisions.insert(world.instance_id(), "r999".into());
+        let r_stale = world.submit_command(&stale_rev).unwrap();
+        assert_eq!((r_stale.status, r_stale.code), (Status::Rejected, Some(ErrorCode::RevisionConflict)));
+
+        let mut bad_tick = lease_cmd("tick:rev", "host:trusted", nexus::contract::REVOKE_DECISION_PROVIDER_ACTION, 1, "person:a", "exec:1", Some(&["example:hang"]));
+        bad_tick.effective_tick = Some(world.tick() + 5);
+        let r_tick = world.submit_command(&bad_tick).unwrap();
+        assert_eq!((r_tick.status, r_tick.code), (Status::Rejected, Some(ErrorCode::PreconditionFailed)));
+        assert_eq!(world.export_checkpoint().get("decision_leases").unwrap(), &leases_before);
+
+        // 4. Both active leases still govern and commit their operations.
+        assert_eq!(
+            world.submit_command(&action_as("ok:hang", "exec:1", "person:a", "example:hang", Some(1), Value::map([("target", s("target:1"))]))).unwrap().status,
+            Status::Queued
+        );
+        assert_eq!(
+            world.submit_command(&action_as("ok:proc", "agency:1", "person:a", "example:proclaim", Some(1), Value::map([("target", s("target:1"))]))).unwrap().status,
+            Status::Queued
+        );
+        world.step().unwrap();
+        assert_eq!(world.command_status("ok:hang").unwrap().status, Status::Completed);
+        assert_eq!(world.command_status("ok:proc").unwrap().status, Status::Completed);
+        assert_eq!(world.state().entities["target:1"].attrs.get("hanged"), Some(&s("person:a")));
+        assert_eq!(world.state().entities["target:1"].attrs.get("proclaimed"), Some(&s("person:a")));
+        world.check_invariants().unwrap();
+    }
+
+    assert_eq!((w.state_hash(), w.journal_hash()), (restored.state_hash(), restored.journal_hash()), "restored run equals uninterrupted run (GEN-04)");
+    let replayed = World::replay(cfg, c, w.command_log(), w.tick()).unwrap();
+    assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()), "replay reproduces rejected and accepted lease commands");
+}
+
+/// Criteria:
+/// - EDICT §21.1, AT-04, AT-05: "Use `command_id` as an idempotency key. Store its canonical payload hash and receipt.
+///   Repeated identical submissions shall return the stored receipt. Reject reuse of the ID with a different payload."
+/// - EDICT Addendum 01 ED-A023: "An identical retry shall return the recorded receipt without duplicating effects. A
+///   conflicting payload shall return `DUPLICATE_CONFLICT`."
+/// - NEXUS §9, I-14, BA-CAR-001 NX-01.T2, GEN-04, GEN-05.
+#[test]
+fn nx01_t2_decision_provider_commands_preserve_idempotency_across_retries_regrants_conflicts_and_checkpoints() {
+    let mut c = Content::new();
+    c.add_action(
+        &json::parse(
+            r#"{"id":"example:hang","command":"core:emit",
+                "effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"hanged","value":{"event_field":"actor_id"}}}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    c.add_action(
+        &json::parse(
+            r#"{"id":"example:proclaim","command":"core:emit",
+                "effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"proclaimed","value":{"event_field":"actor_id"}}}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg = WorldConfig::new("lease_idempotency", 23);
+    let mut w = World::create(cfg.clone(), c.clone()).unwrap();
+    for (cid, ty, p) in [
+        ("s:a", "core:create_individual", Value::map([("id", s("person:a")), ("display_name", s("A"))])),
+        ("s:b", "core:create_individual", Value::map([("id", s("person:b")), ("display_name", s("B"))])),
+        ("s:t1", "core:create_entity", Value::map([("id", s("target:1")), ("type", s("site"))])),
+        ("s:t2", "core:create_entity", Value::map([("id", s("target:2")), ("type", s("site"))])),
+    ] {
+        w.submit_command(&cmd(cid, ty, p)).unwrap();
+    }
+    w.step().unwrap();
+
+    // 0. Both commands pass NEXUS's reusable Provider submission conformance check (idempotency, conflict, status).
+    let conf_reg = reg_cmd("conf:reg", "person:b", "agency:b", Some(&["example:hang"]));
+    nexus::conformance::check_submission_contract(&mut w, nexus::journal::WORLD, &conf_reg).unwrap();
+    let conf_rev = rev_cmd("conf:rev", "person:b", "agency:b", Some(&["example:hang"]));
+    nexus::conformance::check_submission_contract(&mut w, nexus::journal::WORLD, &conf_rev).unwrap();
+
+    // 1. Register whole-actor lease on person:a and partition person:a#example:hang (epoch 1).
+    let reg_whole_1 = reg_cmd("reg:whole:1", "person:a", "agency:1", None);
+    let r_w1 = w.submit_command(&reg_whole_1).unwrap();
+    assert_eq!((r_w1.status, r_w1.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+    let log_len_after_w1 = w.command_log().len();
+    assert_eq!(w.submit_command(&reg_whole_1).unwrap(), r_w1, "identical whole-actor register retry answers from stored receipt");
+    assert_eq!(w.command_log().len(), log_len_after_w1, "identical retry does not log a lease twice");
+
+    let reg_part_1 = reg_cmd("reg:part:1", "person:a", "exec:1", Some(&["example:hang"]));
+    let r_p1 = w.submit_command(&reg_part_1).unwrap();
+    assert_eq!((r_p1.status, r_p1.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+    let log_len_after_p1 = w.command_log().len();
+    assert_eq!(w.submit_command(&reg_part_1).unwrap(), r_p1);
+    assert_eq!(w.command_log().len(), log_len_after_p1, "identical partition register retry does not log twice");
+
+    // 2. (a) Immediate identical retry of core:revoke_decision_provider returns the same Completed receipt and does not log twice.
+    let rev_part_1 = rev_cmd("rev:part:1", "person:a", "exec:1", Some(&["example:hang"]));
+    let rv1 = w.submit_command(&rev_part_1).unwrap();
+    assert_eq!(rv1.status, Status::Completed);
+    let log_len_after_rv1 = w.command_log().len();
+    let rv1_retry = w.submit_command(&rev_part_1).unwrap();
+    assert_eq!(rv1_retry, rv1, "immediate identical retry of revoke returns stored Completed receipt");
+    assert_eq!(w.command_status("rev:part:1").unwrap(), rv1);
+    assert_eq!(w.command_log().len(), log_len_after_rv1, "identical revoke retry does not log twice");
+
+    // 3. (c) Delayed identical retry of old epoch-1 registration AFTER revocation returns original epoch:1 receipt without granting epoch 2.
+    let r_p1_delayed = w.submit_command(&reg_part_1).unwrap();
+    assert_eq!(r_p1_delayed, r_p1, "delayed retry of epoch-1 register returns stored epoch:1 receipt");
+    assert_eq!(w.command_log().len(), log_len_after_rv1, "delayed register retry logs nothing");
+    assert_eq!(
+        w.submit_command(&action_as("check:no_e2", "exec:1", "person:a", "example:hang", Some(2), Value::map([("target", s("target:1"))]))).unwrap().code,
+        Some(ErrorCode::NotAuthorised),
+        "delayed retry of reg:part:1 must NOT have granted epoch 2"
+    );
+
+    // 4. Re-grant (person:a, example:hang, exec:1) under a fresh operation_id -> epoch 2.
+    let reg_part_2 = reg_cmd("reg:part:2", "person:a", "exec:1", Some(&["example:hang"]));
+    let r_p2 = w.submit_command(&reg_part_2).unwrap();
+    assert_eq!((r_p2.status, r_p2.authority_revision.as_deref()), (Status::Completed, Some("epoch:2")));
+
+    // 5. (b) Delayed identical retry of old epoch-1 revocation AFTER epoch 2 is granted returns stored receipt and leaves epoch 2 ACTIVE!
+    let log_before_delayed_rev = w.command_log().len();
+    let rv1_delayed = w.submit_command(&rev_part_1).unwrap();
+    assert_eq!(rv1_delayed, rv1, "delayed retry of epoch-1 revoke returns stored receipt");
+    assert_eq!(w.command_log().len(), log_before_delayed_rev, "delayed revoke retry logs nothing");
+    assert_eq!(
+        w.submit_command(&action_as("ok:e2_still_active", "exec:1", "person:a", "example:hang", Some(2), Value::map([("target", s("target:1"))]))).unwrap().status,
+        Status::Queued,
+        "epoch 2 must remain active after delayed retry of epoch-1 revoke"
+    );
+    w.step().unwrap();
+    assert_eq!(w.command_status("ok:e2_still_active").unwrap().status, Status::Completed);
+    assert_eq!(w.state().entities["target:1"].attrs.get("hanged"), Some(&s("person:a")));
+
+    // 6. (d) Reusing either register or revoke operation_id with a different payload returns DuplicateConflict with leases unchanged.
+    let leases_snap = w.export_checkpoint().get("decision_leases").cloned().unwrap();
+    let log_before_conflict = w.command_log().len();
+    let conflict_reg = reg_cmd("reg:part:1", "person:a", "exec:other", Some(&["example:hang"]));
+    assert_eq!(w.submit_command(&conflict_reg).unwrap_err().code, ErrorCode::DuplicateConflict);
+    let conflict_rev = rev_cmd("rev:part:1", "person:a", "exec:1", Some(&["example:proclaim"]));
+    assert_eq!(w.submit_command(&conflict_rev).unwrap_err().code, ErrorCode::DuplicateConflict);
+    assert_eq!(w.export_checkpoint().get("decision_leases").unwrap(), &leases_snap);
+    assert_eq!(w.command_log().len(), log_before_conflict);
+
+    // 7. Checkpoint & restore preserve lease-command idempotency receipts and leases (GEN-04, ED-AT-30).
+    let cp = w.export_checkpoint();
+    let mut restored = World::restore(cfg.clone(), c.clone(), &cp).unwrap();
+    let mut branch = w.create_branch(BranchSource::Current, BranchPolicy::default()).unwrap();
+    for target in [&mut w, &mut restored, branch.world_mut()] {
+        assert_eq!(target.submit_command(&rev_part_1).unwrap(), rv1, "post-restore delayed revoke retry returns stored receipt");
+        assert_eq!(target.submit_command(&reg_part_1).unwrap(), r_p1, "post-restore delayed register retry returns stored receipt");
+        assert_eq!(target.submit_command(&conflict_reg).unwrap_err().code, ErrorCode::DuplicateConflict);
+        assert_eq!(target.submit_command(&conflict_rev).unwrap_err().code, ErrorCode::DuplicateConflict);
+        assert_eq!(
+            target.submit_command(&action_as("ok:post_cp_e2", "exec:1", "person:a", "example:hang", Some(2), Value::map([("target", s("target:2"))]))).unwrap().status,
+            Status::Queued,
+            "epoch 2 remains active after post-restore retries"
+        );
+        target.step().unwrap();
+        assert_eq!(target.command_status("ok:post_cp_e2").unwrap().status, Status::Completed);
+    }
+    assert_eq!((restored.state_hash(), restored.journal_hash()), (w.state_hash(), w.journal_hash()));
+
+    // 8. Whole-actor lease transfer keeps active partition intact; revoking partition then hands the operation to the NEW whole-actor holder (epoch 2).
+    let cp_pre_xfer = w.record_checkpoint();
+    let xfer_tick = w.tick();
+    assert_eq!(
+        w.submit_command(&at(action_as("op:ag1_late", "agency:1", "person:a", "example:proclaim", Some(1), Value::map([("target", s("target:2"))])), xfer_tick + 2)).unwrap().status,
+        Status::Queued
+    );
+    let moved = w.transfer_decision_authority("person:a", "agency:2").unwrap();
+    assert_eq!((moved.holder.as_str(), moved.epoch), ("agency:2", 2));
+    // Active partition person:a#example:hang (exec:1, epoch 2) still commits after whole-actor transfer.
+    assert_eq!(
+        w.submit_command(&at(action_as("op:part_after_whole_xfer", "exec:1", "person:a", "example:hang", Some(2), Value::map([("target", s("target:1"))])), xfer_tick + 2)).unwrap().status,
+        Status::Queued
+    );
+    // New whole-actor holder agency:2 commits unpartitioned op at epoch 2.
+    assert_eq!(
+        w.submit_command(&at(action_as("op:ag2_ok", "agency:2", "person:a", "example:proclaim", Some(2), Value::map([("target", s("target:2"))])), xfer_tick + 2)).unwrap().status,
+        Status::Queued
+    );
+    w.advance_to(xfer_tick + 2, None).unwrap();
+    assert_eq!((w.command_status("op:ag1_late").unwrap().status, w.command_status("op:ag1_late").unwrap().code), (Status::Failed, Some(ErrorCode::NotAuthorised)));
+    assert_eq!(w.command_status("op:part_after_whole_xfer").unwrap().status, Status::Completed);
+    assert_eq!(w.command_status("op:ag2_ok").unwrap().status, Status::Completed);
+
+    // Revoke the partition now: example:hang falls back to agency:2 (epoch 2), NOT agency:1 (epoch 1).
+    let rev_part_2 = rev_cmd("rev:part:2", "person:a", "exec:1", Some(&["example:hang"]));
+    assert_eq!(w.submit_command(&rev_part_2).unwrap().status, Status::Completed);
+    assert_eq!(
+        w.submit_command(&action_as("op:ag1_fallback_stale", "agency:1", "person:a", "example:hang", Some(1), Value::map([("target", s("target:2"))]))).unwrap().code,
+        Some(ErrorCode::NotAuthorised)
+    );
+    assert_eq!(
+        w.submit_command(&action_as("op:ag2_fallback_ok", "agency:2", "person:a", "example:hang", Some(2), Value::map([("target", s("target:2"))]))).unwrap().status,
+        Status::Queued
+    );
+    w.step().unwrap();
+    assert_eq!(w.command_status("op:ag2_fallback_ok").unwrap().status, Status::Completed);
+    w.check_invariants().unwrap();
+
+    // Full replay from genesis and replay_from pre-transfer checkpoint both match live hashes bit-for-bit.
+    let full_replay = World::replay(cfg.clone(), c.clone(), w.command_log(), w.tick()).unwrap();
+    assert_eq!((full_replay.state_hash(), full_replay.journal_hash()), (w.state_hash(), w.journal_hash()));
+    let suffix_replay = World::replay_from(cfg, c, &cp_pre_xfer, &w.command_log_after(xfer_tick), w.tick()).unwrap();
+    assert_eq!((suffix_replay.state_hash(), suffix_replay.journal_hash()), (w.state_hash(), w.journal_hash()));
+    let obs = nexus::Observer::unrestricted("t");
+    let q = Value::map([("kind", s("entity")), ("id", s("target:2"))]);
+    assert_eq!(w.query_at_frontier(w.tick(), &q, &obs).unwrap().state_hash, w.state_hash());
 }

@@ -217,8 +217,10 @@ fn a_decision_provider_registered_through_the_contract_stands_the_reference_modu
     assert_eq!(r.authority_revision.as_deref(), Some("epoch:1"));
     let again = Provider::submit(&mut w, &registration("reg:again", "person:1", "animus:1")).unwrap();
     assert_eq!(again.status, nexus::Status::Completed, "the same authority registers again with no change");
-    assert_eq!(Provider::submit(&mut w, &registration("reg:2", "person:1", "host:other")).unwrap_err().code, nexus::ErrorCode::DuplicateConflict, "one active authority per actor");
-    assert_eq!(Provider::submit(&mut w, &registration("reg:3", "person:nobody", "animus:1")).unwrap_err().code, nexus::ErrorCode::UnknownReference, "the scope is an individual of this world");
+    let r2 = Provider::submit(&mut w, &registration("reg:2", "person:1", "host:other")).unwrap();
+    assert_eq!((r2.status, r2.code), (nexus::Status::Rejected, Some(nexus::ErrorCode::DuplicateConflict)), "one active authority per actor");
+    let r3 = Provider::submit(&mut w, &registration("reg:3", "person:nobody", "animus:1")).unwrap();
+    assert_eq!((r3.status, r3.code), (nexus::Status::Rejected, Some(nexus::ErrorCode::UnknownReference)), "the scope is an individual of this world");
     w.set_decision_hook(Box::new(DecideFor { actors: vec!["person:1".into()], event: "example:host_decided".into() }));
     w.step().unwrap();
     let tick = w.tick();

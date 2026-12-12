@@ -309,7 +309,19 @@ pub const REFUSED_COMMAND: &str = "core:refused_command";
 /// Inputs made between two ticks, at the tick the world stood at: a checkpoint of that tick may have been taken
 /// before or after one, so a suffix keeps them and their replay is guarded.
 fn between_ticks(action_type: &str) -> bool {
-    matches!(action_type, RESOLVE_BOUNDARY | CANCEL_COMMAND | HOST_TRIGGER | SCHEDULE_WORK | RESERVATION_HELD | RESERVATION_DROPPED | DECISION_LEASE | REFUSED_COMMAND)
+    matches!(
+        action_type,
+        RESOLVE_BOUNDARY
+            | CANCEL_COMMAND
+            | HOST_TRIGGER
+            | SCHEDULE_WORK
+            | RESERVATION_HELD
+            | RESERVATION_DROPPED
+            | DECISION_LEASE
+            | REFUSED_COMMAND
+            | nexus::contract::REGISTER_DECISION_PROVIDER_ACTION
+            | nexus::contract::REVOKE_DECISION_PROVIDER_ACTION
+    )
 }
 
 /// Whether a log entry is in the suffix of a checkpoint at `tick`: what that checkpoint's state may not hold yet.
@@ -1208,13 +1220,14 @@ impl World {
         Ok((scope, provider, operations))
     }
 
-    /// `core:register_decision_provider {scope, provider, operations?}`: who holds decision or partitioned execution
-    /// authority over an actor, registered at the world through the contract (ED-A020; AUTH-005; NEXUS 7, 14).
-    /// Absent or null `operations` registers the whole actor; a non-empty list establishes disjoint operation
-    /// partitions (`scope#op`) all-or-nothing. Answered at once (`Completed`) with `"epoch:<n>"` in
-    /// `authority_revision` (when all granted/held operations share one epoch, including on idempotent calls) and
-    /// `details.epochs` for partitioned calls. Refuses another active holder with `DuplicateConflict`.
-    fn register_decision_provider_command(&mut self, intent: &Intent) -> Result<Receipt> {
+    fn is_decision_provider_command(action_type: &str) -> bool {
+        action_type == nexus::contract::REGISTER_DECISION_PROVIDER_ACTION
+            || action_type == nexus::contract::REVOKE_DECISION_PROVIDER_ACTION
+    }
+
+    /// Read-only pre-check for `core:register_decision_provider {scope, provider, operations?}`: shared by
+    /// `submit_command` and `Provider::validate`.
+    fn check_register_decision_provider(&self, intent: &Intent) -> Result<(String, String, Option<Vec<String>>)> {
         let (scope, provider, operations) = Self::parse_decision_provider_params(intent)?;
         if !self.cfg.profile.supports_society() {
             return Err(NexusError::new(ErrorCode::MissingCapability, format!("profile {} does not activate society command {}", self.cfg.profile.as_str(), intent.action_type)));
@@ -1225,25 +1238,16 @@ impl World {
         {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("{scope} is not an individual, institution or entity of this world")));
         }
-        match operations {
-            None => match self.decision_leases.current(&scope) {
-                Some(l) if l.active && l.holder == provider => {
-                    let mut r = Receipt::new(&intent.operation_id, Status::Completed);
-                    r.authority_revision = Some(format!("epoch:{}", l.epoch));
-                    Ok(r)
+        match &operations {
+            None => {
+                if let Some(l) = self.decision_leases.current(&scope) {
+                    if l.active && l.holder != provider {
+                        return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{scope} is decided by {} at epoch {}; a transfer is a boundary's work", l.holder, l.epoch)));
+                    }
                 }
-                Some(l) if l.active => Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{scope} is decided by {} at epoch {}; a transfer is a boundary's work", l.holder, l.epoch))),
-                _ => {
-                    let lease = self.decision_leases.grant(&scope, &provider)?;
-                    self.log_lease(&lease);
-                    let mut r = Receipt::new(&intent.operation_id, Status::Completed);
-                    r.authority_revision = Some(format!("epoch:{}", lease.epoch));
-                    Ok(r)
-                }
-            },
+            }
             Some(ops) => {
-                // All-or-nothing conflict pre-check before mutating any partition.
-                for op in &ops {
+                for op in ops {
                     if let Some(l) = self.decision_leases.current_scoped(&scope, op) {
                         if l.active && l.holder != provider {
                             return Err(NexusError::new(
@@ -1253,15 +1257,62 @@ impl World {
                         }
                     }
                 }
+            }
+        }
+        Ok((scope, provider, operations))
+    }
+
+    /// Read-only pre-check for `core:revoke_decision_provider {scope, provider, operations?}`: shared by
+    /// `submit_command` and `Provider::validate`.
+    fn check_revoke_decision_provider(&self, intent: &Intent) -> Result<(String, String, Option<Vec<String>>)> {
+        let (scope, provider, operations) = Self::parse_decision_provider_params(intent)?;
+        if !self.cfg.profile.supports_society() {
+            return Err(NexusError::new(ErrorCode::MissingCapability, format!("profile {} does not activate society command {}", self.cfg.profile.as_str(), intent.action_type)));
+        }
+        let check = |lease: Option<&nexus::Lease>, label: &str| -> Result<()> {
+            match lease {
+                None => Err(NexusError::new(ErrorCode::UnknownReference, format!("no lease for {label}"))),
+                Some(l) if !l.active => Err(NexusError::new(ErrorCode::InvalidTransition, format!("lease for {} is already revoked", l.scope))),
+                Some(l) if l.holder != provider => Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is held by {}, not {provider}", l.scope, l.holder))),
+                Some(_) => Ok(()),
+            }
+        };
+        match &operations {
+            None => check(self.decision_leases.current(&scope), &scope)?,
+            Some(ops) => {
+                for op in ops {
+                    let key = nexus::LeaseManager::scoped_key(&scope, op)?;
+                    check(self.decision_leases.current_scoped(&scope, op), &key)?;
+                }
+            }
+        }
+        Ok((scope, provider, operations))
+    }
+
+    /// `core:register_decision_provider {scope, provider, operations?}`: who holds decision or partitioned execution
+    /// authority over an actor, registered at the world through the contract (ED-A020; AUTH-005; NEXUS 7, 14).
+    /// Absent or null `operations` registers the whole actor; a non-empty list establishes disjoint operation
+    /// partitions (`scope#op`) all-or-nothing. Answered at once (`Completed`) with `"epoch:<n>"` in
+    /// `authority_revision` (when all granted/held operations share one epoch, including on idempotent calls) and
+    /// `details.epochs` for partitioned calls. Refuses another active holder with `DuplicateConflict`.
+    fn register_decision_provider_command(&mut self, intent: &Intent) -> Result<Receipt> {
+        let (scope, provider, operations) = self.check_register_decision_provider(intent)?;
+        match operations {
+            None => {
+                let epoch = match self.decision_leases.current(&scope) {
+                    Some(l) if l.active && l.holder == provider => l.epoch,
+                    _ => self.decision_leases.grant(&scope, &provider)?.epoch,
+                };
+                let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+                r.authority_revision = Some(format!("epoch:{epoch}"));
+                Ok(r)
+            }
+            Some(ops) => {
                 let mut epochs = BTreeMap::new();
                 for op in &ops {
                     let epoch = match self.decision_leases.current_scoped(&scope, op) {
                         Some(l) if l.active && l.holder == provider => l.epoch,
-                        _ => {
-                            let lease = self.decision_leases.grant_scoped(&scope, op, &provider)?;
-                            self.log_lease(&lease);
-                            lease.epoch
-                        }
+                        _ => self.decision_leases.grant_scoped(&scope, op, &provider)?.epoch,
                     };
                     epochs.insert(op.clone(), Value::Int(epoch as i64));
                 }
@@ -1281,34 +1332,16 @@ impl World {
     /// `core:revoke_decision_provider {scope, provider, operations?}`: revokes an active whole-actor or partitioned
     /// decision lease held by `provider` (ED-A020; NEXUS 7, 9, I-14). All-or-nothing pre-check: refuses another
     /// active holder (`NotAuthorised`), an already-revoked lease (`InvalidTransition`), or a missing lease
-    /// (`UnknownReference`). Logs each revoked lease so replay and historical reconstructions apply the revocation.
+    /// (`UnknownReference`).
     fn revoke_decision_provider_command(&mut self, intent: &Intent) -> Result<Receipt> {
-        let (scope, provider, operations) = Self::parse_decision_provider_params(intent)?;
-        if !self.cfg.profile.supports_society() {
-            return Err(NexusError::new(ErrorCode::MissingCapability, format!("profile {} does not activate society command {}", self.cfg.profile.as_str(), intent.action_type)));
-        }
-        let check = |lease: Option<&nexus::Lease>, label: &str| -> Result<()> {
-            match lease {
-                None => Err(NexusError::new(ErrorCode::UnknownReference, format!("no lease for {label}"))),
-                Some(l) if !l.active => Err(NexusError::new(ErrorCode::InvalidTransition, format!("lease for {} is already revoked", l.scope))),
-                Some(l) if l.holder != provider => Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is held by {}, not {provider}", l.scope, l.holder))),
-                Some(_) => Ok(()),
-            }
-        };
+        let (scope, _provider, operations) = self.check_revoke_decision_provider(intent)?;
         match operations {
             None => {
-                check(self.decision_leases.current(&scope), &scope)?;
-                let revoked = self.decision_leases.revoke(&scope)?;
-                self.log_lease(&revoked);
+                self.decision_leases.revoke(&scope)?;
             }
             Some(ops) => {
                 for op in &ops {
-                    let key = nexus::LeaseManager::scoped_key(&scope, op)?;
-                    check(self.decision_leases.current_scoped(&scope, op), &key)?;
-                }
-                for op in &ops {
-                    let revoked = self.decision_leases.revoke_scoped(&scope, op)?;
-                    self.log_lease(&revoked);
+                    self.decision_leases.revoke_scoped(&scope, op)?;
                 }
             }
         }
@@ -1535,24 +1568,32 @@ impl World {
         if intent.operation_id.is_empty() {
             return Err(bad("operation_id must not be empty"));
         }
-        // Who decides for an actor (or an explicit operation partition, ED-A020) is registered and revoked at the
-        // world itself, not in the state the commands change.
-        if intent.action_type == nexus::contract::REGISTER_DECISION_PROVIDER_ACTION {
-            return self.register_decision_provider_command(intent);
-        }
-        if intent.action_type == nexus::contract::REVOKE_DECISION_PROVIDER_ACTION {
-            return self.revoke_decision_provider_command(intent);
-        }
-        match self.admit(intent) {
-            Ok(tick) => {
-                let r = Receipt::new(&intent.operation_id, Status::Queued);
+        // All commands, including synchronous decision-provider lease commands (ED-A020; EDICT 21.1; NEXUS 9),
+        // go through admit (authorised_issuers, schema_version, profile, lease_fence, schema, revision) and record
+        // their idempotency receipt under operation_id (AT-04, AT-05, ED-A023).
+        let outcome = if Self::is_decision_provider_command(&intent.action_type) {
+            self.admit(intent).and_then(|tick| {
+                let r = if intent.action_type == nexus::contract::REGISTER_DECISION_PROVIDER_ACTION {
+                    self.register_decision_provider_command(intent)?
+                } else {
+                    self.revoke_decision_provider_command(intent)?
+                };
+                Ok((tick, r, true))
+            })
+        } else {
+            self.admit(intent).map(|tick| (tick, Receipt::new(&intent.operation_id, Status::Queued), false))
+        };
+        match outcome {
+            Ok((tick, r, synchronous)) => {
                 let mut logged = intent.clone();
                 logged.effective_tick = Some(tick);
                 self.log.push(logged.clone());
                 self.log_accepted.push(self.state.tick);
-                let seq = self.state.next_sched;
-                self.state.next_sched += 1;
-                self.state.scheduled.insert((tick, seq), logged);
+                if !synchronous {
+                    let seq = self.state.next_sched;
+                    self.state.next_sched += 1;
+                    self.state.scheduled.insert((tick, seq), logged);
+                }
                 self.state.receipts.insert(intent.operation_id.clone(), state::StoredReceipt { payload_hash: hash, receipt: r.clone() });
                 Ok(r)
             }
@@ -1590,10 +1631,22 @@ impl World {
             Op::parse(&intent.action_type, &intent.parameters)?;
         }
         self.causes_of(&intent.parameters)?;
-        let tick = intent.effective_tick.unwrap_or(self.state.tick + 1);
-        if tick <= self.state.tick {
-            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("effective tick {tick} has passed (world at {})", self.state.tick)));
-        }
+        let tick = if Self::is_decision_provider_command(&intent.action_type) {
+            let t = intent.effective_tick.unwrap_or(self.state.tick);
+            if t != self.state.tick {
+                return Err(NexusError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("{} applies at tick {}, not {t}", intent.action_type, self.state.tick),
+                ));
+            }
+            t
+        } else {
+            let t = intent.effective_tick.unwrap_or(self.state.tick + 1);
+            if t <= self.state.tick {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("effective tick {t} has passed (world at {})", self.state.tick)));
+            }
+            t
+        };
         // The revision this world is expected at, by its instance id (NEXUS 9); another authority's is not ours to check.
         if let Some(r) = intent.expected_revisions.get(&self.instance_id()) {
             if r != &self.revision() {
@@ -3737,6 +3790,17 @@ impl World {
                 self.advance_to(tick, None)?;
                 if self.state.records.contains_key("reservations") {
                     self.state.collection_mut("reservations").remove(&text("reservation_id"));
+                }
+                return Ok(());
+            }
+            nexus::contract::REGISTER_DECISION_PROVIDER_ACTION | nexus::contract::REVOKE_DECISION_PROVIDER_ACTION => {
+                self.advance_to(tick, None)?;
+                if self.state.receipts.contains_key(&i.operation_id) {
+                    return Ok(());
+                }
+                let r = self.submit_command(i).map_err(|e| NexusError::new(e.code, format!("replayed command {} rejected: {}", i.operation_id, e.message)))?;
+                if r.status == Status::Rejected {
+                    return Err(NexusError::new(ErrorCode::Internal, format!("replayed command {} rejected: {}", i.operation_id, r.message)));
                 }
                 return Ok(());
             }
