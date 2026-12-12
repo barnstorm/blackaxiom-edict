@@ -2467,14 +2467,18 @@ impl World {
     ///
     /// Returns the totals after the commitment, or what it would break.
     fn ledger_check(&self, pend: &[ops::Pending]) -> std::result::Result<Vec<(String, (i64, i64))>, String> {
+        Self::ledger_check_in(&self.content, &self.state, pend)
+    }
+
+    fn ledger_check_in(content: &Content, state: &State, pend: &[ops::Pending]) -> std::result::Result<Vec<(String, (i64, i64))>, String> {
         let mut out = Vec::new();
-        for (res, def) in &self.content.resource_defs {
+        for (res, def) in &content.resource_defs {
             if !def.conserved && def.conserved_total.is_none() {
                 continue;
             }
-            let (before, expired_before) = self.state.ledger_totals.get(res).copied().unwrap_or((0, 0));
+            let (before, expired_before) = state.ledger_totals.get(res).copied().unwrap_or((0, 0));
             let mut after: i64 = 0;
-            for a in self.state.accounts.values() {
+            for a in state.accounts.values() {
                 after = after.checked_add(a.balance(res)).ok_or_else(|| format!("conservation total overflow for {res}"))?;
             }
             let (mut produced, mut consumed, mut expired) = (0i64, 0i64, 0i64);
@@ -2819,8 +2823,12 @@ impl World {
     /// expressions read. A `core:emit` action with no `event_type` emits one named after the action, and with no
     /// `payload` carries the intent's parameters and actor, so content rules can react to it.
     fn content_action_ops(&mut self, act: &crate::ActionDef, ai: &AutonomousIntent) -> Result<Vec<Op>> {
-        let caps: Vec<String> = self
-            .state
+        let instance_id = self.instance_id();
+        Self::content_action_ops_in(&mut self.state, &instance_id, act, ai)
+    }
+
+    fn content_action_ops_in(state: &mut State, instance_id: &str, act: &crate::ActionDef, ai: &AutonomousIntent) -> Result<Vec<Op>> {
+        let caps: Vec<String> = state
             .rec("individuals", &ai.actor_id)
             .and_then(|r| r.get("capabilities"))
             .and_then(Value::as_list)
@@ -2829,20 +2837,23 @@ impl World {
         if let Some(missing) = act.required_capabilities.iter().find(|c| !caps.contains(c)) {
             return Err(NexusError::new(ErrorCode::MissingCapability, format!("{} lacks {missing} for {}", ai.actor_id, act.id)));
         }
-        domain::refuse_params_if_held(&self.state, &act.id, &ai.parameters)?;
-        domain::require_offer_slot(&self.state, &act.id, &ai.actor_id)?;
-        self.refuse_if_restricted(&act.id, Some(&ai.actor_id))?;
+        domain::refuse_params_if_held(state, &act.id, &ai.parameters)?;
+        domain::require_offer_slot(state, &act.id, &ai.actor_id)?;
+        let rules = crate::general::active_rules(state);
+        if !rules.is_empty() {
+            crate::ext::evaluate_cost_and_restrictions(state, &act.id, Some(&ai.actor_id), 0, &rules)?;
+        }
         let mut fields = ai.parameters.as_map().cloned().unwrap_or_default();
         fields.insert("actor_id".into(), ai.actor_id.as_str().into());
         // The fields the action's expressions read are those the decision procedure read when it chose the action
         // (`collect_declarative_intents`: `actor_id` and `tick`), with the intent's parameters.
         let mut read = fields.clone();
-        read.entry("tick".into()).or_insert_with(|| self.state.tick.into());
+        read.entry("tick".into()).or_insert_with(|| state.tick.into());
         let ctx = Event {
             event_id: format!("intent:{}", ai.intent_id),
-            source: self.instance_id(),
+            source: instance_id.to_string(),
             sequence: 0,
-            tick: self.state.tick,
+            tick: state.tick,
             event_type: act.id.clone(),
             actor_id: Some(ai.actor_id.clone()),
             subject_ids: vec![ai.actor_id.clone()],
@@ -2853,7 +2864,7 @@ impl World {
             schema_version: 1,
         };
         if let Some(pre) = &act.precondition {
-            match pre.eval(&mut self.state, Some(&ctx))? {
+            match pre.eval(state, Some(&ctx))? {
                 Value::Bool(true) => {}
                 other => {
                     return Err(NexusError::new(
@@ -2866,7 +2877,7 @@ impl World {
         let mut params = fields.clone();
         params.remove("actor_id");
         for (k, e) in &act.parameters {
-            params.insert(k.clone(), e.eval(&mut self.state, Some(&ctx))?);
+            params.insert(k.clone(), e.eval(state, Some(&ctx))?);
         }
         if act.command == crate::ops::EMIT {
             params.entry("event_type".into()).or_insert_with(|| act.id.as_str().into());
@@ -2874,7 +2885,7 @@ impl World {
         }
         let mut ops = vec![Op::parse(&act.command, &Value::Map(params))?];
         for e in &act.effects {
-            ops.push(e.instantiate(&mut self.state, &ctx)?);
+            ops.push(e.instantiate(state, &ctx)?);
         }
         Ok(ops)
     }
@@ -4496,9 +4507,48 @@ impl Provider for World {
 
     fn validate(&self, intent: &Intent) -> Result<ValidationResult> {
         let check = self.admit(intent).and_then(|_| {
-            let op = Op::parse(&intent.action_type, &intent.parameters)?;
+            if intent.action_type == nexus::contract::REGISTER_DECISION_PROVIDER_ACTION {
+                return self.check_register_decision_provider(intent).map(|_| ());
+            }
+            if intent.action_type == nexus::contract::REVOKE_DECISION_PROVIDER_ACTION {
+                return self.check_revoke_decision_provider(intent).map(|_| ());
+            }
+            if let Some(actor) = &intent.actor_ref {
+                if domain::explicitly_denied(&self.state, actor, &intent.action_type) {
+                    return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} is denied {}", intent.action_type)));
+                }
+                if intent.parameters.get("require_authority").and_then(Value::as_bool) == Some(true)
+                    && !domain::authorised(&self.state, actor, &intent.action_type)
+                {
+                    return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} lacks authority for {}", intent.action_type)));
+                }
+            }
             let mut scratch = self.state.clone();
-            ops::apply_in(&mut scratch, &self.content, &op, domain::REASON_COMMAND).map(|_| ())
+            let ops = if let Some(act) = self.content.actions.iter().find(|a| a.id == intent.action_type) {
+                let mut act = act.clone();
+                act.required_capabilities.clear();
+                let ai = AutonomousIntent {
+                    intent_id: intent.operation_id.clone(),
+                    actor_id: intent.actor_ref.clone().unwrap_or_else(|| intent.issuer_id.clone()),
+                    action_id: act.id.clone(),
+                    parameters: intent.parameters.clone(),
+                    priority: 0,
+                    due_tick: scratch.tick,
+                };
+                Self::content_action_ops_in(&mut scratch, &self.instance_id(), &act, &ai)?
+            } else {
+                self.refuse_if_restricted(&intent.action_type, intent.actor_ref.as_deref())?;
+                vec![Op::parse(&intent.action_type, &intent.parameters)?]
+            };
+            let mut pend = Vec::new();
+            for op in &ops {
+                pend.extend(ops::apply_in(&mut scratch, &self.content, op, domain::REASON_COMMAND)?);
+            }
+            if !self.content.invariants.is_empty() {
+                crate::general::check_content_invariants(&mut scratch, &self.content)?;
+            }
+            Self::ledger_check_in(&self.content, &scratch, &pend).map_err(|m| NexusError::new(ErrorCode::InvalidTransition, m))?;
+            Ok(())
         });
         Ok(match check {
             Ok(()) => ValidationResult::ok(),
