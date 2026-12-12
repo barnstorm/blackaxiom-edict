@@ -904,8 +904,8 @@ impl World {
             }
         }
         if let (Some(epoch), Some(actor)) = (r.execution_epoch, r.actor_ref.as_deref()) {
-            if self.decision_leases.current(actor).is_some() {
-                self.decision_leases.validate(actor, &r.issuer_id, epoch)?;
+            if let Some(lease) = self.decision_leases.effective(actor, &r.action_type) {
+                self.decision_leases.validate(&lease.scope, &r.issuer_id, epoch)?;
             }
         }
         Op::parse(&r.action_type, &r.parameters)?;
@@ -1058,6 +1058,14 @@ impl World {
         Ok(lease)
     }
 
+    /// Registers a decision or execution provider for the disjoint operation partition `(scope, operation)` (E9,
+    /// ED-A020; NEXUS 7, 9). Coexists with a whole-actor lease on `scope` and with other partitions of `scope`.
+    pub fn register_decision_provider_scoped(&mut self, scope: &str, operation: &str, provider_id: &str) -> Result<nexus::Lease> {
+        let lease = self.decision_leases.grant_scoped(scope, operation, provider_id)?;
+        self.log_lease(&lease);
+        Ok(lease)
+    }
+
     /// Transfers decision authority at a safe boundary, revoking old epoch and granting a higher epoch (ED-AT-24).
     pub fn transfer_decision_authority(&mut self, scope: &str, new_provider_id: &str) -> Result<nexus::Lease> {
         let lease = self.decision_leases.transfer(scope, new_provider_id)?;
@@ -1065,7 +1073,30 @@ impl World {
         Ok(lease)
     }
 
-    /// Records a lease the world granted as an accepted input ([`DECISION_LEASE`]).
+    /// Transfers authority for the disjoint operation partition `(scope, operation)` at a safe boundary, revoking the
+    /// old epoch and granting a strictly higher epoch (ED-A020, ED-AT-24, I-14).
+    pub fn transfer_decision_authority_scoped(&mut self, scope: &str, operation: &str, new_provider_id: &str) -> Result<nexus::Lease> {
+        let lease = self.decision_leases.transfer_scoped(scope, operation, new_provider_id)?;
+        self.log_lease(&lease);
+        Ok(lease)
+    }
+
+    /// Revokes the active whole-actor decision lease for `scope` (I-14).
+    pub fn revoke_decision_provider(&mut self, scope: &str) -> Result<nexus::Lease> {
+        let lease = self.decision_leases.revoke(scope)?;
+        self.log_lease(&lease);
+        Ok(lease)
+    }
+
+    /// Revokes the active partitioned lease for `(scope, operation)` (ED-A020, I-14). Once revoked, stale epochs
+    /// cannot commit and the operation returns to the actor's active whole-actor authority if one stands.
+    pub fn revoke_decision_provider_scoped(&mut self, scope: &str, operation: &str) -> Result<nexus::Lease> {
+        let lease = self.decision_leases.revoke_scoped(scope, operation)?;
+        self.log_lease(&lease);
+        Ok(lease)
+    }
+
+    /// Records a lease the world granted, transferred or revoked as an accepted input ([`DECISION_LEASE`]).
     fn log_lease(&mut self, lease: &nexus::Lease) {
         let tick = self.state.tick;
         let v = Value::map([
@@ -1077,59 +1108,191 @@ impl World {
         self.log_input(DECISION_LEASE, Value::map([("lease", v)]), tick, tick);
     }
 
-    /// The command fence of a leased actor (NEXUS 9: "Validate an execution epoch at the actual commit boundary, not
-    /// only at dispatch"; AUTH-005; ED-A020): a command that names an actor whose decision lease is active must come
-    /// from the holder, and a command that carries an execution epoch must carry the holder's current one. Checked
-    /// when a command is admitted and again when it commits, so an epoch a transfer revoked in between commits
-    /// nothing. An actor nobody holds a lease for is not fenced.
+    /// The command fence of a leased actor or operation partition (NEXUS 9: "Validate an execution epoch at the actual
+    /// commit boundary, not only at dispatch"; AUTH-005; ED-A020; I-14): looks up the effective lease for
+    /// `(actor, action_type)` (an active operation partition first, an active whole-actor lease second, then any
+    /// revoked partition or whole-actor lease so stale epochs stay fenced). Checked when a command is admitted and
+    /// again when it commits, so an epoch a transfer or revocation ended in between commits nothing.
     fn lease_fence(&self, intent: &Intent) -> Result<()> {
         let Some(actor) = intent.actor_ref.as_deref() else { return Ok(()) };
-        let Some(lease) = self.decision_leases.current(actor) else { return Ok(()) };
+        let Some(lease) = self.decision_leases.effective(actor, &intent.action_type) else { return Ok(()) };
         match intent.execution_epoch {
-            Some(epoch) => self.decision_leases.validate(actor, &intent.issuer_id, epoch),
+            Some(epoch) => self.decision_leases.validate(&lease.scope, &intent.issuer_id, epoch),
             None if lease.active && lease.holder != intent.issuer_id => Err(NexusError::new(
                 ErrorCode::NotAuthorised,
-                format!("{actor} is decided by {} at epoch {}; a command for it from {} carries no execution epoch", lease.holder, lease.epoch, intent.issuer_id),
+                format!("{} is decided by {} at epoch {}; a command for it from {} carries no execution epoch", lease.scope, lease.holder, lease.epoch, intent.issuer_id),
             )),
             None => Ok(()),
         }
+    }
+
+    /// Whether the reference decision module stands down for `actor` as a whole: another authority holds the
+    /// whole-actor lease and no active operation partition is explicitly assigned to the reference module.
+    fn reference_stands_down_for_actor(&self, actor: &str) -> bool {
+        self.decision_leases.current(actor).is_some_and(|l| l.active && l.holder != REFERENCE_DECISION_MODULE)
+            && !self.decision_leases.partitions_of(actor).any(|l| l.active && l.holder == REFERENCE_DECISION_MODULE)
+    }
+
+    /// Whether another active authority holds the effective lease for `(actor, action_id)` (ED-A020): the reference
+    /// decision module stands down for the whole actor when another holds its whole scope, and for a scoped lease
+    /// only for the operations in that scope.
+    fn reference_stands_down_for(&self, actor: &str, action_id: &str) -> bool {
+        self.decision_leases.effective(actor, action_id).is_some_and(|l| l.active && l.holder != REFERENCE_DECISION_MODULE)
     }
 
     pub fn validate_decision_epoch(&self, scope: &str, provider_id: &str, epoch: u64) -> Result<()> {
         self.decision_leases.validate(scope, provider_id, epoch)
     }
 
+    pub fn validate_decision_epoch_scoped(&self, scope: &str, operation: &str, provider_id: &str, epoch: u64) -> Result<()> {
+        self.decision_leases.validate_scoped(scope, operation, provider_id, epoch)
+    }
+
     pub fn set_decision_hook(&mut self, hook: Box<dyn DecisionHook>) {
         self.decision_hook = Some(hook);
     }
 
-    /// `core:register_decision_provider {scope, provider}`: who decides for an actor, registered at the world through
-    /// the contract (ED-A020; AUTH-005). The reference decision module stands down for `scope` from here on, whoever
-    /// of the registered authorities decides for it. Answered at once: it changes no state a tick commits, so it is not
-    /// queued and leaves no event. The same authority registering again changes nothing; another is refused (one active
-    /// authority per actor: a transfer is a boundary's work).
-    fn register_decision_provider_command(&mut self, intent: &Intent) -> Result<Receipt> {
+    /// Parses `{scope, provider, operations?}` for `core:register_decision_provider` and
+    /// `core:revoke_decision_provider`. Absent or null `operations` means the whole actor; otherwise a non-empty list
+    /// of non-empty operation names accepted by [`nexus::LeaseManager::scoped_key`], deduplicated in order.
+    fn parse_decision_provider_params(intent: &Intent) -> Result<(String, String, Option<Vec<String>>)> {
         let text = |k: &str| intent.parameters.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
         let (Some(scope), Some(provider)) = (text("scope"), text("provider")) else {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "a decision provider registration names a scope and a provider"));
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a decision provider command names a scope and a provider"));
         };
+        if scope.contains(nexus::provider::LEASE_SCOPE_SEP) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("decision provider scope must not contain '{}'", nexus::provider::LEASE_SCOPE_SEP),
+            ));
+        }
+        let operations = match intent.parameters.get("operations") {
+            None | Some(Value::Null) => None,
+            Some(Value::List(list)) if !list.is_empty() => {
+                let mut seen = BTreeSet::new();
+                let mut ops = Vec::with_capacity(list.len());
+                for entry in list {
+                    let op = entry
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "operations must be a non-empty list of operation names"))?;
+                    nexus::LeaseManager::scoped_key(&scope, op)?;
+                    if seen.insert(op.to_string()) {
+                        ops.push(op.to_string());
+                    }
+                }
+                Some(ops)
+            }
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "operations must be a non-empty list of operation names")),
+        };
+        Ok((scope, provider, operations))
+    }
+
+    /// `core:register_decision_provider {scope, provider, operations?}`: who holds decision or partitioned execution
+    /// authority over an actor, registered at the world through the contract (ED-A020; AUTH-005; NEXUS 7, 14).
+    /// Absent or null `operations` registers the whole actor; a non-empty list establishes disjoint operation
+    /// partitions (`scope#op`) all-or-nothing. Answered at once (`Completed`) with `"epoch:<n>"` in
+    /// `authority_revision` (when all granted/held operations share one epoch, including on idempotent calls) and
+    /// `details.epochs` for partitioned calls. Refuses another active holder with `DuplicateConflict`.
+    fn register_decision_provider_command(&mut self, intent: &Intent) -> Result<Receipt> {
+        let (scope, provider, operations) = Self::parse_decision_provider_params(intent)?;
         if !self.cfg.profile.supports_society() {
             return Err(NexusError::new(ErrorCode::MissingCapability, format!("profile {} does not activate society command {}", self.cfg.profile.as_str(), intent.action_type)));
         }
-        if self.state.rec("individuals", &scope).is_none() && !self.state.entities.contains_key(&scope) {
-            return Err(NexusError::new(ErrorCode::UnknownReference, format!("{scope} is not an individual of this world")));
+        if self.state.rec("individuals", &scope).is_none()
+            && self.state.rec("institutions", &scope).is_none()
+            && !self.state.entities.contains_key(&scope)
+        {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("{scope} is not an individual, institution or entity of this world")));
         }
-        match self.decision_leases.current(&scope) {
-            Some(l) if l.active && l.holder == provider => Ok(Receipt::new(&intent.operation_id, Status::Completed)),
-            Some(l) if l.active => Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{scope} is decided by {} at epoch {}; a transfer is a boundary's work", l.holder, l.epoch))),
-            _ => {
-                let lease = self.decision_leases.grant(&scope, &provider)?;
-                self.log_lease(&lease);
+        match operations {
+            None => match self.decision_leases.current(&scope) {
+                Some(l) if l.active && l.holder == provider => {
+                    let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+                    r.authority_revision = Some(format!("epoch:{}", l.epoch));
+                    Ok(r)
+                }
+                Some(l) if l.active => Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{scope} is decided by {} at epoch {}; a transfer is a boundary's work", l.holder, l.epoch))),
+                _ => {
+                    let lease = self.decision_leases.grant(&scope, &provider)?;
+                    self.log_lease(&lease);
+                    let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+                    r.authority_revision = Some(format!("epoch:{}", lease.epoch));
+                    Ok(r)
+                }
+            },
+            Some(ops) => {
+                // All-or-nothing conflict pre-check before mutating any partition.
+                for op in &ops {
+                    if let Some(l) = self.decision_leases.current_scoped(&scope, op) {
+                        if l.active && l.holder != provider {
+                            return Err(NexusError::new(
+                                ErrorCode::DuplicateConflict,
+                                format!("{} is decided by {} at epoch {}; a transfer is a boundary's work", l.scope, l.holder, l.epoch),
+                            ));
+                        }
+                    }
+                }
+                let mut epochs = BTreeMap::new();
+                for op in &ops {
+                    let epoch = match self.decision_leases.current_scoped(&scope, op) {
+                        Some(l) if l.active && l.holder == provider => l.epoch,
+                        _ => {
+                            let lease = self.decision_leases.grant_scoped(&scope, op, &provider)?;
+                            self.log_lease(&lease);
+                            lease.epoch
+                        }
+                    };
+                    epochs.insert(op.clone(), Value::Int(epoch as i64));
+                }
                 let mut r = Receipt::new(&intent.operation_id, Status::Completed);
-                r.authority_revision = Some(format!("epoch:{}", lease.epoch));
+                let mut distinct = epochs.values().filter_map(Value::as_int);
+                if let Some(first) = distinct.next() {
+                    if distinct.all(|e| e == first) {
+                        r.authority_revision = Some(format!("epoch:{first}"));
+                    }
+                }
+                r.details = Value::map([("epochs", Value::Map(epochs))]);
                 Ok(r)
             }
         }
+    }
+
+    /// `core:revoke_decision_provider {scope, provider, operations?}`: revokes an active whole-actor or partitioned
+    /// decision lease held by `provider` (ED-A020; NEXUS 7, 9, I-14). All-or-nothing pre-check: refuses another
+    /// active holder (`NotAuthorised`), an already-revoked lease (`InvalidTransition`), or a missing lease
+    /// (`UnknownReference`). Logs each revoked lease so replay and historical reconstructions apply the revocation.
+    fn revoke_decision_provider_command(&mut self, intent: &Intent) -> Result<Receipt> {
+        let (scope, provider, operations) = Self::parse_decision_provider_params(intent)?;
+        if !self.cfg.profile.supports_society() {
+            return Err(NexusError::new(ErrorCode::MissingCapability, format!("profile {} does not activate society command {}", self.cfg.profile.as_str(), intent.action_type)));
+        }
+        let check = |lease: Option<&nexus::Lease>, label: &str| -> Result<()> {
+            match lease {
+                None => Err(NexusError::new(ErrorCode::UnknownReference, format!("no lease for {label}"))),
+                Some(l) if !l.active => Err(NexusError::new(ErrorCode::InvalidTransition, format!("lease for {} is already revoked", l.scope))),
+                Some(l) if l.holder != provider => Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is held by {}, not {provider}", l.scope, l.holder))),
+                Some(_) => Ok(()),
+            }
+        };
+        match operations {
+            None => {
+                check(self.decision_leases.current(&scope), &scope)?;
+                let revoked = self.decision_leases.revoke(&scope)?;
+                self.log_lease(&revoked);
+            }
+            Some(ops) => {
+                for op in &ops {
+                    let key = nexus::LeaseManager::scoped_key(&scope, op)?;
+                    check(self.decision_leases.current_scoped(&scope, op), &key)?;
+                }
+                for op in &ops {
+                    let revoked = self.decision_leases.revoke_scoped(&scope, op)?;
+                    self.log_lease(&revoked);
+                }
+            }
+        }
+        Ok(Receipt::new(&intent.operation_id, Status::Completed))
     }
 
     /// Sets what the decision module may see at phase 6: an observer scoped to the authority registered for it.
@@ -1352,9 +1515,13 @@ impl World {
         if intent.operation_id.is_empty() {
             return Err(bad("operation_id must not be empty"));
         }
-        // Who decides for an actor is registered at the world itself, not in the state the commands change.
-        if intent.action_type == "core:register_decision_provider" {
+        // Who decides for an actor (or an explicit operation partition, ED-A020) is registered and revoked at the
+        // world itself, not in the state the commands change.
+        if intent.action_type == nexus::contract::REGISTER_DECISION_PROVIDER_ACTION {
             return self.register_decision_provider_command(intent);
+        }
+        if intent.action_type == nexus::contract::REVOKE_DECISION_PROVIDER_ACTION {
+            return self.revoke_decision_provider_command(intent);
         }
         match self.admit(intent) {
             Ok(tick) => {
@@ -1716,10 +1883,8 @@ impl World {
             if self.state.rec("individuals", ind).and_then(|r| r.get("status")).and_then(Value::as_str) != Some("active") {
                 continue;
             }
-            if let Some(lease) = self.decision_leases.current(ind) {
-                if lease.active && lease.holder != REFERENCE_DECISION_MODULE {
-                    continue;
-                }
+            if self.reference_stands_down_for_actor(ind) {
+                continue;
             }
             let caps: Vec<String> = self
                 .state
@@ -1743,6 +1908,9 @@ impl World {
                 schema_version: 1,
             };
             for act in self.content.actions.iter().take(self.cfg.max_candidates_per_decision) {
+                if self.reference_stands_down_for(ind, &act.id) {
+                    continue;
+                }
                 if !act.required_capabilities.iter().all(|rc| caps.contains(rc)) || act.score() < self.cfg.min_decision_score {
                     continue;
                 }
@@ -2655,12 +2823,11 @@ impl World {
         }
         let mut intents = Vec::new();
         for actor in actors_with_goals {
-            // ED-A020 (addendum 01): when another decision authority holds the actor's scope, the reference module
-            // stands down for that actor only; the registered authority decides through the hook.
-            if let Some(lease) = self.decision_leases.current(&actor) {
-                if lease.active && lease.holder != REFERENCE_DECISION_MODULE {
-                    continue;
-                }
+            // ED-A020 (addendum 01): when another decision authority holds the actor's whole scope, the reference
+            // module stands down for that actor; for a scoped lease it stands down only for the operations in that
+            // scope (checked per candidate below).
+            if self.reference_stands_down_for_actor(&actor) {
+                continue;
             }
             let caps: Vec<String> = self
                 .state
@@ -2686,6 +2853,9 @@ impl World {
             let mut best: Option<(i64, String, Value)> = None;
             let actions = self.content.actions.clone();
             for act in actions.iter().take(self.cfg.max_candidates_per_decision) {
+                if self.reference_stands_down_for(&actor, &act.id) {
+                    continue;
+                }
                 if !act.required_capabilities.iter().all(|rc| caps.contains(rc)) {
                     continue;
                 }
@@ -3525,14 +3695,17 @@ impl World {
                 let l = param("lease");
                 let scope = l.get("scope").and_then(Value::as_str).ok_or_else(|| bad("recorded lease has no scope"))?.to_string();
                 let epoch = l.get("epoch").and_then(Value::as_int).unwrap_or(0) as u64;
-                if self.decision_leases.current(&scope).is_some_and(|c| c.epoch >= epoch) {
+                let active = l.get("active").and_then(Value::as_bool).unwrap_or(true);
+                // Skip only when the world already holds a strictly newer epoch, or the same epoch already at or
+                // past this state: an active=false revocation at the same epoch MUST still be applied (I-14).
+                if self.decision_leases.current(&scope).is_some_and(|c| c.epoch > epoch || (c.epoch == epoch && (!c.active || active))) {
                     return Ok(());
                 }
                 let lease = nexus::Lease {
                     scope: scope.clone(),
                     holder: l.get("holder").and_then(Value::as_str).unwrap_or("").to_string(),
                     epoch,
-                    active: l.get("active").and_then(Value::as_bool).unwrap_or(true),
+                    active,
                 };
                 let mut leases: Vec<nexus::Lease> = self.decision_leases.iter().filter(|x| x.scope != scope).cloned().collect();
                 leases.push(lease.clone());

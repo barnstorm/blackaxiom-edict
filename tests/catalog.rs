@@ -83,6 +83,8 @@ fn the_parameters_that_hold_shared_names_are_known() {
         ("core:create_external_task", "reservations", Some((Resource, ListField("resource")))),
         ("core:place_hold", "refuses", Some((Action, List))),
         ("core:offer_work", "action", Some((Action, One))),
+        ("core:register_decision_provider", "operations", Some((Action, List))),
+        ("core:revoke_decision_provider", "operations", Some((Action, List))),
         // Identifiers of single records, numbers and free text name no shared symbol.
         ("core:create_entity", "id", None),
         ("core:transfer", "from", None),

@@ -273,7 +273,7 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
         "core:define_dimension" => &["name"],
         "core:set_dimension" => &["from", "to", "dimension"],
         "core:set_goal" => &["individual", "name"],
-        "core:register_decision_provider" => &["scope", "provider"],
+        "core:register_decision_provider" | "core:revoke_decision_provider" => &["scope", "provider"],
         "core:create_external_task" => &["kind"],
         "core:accept_external_task" | "core:cancel_external_task" => &["task"],
         "core:resolve_external_task" => &["task", "idempotency_key"],
@@ -307,6 +307,22 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
             // Only the two statuses an authority writes: completed and expired are the world's own verdicts (spec 14.1).
             if !matches!(s_opt(p, "status")?.as_deref(), None | Some("active") | Some("cancelled")) {
                 return Err(bad("status must be active or cancelled"));
+            }
+        }
+        "core:register_decision_provider" | "core:revoke_decision_provider" => {
+            let scope = s_of(p, "scope")?;
+            if scope.contains(nexus::provider::LEASE_SCOPE_SEP) {
+                return Err(bad(&format!("scope must not contain '{}'", nexus::provider::LEASE_SCOPE_SEP)));
+            }
+            match p.get("operations") {
+                None | Some(Value::Null) => {}
+                Some(Value::List(list)) if !list.is_empty() => {
+                    for entry in list {
+                        let op = entry.as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad("operations must be a non-empty list of operation names"))?;
+                        nexus::LeaseManager::scoped_key(&scope, op)?;
+                    }
+                }
+                Some(_) => return Err(bad("operations must be a non-empty list of operation names")),
             }
         }
         "core:define_fact" => {

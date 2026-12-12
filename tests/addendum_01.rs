@@ -434,3 +434,380 @@ fn ed_at30_a_restored_checkpoint_keeps_the_decision_leases_their_fence_and_the_s
     let mut legacy = World::restore(w.config().clone(), w.content().clone(), &Value::Map(old)).unwrap();
     assert_eq!(legacy.submit_command(&for_forager("op:free", "host", None, 1)).unwrap().status, Status::Queued);
 }
+
+fn reg_cmd(id: &str, scope: &str, provider: &str, operations: Option<&[&str]>) -> Intent {
+    let mut m = BTreeMap::new();
+    m.insert("scope".into(), s(scope));
+    m.insert("provider".into(), s(provider));
+    if let Some(ops) = operations {
+        m.insert("operations".into(), Value::List(ops.iter().map(|o| s(o)).collect()));
+    }
+    cmd(id, nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, Value::Map(m))
+}
+
+fn rev_cmd(id: &str, scope: &str, provider: &str, operations: Option<&[&str]>) -> Intent {
+    let mut m = BTreeMap::new();
+    m.insert("scope".into(), s(scope));
+    m.insert("provider".into(), s(provider));
+    if let Some(ops) = operations {
+        m.insert("operations".into(), Value::List(ops.iter().map(|o| s(o)).collect()));
+    }
+    cmd(id, nexus::contract::REVOKE_DECISION_PROVIDER_ACTION, Value::Map(m))
+}
+
+fn action_as(id: &str, issuer: &str, actor: &str, action: &str, epoch: Option<u64>, params: Value) -> Intent {
+    Intent {
+        operation_id: id.into(),
+        issuer_id: issuer.into(),
+        actor_ref: Some(actor.into()),
+        action_type: action.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: epoch,
+        parameters: params,
+    }
+}
+
+/// BA-CAR-001 OM-04.T1, SYS-05, NX-01.T2; EDICT Addendum 01 ED-A020 ("Register one active decision authority per
+/// entity or collective and declared decision scope ... Reject overlapping scopes unless an explicit partition
+/// establishes disjoint authority"), E12.3 ("decision authority epochs"); NEXUS 7, 9, I-14.
+/// Exercises `core:register_decision_provider {scope, provider, operations?}` and `core:revoke_decision_provider`
+/// through `World::submit_command` (admission) and `execute` (commit boundary), plus procedure boundary fencing,
+/// checkpoint export/restore, recorded-checkpoint reconstruction, suffix-log replay across same-epoch revocation,
+/// and isolated branches.
+#[test]
+fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoint() {
+    let mut c = Content::new();
+    c.add_resource("example:food").unwrap();
+    for action in [
+        r#"{"id":"example:hang","command":"core:emit",
+            "effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"hanged","value":{"event_field":"actor_id"}}}]}"#,
+        r#"{"id":"example:proclaim","command":"core:emit",
+            "effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"proclaimed","value":{"event_field":"actor_id"}}}]}"#,
+        r#"{"id":"example:fresh","command":"core:emit",
+            "effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"freshed","value":{"event_field":"actor_id"}}}]}"#,
+    ] {
+        c.add_action(&json::parse(action).unwrap()).unwrap();
+    }
+    c.add_procedure(&json::parse(r#"{"id":"example:turn","selection":"sequential","order":"fifo","steps":[{"id":"act","operations":[{"action":"example:fresh"}]}]}"#).unwrap()).unwrap();
+
+    // Minimal profile refuses both society lease commands with MISSING_CAPABILITY.
+    let mut min_cfg = WorldConfig::new("minimal_leases", 1);
+    min_cfg.profile = DomainProfile::Minimal;
+    let mut min_w = World::create(min_cfg, Content::new()).unwrap();
+    assert_eq!(min_w.submit_command(&reg_cmd("m:reg", "person:a", "agency:1", Some(&["example:hang"]))).unwrap_err().code, ErrorCode::MissingCapability);
+    assert_eq!(min_w.submit_command(&rev_cmd("m:rev", "person:a", "agency:1", Some(&["example:hang"]))).unwrap_err().code, ErrorCode::MissingCapability);
+
+    let mut w = World::create(WorldConfig::new("scoped_fence", 7), c).unwrap();
+    for (cid, ty, p) in [
+        ("s:a", "core:create_individual", Value::map([("id", s("person:a")), ("display_name", s("A"))])),
+        ("s:solo", "core:create_individual", Value::map([("id", s("person:solo")), ("display_name", s("Solo"))])),
+        ("s:acc_a", "core:create_account", Value::map([("id", s("acct:a")), ("owner", s("person:a"))])),
+        ("s:acc_s", "core:create_account", Value::map([("id", s("acct:solo")), ("owner", s("person:solo"))])),
+        ("s:t1", "core:create_entity", Value::map([("id", s("target:1")), ("type", s("site"))])),
+        ("s:t2", "core:create_entity", Value::map([("id", s("target:2")), ("type", s("site"))])),
+        ("s:inst", "core:create_institution", Value::map([("id", s("inst:council")), ("name", s("Council"))])),
+    ] {
+        assert_eq!(w.submit_command(&cmd(cid, ty, p)).unwrap().status, Status::Queued);
+    }
+    w.step().unwrap();
+
+    // 1. Whole-actor registration, idempotent authority_revision, and conflict rejection.
+    let r_whole = w.submit_command(&reg_cmd("reg:whole:1", "person:a", "agency:1", None)).unwrap();
+    assert_eq!((r_whole.status, r_whole.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+    let r_whole_again = w.submit_command(&reg_cmd("reg:whole:2", "person:a", "agency:1", None)).unwrap();
+    assert_eq!((r_whole_again.status, r_whole_again.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")), "idempotent registration still returns the current epoch");
+    assert_eq!(w.submit_command(&reg_cmd("reg:whole:rival", "person:a", "host:rival", None)).unwrap_err().code, ErrorCode::DuplicateConflict);
+
+    // 2. Malformed `operations` and unknown scopes are refused with nothing mutated.
+    for (id, ops_val) in [
+        ("bad:empty", Value::List(vec![])),
+        ("bad:empty_str", Value::List(vec![s("")])),
+        ("bad:int", Value::List(vec![Value::Int(42)])),
+        ("bad:sep", Value::List(vec![s("bad#op")])),
+        ("bad:str", s("example:hang")),
+    ] {
+        let intent = cmd(id, nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, Value::map([("scope", s("person:a")), ("provider", s("sess:narrative")), ("operations", ops_val)]));
+        assert_eq!(w.submit_command(&intent).unwrap_err().code, ErrorCode::InvalidSchema, "{id}");
+    }
+    assert_eq!(w.submit_command(&reg_cmd("bad:nobody", "person:nobody", "sess:narrative", Some(&["example:hang"]))).unwrap_err().code, ErrorCode::UnknownReference);
+
+    // 3. Disjoint operation partition coexists with whole-actor lease.
+    let r_part = w.submit_command(&reg_cmd("reg:part:1", "person:a", "sess:narrative", Some(&["example:hang", "example:proclaim"]))).unwrap();
+    assert_eq!((r_part.status, r_part.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+    assert_eq!(r_part.details.get("epochs"), Some(&Value::map([("example:hang", 1.into()), ("example:proclaim", 1.into())])));
+    // Idempotent partitioned re-registration keeps epoch 1.
+    let r_part_again = w.submit_command(&reg_cmd("reg:part:2", "person:a", "sess:narrative", Some(&["example:hang"]))).unwrap();
+    assert_eq!((r_part_again.status, r_part_again.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+    // Conflicting multi-op registration is all-or-nothing: neither example:fresh nor example:hang changes.
+    assert_eq!(
+        w.submit_command(&reg_cmd("reg:part:conflict", "person:a", "host:rival", Some(&["example:fresh", "example:hang"]))).unwrap_err().code,
+        ErrorCode::DuplicateConflict
+    );
+    // Verify example:fresh was NOT registered by the failed call: agency:1 still holds it via whole-actor lease.
+    assert_eq!(
+        w.submit_command(&action_as("op:fresh_by_ag", "agency:1", "person:a", "example:fresh", Some(1), Value::map([("target", s("target:1"))]))).unwrap().status,
+        Status::Queued
+    );
+
+    // 4. Fence at admission: partition holder commits partitioned op only; whole-actor holder commits other ops only.
+    assert_eq!(
+        w.submit_command(&action_as("op:hang_ok", "sess:narrative", "person:a", "example:hang", Some(1), Value::map([("target", s("target:1"))]))).unwrap().status,
+        Status::Queued
+    );
+    let rej_nar_other = w.submit_command(&action_as("op:nar_prod", "sess:narrative", "person:a", "core:produce", Some(1), Value::map([("account", s("acct:a")), ("resource", s("example:food")), ("quantity", 3.into())]))).unwrap();
+    assert_eq!((rej_nar_other.status, rej_nar_other.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "partition holder cannot run unpartitioned op");
+    let rej_ag_hang = w.submit_command(&action_as("op:ag_hang", "agency:1", "person:a", "example:hang", Some(1), Value::map([("target", s("target:2"))]))).unwrap();
+    assert_eq!((rej_ag_hang.status, rej_ag_hang.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "whole-actor holder cannot run partitioned op");
+    let rej_ag_hang_no_ep = w.submit_command(&action_as("op:ag_hang_ne", "agency:1", "person:a", "example:hang", None, Value::map([("target", s("target:2"))]))).unwrap();
+    assert_eq!((rej_ag_hang_no_ep.status, rej_ag_hang_no_ep.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    let rej_rogue_hang = w.submit_command(&action_as("op:rogue_hang", "rogue", "person:a", "example:hang", None, Value::map([("target", s("target:2"))]))).unwrap();
+    assert_eq!((rej_rogue_hang.status, rej_rogue_hang.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    let rej_wrong_ep = w.submit_command(&action_as("op:wrong_ep", "sess:narrative", "person:a", "example:hang", Some(2), Value::map([("target", s("target:2"))]))).unwrap();
+    assert_eq!((rej_wrong_ep.status, rej_wrong_ep.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    assert_eq!(
+        w.submit_command(&action_as("op:ag_prod", "agency:1", "person:a", "core:produce", Some(1), Value::map([("account", s("acct:a")), ("resource", s("example:food")), ("quantity", 4.into())]))).unwrap().status,
+        Status::Queued
+    );
+    w.step().unwrap();
+    assert_eq!(w.command_status("op:hang_ok").unwrap().status, Status::Completed);
+    assert_eq!(w.command_status("op:ag_prod").unwrap().status, Status::Completed);
+    assert_eq!(w.command_status("op:fresh_by_ag").unwrap().status, Status::Completed);
+    assert_eq!(w.state().entities["target:1"].attrs.get("hanged"), Some(&s("person:a")));
+    assert_eq!(w.state().entities["target:2"].attrs.get("hanged"), None);
+    assert_eq!(w.state().accounts["acct:a"].balance("example:food"), 4);
+
+    // 5. Revocation error paths and commit-boundary fencing (I-14).
+    // Queue op:late_hang for tick 5 under epoch 1 before revoking.
+    assert_eq!(
+        w.submit_command(&at(action_as("op:late_hang", "sess:narrative", "person:a", "example:hang", Some(1), Value::map([("target", s("target:2"))])), 5)).unwrap().status,
+        Status::Queued
+    );
+    // Wrong holder cannot revoke; all-or-nothing revoke leaves active partition untouched if another op is missing.
+    assert_eq!(w.submit_command(&rev_cmd("rev:wrong", "person:a", "host:rival", Some(&["example:hang"]))).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(w.submit_command(&rev_cmd("rev:partial", "person:a", "sess:narrative", Some(&["example:hang", "example:no_such_lease"]))).unwrap_err().code, ErrorCode::UnknownReference);
+    // Record checkpoint BEFORE revocation, then revoke and test commit-boundary refusal and history/replay.
+    w.step().unwrap(); // tick 3
+    let cp_before_rev = w.record_checkpoint();
+    assert_eq!(w.submit_command(&rev_cmd("rev:ok", "person:a", "sess:narrative", Some(&["example:hang"]))).unwrap().status, Status::Completed);
+    assert_eq!(w.submit_command(&rev_cmd("rev:again", "person:a", "sess:narrative", Some(&["example:hang"]))).unwrap_err().code, ErrorCode::InvalidTransition);
+    w.advance_to(5, None).unwrap();
+    let late = w.command_status("op:late_hang").unwrap();
+    assert_eq!((late.status, late.code), (Status::Failed, Some(ErrorCode::NotAuthorised)), "revoked partition refused at commit boundary: {}", late.message);
+    assert_eq!(w.state().entities["target:2"].attrs.get("hanged"), None, "revoked partition committed nothing");
+
+    // Operation returned to whole-actor authority: agency:1 can now commit example:hang at epoch 1.
+    assert_eq!(
+        w.submit_command(&action_as("op:ag_reclaimed", "agency:1", "person:a", "example:hang", Some(1), Value::map([("target", s("target:2"))]))).unwrap().status,
+        Status::Queued
+    );
+    w.step().unwrap(); // tick 6
+    assert_eq!(w.command_status("op:ag_reclaimed").unwrap().status, Status::Completed);
+    assert_eq!(w.state().entities["target:2"].attrs.get("hanged"), Some(&s("person:a")));
+
+    // Re-grant bumps partition epoch strictly to 2; mixed-epoch multi-op omits authority_revision and lists details.epochs.
+    let r_mixed = w.submit_command(&reg_cmd("reg:mixed", "person:a", "sess:narrative", Some(&["example:hang", "example:fresh"]))).unwrap();
+    assert_eq!((r_mixed.status, r_mixed.authority_revision), (Status::Completed, None));
+    assert_eq!(r_mixed.details.get("epochs"), Some(&Value::map([("example:hang", 2.into()), ("example:fresh", 1.into())])));
+    assert_eq!(
+        w.submit_command(&action_as("op:stale_e1", "sess:narrative", "person:a", "example:hang", Some(1), Value::map([("target", s("target:2"))]))).unwrap().code,
+        Some(ErrorCode::NotAuthorised)
+    );
+    assert_eq!(
+        w.submit_command(&action_as("op:new_e2", "sess:narrative", "person:a", "example:hang", Some(2), Value::map([("target", s("target:2"))]))).unwrap().status,
+        Status::Queued
+    );
+    w.step().unwrap(); // tick 7
+    assert_eq!(w.command_status("op:new_e2").unwrap().status, Status::Completed);
+
+    // 6. Solo scoped lease (no whole-actor lease on person:solo): fences only its operation, supports scoped transfer
+    // at a safe boundary (refusing queued old epoch at commit), and revoked solo still fences stale epoch.
+    let solo_l1 = w.register_decision_provider_scoped("person:solo", "example:hang", "exec:a").unwrap();
+    assert_eq!((solo_l1.base_scope(), solo_l1.partition(), solo_l1.epoch), ("person:solo", Some("example:hang"), 1));
+    assert!(w.validate_decision_epoch_scoped("person:solo", "example:hang", "exec:a", 1).is_ok());
+    assert_eq!(
+        w.submit_command(&action_as("op:solo_rogue", "rogue", "person:solo", "example:hang", None, Value::map([("target", s("target:1"))]))).unwrap().code,
+        Some(ErrorCode::NotAuthorised)
+    );
+    assert_eq!(
+        w.submit_command(&action_as("op:solo_free_prod", "host", "person:solo", "core:produce", None, Value::map([("account", s("acct:solo")), ("resource", s("example:food")), ("quantity", 2.into())]))).unwrap().status,
+        Status::Queued,
+        "unpartitioned op on an actor with no whole-actor lease is not fenced"
+    );
+    // Queue an exec:a command for tick 8, then transfer the scoped partition to exec:b (epoch 2) before tick 8 commits.
+    assert_eq!(
+        w.submit_command(&at(action_as("op:solo_pre_xfer", "exec:a", "person:solo", "example:hang", Some(1), Value::map([("target", s("target:1"))])), 8)).unwrap().status,
+        Status::Queued
+    );
+    let solo_l2 = w.transfer_decision_authority_scoped("person:solo", "example:hang", "exec:b").unwrap();
+    assert_eq!((solo_l2.holder.as_str(), solo_l2.epoch), ("exec:b", 2));
+    assert_eq!(w.validate_decision_epoch_scoped("person:solo", "example:hang", "exec:a", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(
+        w.submit_command(&at(action_as("op:solo_post_xfer", "exec:b", "person:solo", "example:hang", Some(2), Value::map([("target", s("target:1"))])), 8)).unwrap().status,
+        Status::Queued
+    );
+    w.step().unwrap(); // tick 8
+    let live8_frontier_hash = w.state_hash();
+    assert_eq!((w.command_status("op:solo_pre_xfer").unwrap().status, w.command_status("op:solo_pre_xfer").unwrap().code), (Status::Failed, Some(ErrorCode::NotAuthorised)));
+    assert_eq!(w.command_status("op:solo_post_xfer").unwrap().status, Status::Completed);
+    assert_eq!(w.state().accounts["acct:solo"].balance("example:food"), 2);
+    // Revoke the solo scoped partition: stale epoch 2 is refused.
+    assert_eq!(w.submit_command(&rev_cmd("rev:solo", "person:solo", "exec:b", Some(&["example:hang"]))).unwrap().status, Status::Completed);
+    assert_eq!(
+        w.submit_command(&action_as("op:solo_stale", "exec:b", "person:solo", "example:hang", Some(2), Value::map([("target", s("target:1"))]))).unwrap().code,
+        Some(ErrorCode::NotAuthorised),
+        "revoked solo partition still fences stale epoch"
+    );
+
+    // 7. Procedure boundary fence uses `effective`: partitioned `core:pass_window` admits partition holder and refuses whole-actor holder.
+    let win_open = cmd("w:open", "core:open_window", Value::map([("id", s("win:1")), ("procedure", s("example:turn")), ("actors", Value::List(vec![s("person:a")]))]));
+    w.resolve_boundary(&[win_open], None).unwrap();
+    let r_win = w.submit_command(&reg_cmd("reg:win", "person:a", "exec:win", Some(&["core:pass_window"]))).unwrap();
+    assert_eq!(r_win.authority_revision.as_deref(), Some("epoch:1"));
+    let pass_ag = action_as("w:pass_ag", "agency:1", "person:a", "core:pass_window", Some(1), Value::map([("window", s("win:1")), ("actor", s("person:a"))]));
+    let brej = w.resolve_boundary(&[pass_ag], None).unwrap();
+    assert_eq!((brej.receipts[0].status, brej.receipts[0].code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "boundary fence checks active partition: {}", brej.receipts[0].message);
+    assert!(brej.events.is_empty());
+    let pass_ok = action_as("w:pass_ok", "exec:win", "person:a", "core:pass_window", Some(1), Value::map([("window", s("win:1")), ("actor", s("person:a"))]));
+    let bres = w.resolve_boundary(&[pass_ok], None).unwrap();
+    assert_eq!(bres.receipts[0].status, Status::Completed);
+
+    // 8. Replay from checkpoint taken BEFORE revocation (same-epoch active=false entry in suffix log) & query_at_frontier.
+    w.step().unwrap(); // tick 9 seals the post-tick-8 revocations and boundary work into frontier 9
+    let live9_hash = w.state_hash();
+    let live9_jhash = w.journal_hash();
+    let replayed = World::replay_from(w.config().clone(), w.content().clone(), &cp_before_rev, &w.command_log_after(3), 9).unwrap();
+    assert_eq!((replayed.state_hash(), replayed.journal_hash()), (live9_hash.clone(), live9_jhash.clone()), "replay_from reproduces same-epoch revocation and post-revocation commits");
+    assert_eq!(replayed.command_status("op:late_hang").unwrap().code, Some(ErrorCode::NotAuthorised));
+    let obs = nexus::Observer::unrestricted("t");
+    let q = Value::map([("kind", s("balance")), ("account", s("acct:a")), ("resource", s("example:food"))]);
+    assert_eq!(w.query_at_frontier(5, &q, &obs).unwrap().page.items[0].get("balance").and_then(Value::as_int), Some(4));
+    assert_eq!(w.query_at_frontier(8, &q, &obs).unwrap().state_hash, live8_frontier_hash);
+    assert_eq!(w.query_at_frontier(9, &q, &obs).unwrap().state_hash, live9_hash);
+
+    // 9. Checkpoint export (format 3) & restore & branch preserve active and revoked scoped leases.
+    let cp = w.export_checkpoint();
+    assert_eq!(cp.get("format_version").and_then(Value::as_int), Some(3));
+    let leases = cp.get("decision_leases").and_then(Value::as_list).unwrap();
+    assert!(leases.iter().any(|l| l.get("scope") == Some(&s("person:a")) && l.get("active") == Some(&true.into())));
+    assert!(leases.iter().any(|l| l.get("scope") == Some(&s("person:a#example:hang")) && l.get("epoch") == Some(&2.into()) && l.get("active") == Some(&true.into())));
+    assert!(leases.iter().any(|l| l.get("scope") == Some(&s("person:solo#example:hang")) && l.get("epoch") == Some(&2.into()) && l.get("active") == Some(&false.into())));
+
+    let mut restored = World::restore(w.config().clone(), w.content().clone(), &cp).unwrap();
+    let mut branch = w.create_branch(BranchSource::Current, BranchPolicy::default()).unwrap();
+    for target in [&mut w, &mut restored, branch.world_mut()] {
+        assert_eq!(
+            target.submit_command(&action_as("op:post_cp_stale", "sess:narrative", "person:a", "example:hang", Some(1), Value::map([("target", s("target:1"))]))).unwrap().code,
+            Some(ErrorCode::NotAuthorised)
+        );
+        assert_eq!(
+            target.submit_command(&action_as("op:post_cp_ok", "sess:narrative", "person:a", "example:hang", Some(2), Value::map([("target", s("target:1"))]))).unwrap().status,
+            Status::Queued
+        );
+        assert_eq!(
+            target.submit_command(&action_as("op:post_cp_solo_stale", "exec:b", "person:solo", "example:hang", Some(2), Value::map([("target", s("target:1"))]))).unwrap().code,
+            Some(ErrorCode::NotAuthorised)
+        );
+        target.step().unwrap();
+    }
+    assert_eq!((restored.state_hash(), restored.journal_hash()), (w.state_hash(), w.journal_hash()));
+
+    // 10. Whole-actor revocation (command and Rust API) and scoped Rust revoke refuse stale epochs.
+    let rev_whole = w.submit_command(&rev_cmd("rev:whole_a", "person:a", "agency:1", None)).unwrap();
+    assert_eq!(rev_whole.status, Status::Completed);
+    assert_eq!(
+        w.submit_command(&action_as("op:whole_stale", "agency:1", "person:a", "core:produce", Some(1), Value::map([("account", s("acct:a")), ("resource", s("example:food")), ("quantity", 1.into())]))).unwrap().code,
+        Some(ErrorCode::NotAuthorised),
+        "revoked whole-actor lease fences stale epoch"
+    );
+    let rev_part = w.revoke_decision_provider_scoped("person:a", "example:hang").unwrap();
+    assert!(!rev_part.active);
+    let whole2 = w.register_decision_provider("person:solo", "agency:2").unwrap();
+    let rev_solo_whole = w.revoke_decision_provider("person:solo").unwrap();
+    assert_eq!((rev_solo_whole.epoch, rev_solo_whole.active), (whole2.epoch, false));
+    // Collective (institution) scope is also accepted by ED-A020.
+    let inst_reg = w.submit_command(&reg_cmd("reg:inst", "inst:council", "collective:decider", Some(&["example:proclaim"]))).unwrap();
+    assert_eq!((inst_reg.status, inst_reg.authority_revision.as_deref()), (Status::Completed, Some("epoch:1")));
+    assert_eq!(w.submit_command(&rev_cmd("rev:inst", "inst:council", "collective:decider", Some(&["example:proclaim"]))).unwrap().status, Status::Completed);
+}
+
+/// ED-A020 + ED-02: the reference decision module stands down completely for an actor whose whole scope another
+/// authority holds, and for a scoped lease stands down ONLY for the operations in that scope while still choosing
+/// other eligible actions; sparse time advancement matches tick-by-tick when all eligible actions are leased.
+#[test]
+fn ed_a020_reference_decision_module_stands_down_only_for_leased_operations_and_sparse_advancement_matches() {
+    let make_world = |sparse: bool| {
+        let mut c = Content::new();
+        c.add_resource("example:food").unwrap();
+        c.add_resource("example:wood").unwrap();
+        c.add_action(
+            &json::parse(
+                r#"{"id": "example:forage", "command": "core:emit",
+                    "precondition": {"op": "ge", "args": [{"balance": {"account": "account:pantry", "resource": "example:food"}}, 1]},
+                    "goal_contribution": 20,
+                    "effects": [{"type": "core:consume", "args": {"account": "account:pantry", "resource": "example:food", "quantity": 1}}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        c.add_action(
+            &json::parse(
+                r#"{"id": "example:gather", "command": "core:emit",
+                    "goal_contribution": 10,
+                    "effects": [{"type": "core:produce", "args": {"account": "account:shed", "resource": "example:wood", "quantity": 1}}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut cfg = WorldConfig::new("scoped_ref_mod", 9);
+        cfg.sparse_advancement = sparse;
+        let mut w = World::create(cfg, c).unwrap();
+        for (cid, ty, p) in [
+            ("s:e1", "core:create_entity", Value::map([("id", s("store:pantry")), ("type", s("store"))])),
+            ("s:a1", "core:create_account", Value::map([("id", s("account:pantry")), ("owner", s("store:pantry"))])),
+            ("s:p1", "core:produce", Value::map([("account", s("account:pantry")), ("resource", s("example:food")), ("quantity", 100.into())])),
+            ("s:e2", "core:create_entity", Value::map([("id", s("store:shed")), ("type", s("store"))])),
+            ("s:a2", "core:create_account", Value::map([("id", s("account:shed")), ("owner", s("store:shed"))])),
+            ("s:i1", "core:create_individual", Value::map([("id", s("person:a")), ("display_name", s("A"))])),
+            ("s:i2", "core:create_individual", Value::map([("id", s("person:b")), ("display_name", s("B"))])),
+            ("s:g1", "core:set_goal", Value::map([("individual", s("person:a")), ("name", s("example:work"))])),
+            ("s:g2", "core:set_goal", Value::map([("individual", s("person:b")), ("name", s("example:work"))])),
+        ] {
+            w.submit_command(&cmd(cid, ty, p)).unwrap();
+        }
+        w
+    };
+    let shed = |w: &World| w.state().accounts["account:shed"].balance("example:wood");
+
+    let mut w = make_world(false);
+    // Tick 1 (unleased): both actors choose the higher-scoring example:forage (score 20 > 10).
+    w.step().unwrap();
+    assert_eq!((pantry(&w), shed(&w)), (98, 0));
+
+    // Scoped lease on (person:a, example:forage) only: person:a stands down for forage and picks gather; person:b still forages.
+    w.submit_command(&reg_cmd("reg:forage", "person:a", "host:exec", Some(&["example:forage"]))).unwrap();
+    w.step().unwrap();
+    assert_eq!((pantry(&w), shed(&w)), (97, 1), "person:a gathered while person:b foraged");
+
+    // Revoking (person:a, example:forage) lets the reference module choose forage for person:a again.
+    w.submit_command(&rev_cmd("rev:forage", "person:a", "host:exec", Some(&["example:forage"]))).unwrap();
+    w.step().unwrap();
+    assert_eq!((pantry(&w), shed(&w)), (95, 1), "both foraged again after revocation");
+
+    // Sparse advancement vs tick-by-tick when person:a has BOTH eligible actions leased by scoped partitions and
+    // person:b has a whole-actor lease: zero actions fire and sparse advancement crosses the idle ticks.
+    let mut sparse_w = make_world(true);
+    let mut dense_w = make_world(false);
+    for world in [&mut sparse_w, &mut dense_w] {
+        world.step().unwrap(); // tick 1 creates entities/goals and runs both actors once
+        world.submit_command(&reg_cmd("r:a_ops", "person:a", "host:exec", Some(&["example:forage", "example:gather"]))).unwrap();
+        world.submit_command(&reg_cmd("r:b_all", "person:b", "agency:1", None)).unwrap();
+    }
+    let s_adv = sparse_w.advance_to(11, None).unwrap();
+    let d_adv = dense_w.advance_to(11, None).unwrap();
+    assert_eq!((s_adv.steps, d_adv.steps), (10, 10));
+    assert!(s_adv.executed < d_adv.executed, "sparse advancement crosses idle ticks when every eligible action is leased: sparse={} dense={}", s_adv.executed, d_adv.executed);
+    assert_eq!((pantry(&sparse_w), shed(&sparse_w)), (98, 0), "no reference decision ran for either actor");
+    assert_eq!((sparse_w.state_hash(), sparse_w.journal_hash()), (dense_w.state_hash(), dense_w.journal_hash()), "sparse and dense match exactly");
+}

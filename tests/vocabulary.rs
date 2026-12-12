@@ -859,6 +859,8 @@ fn every_command_changes_only_the_families_it_declares() {
         ("core:set_dimension", m(&[("from", s("person:1")), ("to", s("person:2")), ("dimension", s("duel:trust")), ("value", 5.into())]), Via::Tick),
         ("core:set_goal", m(&[("individual", s("person:2")), ("name", s("duel:rest"))]), Via::Tick),
         ("core:register_decision_provider", m(&[("scope", s("person:2")), ("provider", s("host:test"))]), Via::Tick),
+        ("core:register_decision_provider", m(&[("scope", s("person:2")), ("provider", s("host:part")), ("operations", l(&["core:produce"]))]), Via::Tick),
+        ("core:revoke_decision_provider", m(&[("scope", s("person:2")), ("provider", s("host:part")), ("operations", l(&["core:produce"]))]), Via::Tick),
         ("core:create_external_task", m(&[("id", s("job:1")), ("kind", s("duel:job")), ("reservations", Value::List(vec![spark("acct:p2", 1)]))]), Via::Tick),
         ("core:accept_external_task", m(&[("task", s("job:1"))]), Via::Tick),
         ("core:resolve_external_task", m(&[("task", s("job:1")), ("idempotency_key", s("k:1")), ("result", m(&[]))]), Via::Tick),
@@ -925,11 +927,12 @@ fn every_command_changes_only_the_families_it_declares() {
         (("core:resolve_external_task", OFFICES), "the answer to an appointment question appoints"),
         (("core:appoint", HISTORY), "an open appointment question for the office is closed"),
         (("core:register_decision_provider", DECISIONS), "the lease is the world's decision authority, not a record (checked below)"),
+        (("core:revoke_decision_provider", DECISIONS), "the lease is the world's decision authority, not a record (checked below)"),
     ]);
     let mut seen: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (n, (command, params, via)) in script.iter().enumerate() {
         let declared: BTreeSet<String> = authority(&v, command).into_iter().collect();
-        let written = if *command == "core:register_decision_provider" {
+        let written = if matches!(*command, "core:register_decision_provider" | "core:revoke_decision_provider") {
             BTreeSet::new()
         } else {
             let op = edict::ops::Op::parse(command, params).unwrap_or_else(|e| panic!("{command}: {e:?}"));

@@ -55,7 +55,8 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:set_offer",
     "core:take_offer",
     "core:leave_offer",
-    "core:register_decision_provider",
+    nexus::contract::REGISTER_DECISION_PROVIDER_ACTION,
+    nexus::contract::REVOKE_DECISION_PROVIDER_ACTION,
     // Addendum 01's general-purpose state (`crate::general`): collections, active rule instances, procedure windows
     // and pending operations. Active in every profile (ED-A006: they need no society record).
     "core:create_collection",
