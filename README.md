@@ -5,7 +5,7 @@
 Deterministic, headless authoritative world simulation engine. Depends only on `blackaxiom-nexus` (`../blackaxiom-nexus`).
 
 ```
-cargo test                                   # 221 tests (+ 4 ignored release benchmarks: base AT-01..AT-28, Addendum 01 ED-AT-01..ED-AT-34, contract, vocabulary, causes, appointments, initial records, scoped leases, narrative requests)
+cargo test                                   # 227 tests (+ 4 ignored release benchmarks: base AT-01..AT-28, Addendum 01 ED-AT-01..ED-AT-34, contract, vocabulary, causes, appointments, initial records, scoped leases, narrative requests)
 cargo build --release                        # builds rlib + cdylib (include/edict_sdk.h)
 cargo run --release --bin edict -- scenario --ticks 30
 cargo run --release --bin edict -- batch --from 1 --to 5
@@ -158,38 +158,46 @@ command. This is spec 14.2-14.3 and 15.2-15.3. At phase 7, intents resolve in st
 
 Every outcome leaves a receipt.
 
-A host command may name a content action too (spec 14.2): it is resolved the same way, as \`actor_ref\` or the issuer,
-without the capability check. \`Provider::describe\` registers as action \`schemas\` the built-in commands, \`core:emit\`
+A host command may name a content action too (spec 14.2): it is resolved the same way, as `actor_ref` or the issuer,
+without the capability check. `Provider::describe` registers as action `schemas` the built-in commands, `core:emit`
 and every content action of the loaded world, so a narrative request for one (NEXUS 12.3: "Map graph requests to
 world operations through registered action schemas") is routed by a composition to the world, which checks its
 precondition and commits it at its next tick or fails it with the code; a request for an action the world does not
-define is refused \`UNKNOWN_REFERENCE\` before the world sees it (\`tests/narrative_requests.rs\`).
+define is refused `UNKNOWN_REFERENCE` before the world sees it. `Provider::validate` agrees with `admit` and
+`execute` for every registered schema (built-in commands, content actions and decision-provider lease commands),
+evaluating preconditions, holds, offers, active restrictions, effects, content invariants and conservation on a
+scratch state without changing committed state, RNG streams, receipts or leases (`tests/narrative_requests.rs`).
 
 ## Scoped decision authority and the command fence (Addendum 01 ED-A020; NEXUS §7, §9, §14, I-14)
 
 Who holds decision or partitioned execution authority over an individual, institution or entity is registered and
-revoked at the world through two synchronous society commands (answered at once, leaving no committed event) or the
-matching Rust methods (\`register_decision_provider\`, \`register_decision_provider_scoped\`,
-\`transfer_decision_authority\`, \`transfer_decision_authority_scoped\`, \`revoke_decision_provider\`,
-\`revoke_decision_provider_scoped\`, \`validate_decision_epoch\`, \`validate_decision_epoch_scoped\`):
+revoked at the world through two synchronous society commands (admitted like any other command and answered at once,
+leaving no committed event) or the matching Rust methods (`register_decision_provider`,
+`register_decision_provider_scoped`, `transfer_decision_authority`, `transfer_decision_authority_scoped`,
+`revoke_decision_provider`, `revoke_decision_provider_scoped`, `validate_decision_epoch`,
+`validate_decision_epoch_scoped`):
 
 | Command | Parameters | Behaviour |
 |---|---|---|
-| \`core:register_decision_provider\` | \`scope\` (individual, institution or entity), \`provider\` (issuer id), optional \`operations\` (non-empty list of action names) | Absent or null \`operations\` registers the whole actor; a non-empty list establishes disjoint operation partitions (\`scope#operation\` via \`nexus::LeaseManager\`) all-or-nothing. Returns \`Completed\` with \`authority_revision: "epoch:<n>"\` (including on idempotent calls; for multi-op calls, when all share one epoch, plus \`details.epochs\`). Refuses another active holder with \`DUPLICATE_CONFLICT\`. |
-| \`core:revoke_decision_provider\` | \`scope\`, \`provider\`, optional \`operations\` | Revokes the active whole-actor lease or the named operation partitions held by \`provider\`, all-or-nothing. Refuses another active holder (\`NOT_AUTHORISED\`), an already-revoked lease (\`INVALID_TRANSITION\`) or a missing lease (\`UNKNOWN_REFERENCE\`). |
+| `core:register_decision_provider` | `scope` (individual, institution or entity), `provider` (issuer id), optional `operations` (non-empty list of action names) | Admitted through `admit` (`authorised_issuers`, `schema_version == 1`, profile, `expected_revisions`, `effective_tick`) and recorded in `state.receipts` for `operation_id` idempotency (EDICT §21.1, AT-04, AT-05, ED-A023). Absent or null `operations` registers the whole actor; a non-empty list establishes disjoint operation partitions (`scope#operation` via `nexus::LeaseManager`) all-or-nothing. Returns `Completed` with `authority_revision: "epoch:<n>"` (including on idempotent calls; for multi-op calls, when all share one epoch, plus `details.epochs`). Returns a stored `Rejected` receipt on refusal (another active holder `DUPLICATE_CONFLICT`, unauthorized issuer `NOT_AUTHORISED`, incompatible schema `INCOMPATIBLE_VERSION`, unknown scope `UNKNOWN_REFERENCE`, minimal profile `MISSING_CAPABILITY`), answers identical retries from the stored receipt without logging again, and returns `Err(DuplicateConflict)` if an existing `operation_id` is reused with a different payload. |
+| `core:revoke_decision_provider` | `scope`, `provider`, optional `operations` | Admitted through `admit` and recorded in `state.receipts` for `operation_id` idempotency. Revokes the active whole-actor lease or the named operation partitions held by `provider`, all-or-nothing. Returns a stored `Rejected` receipt for another active holder or unauthorized issuer (`NOT_AUTHORISED`), incompatible schema (`INCOMPATIBLE_VERSION`), an already-revoked lease (`INVALID_TRANSITION`) or a missing lease (`UNKNOWN_REFERENCE`), answers identical retries (including delayed retries after re-grant) from the stored receipt without revoking a newer epoch, and returns `Err(DuplicateConflict)` on conflicting `operation_id` reuse. |
 
-- **Fence rule (\`lease_fence\`, checked at admission and again at commit, and at \`resolve_boundary\`):** for a command
-  naming \`actor_ref\`, the world looks up \`LeaseManager::effective(actor, action_type)\`: an active partition
-  \`actor#action_type\` first, an active whole-actor lease \`actor\` second, then any revoked partition or whole-actor
-  lease so stale epochs stay fenced (I-14). A command carrying \`execution_epoch\` must match that effective lease's
-  active holder and epoch; a command without an epoch from a non-holder of an active lease is refused
-  \`NOT_AUTHORISED\`. Revoking an operation partition stops any queued command of the old epoch at commit and returns
-  that operation to the actor's active whole-actor authority if one stands.
+- **Fence rule (`lease_fence`, checked at `admit`, `execute`, `Provider::validate` and `resolve_boundary`):** for a
+  command naming `actor_ref` — and for procedure-boundary commands (`core:pass_window`, `core:submit_operation`,
+  `core:cancel_operation`, ...) naming the acting actor through either `actor_ref` or `parameters.actor` (mismatches
+  refused `NOT_AUTHORISED`; `core:submit_operation` also respects an operation partition on its inner `operation`
+  when `core:submit_operation` itself is unpartitioned) — the world looks up `LeaseManager::effective(actor,
+  fence_action)`: an active partition `actor#fence_action` first, an active whole-actor lease `actor` second, then
+  any revoked partition or whole-actor lease so stale epochs stay fenced (I-14). A command carrying `execution_epoch`
+  must match that effective lease's active holder and epoch; a command without an epoch from a non-holder of an active
+  lease is refused `NOT_AUTHORISED`. Revoking an operation partition stops any queued command of the old epoch at
+  commit and returns that operation to the actor's active whole-actor authority if one stands.
 - **Reference decision module:** stands down for an actor whose whole scope another authority holds, and for a scoped
-  lease only for the operations in that scope (both at phase 6 and in \`decision_idle\` for sparse time advancement).
-- **Persistence:** format-3 checkpoints (\`decision_leases\`), recorded checkpoints, branches and \`core:decision_lease\`
-  replay entries carry both whole-actor and partitioned leases (active and revoked, including same-epoch revocations).
-  \`tests/addendum_01.rs\`, \`tests/narrative_requests.rs\`.
+  lease only for the operations in that scope (both at phase 6 and in `decision_idle` for sparse time advancement).
+- **Persistence:** format-3 checkpoints (`decision_leases` and `state.receipts`), recorded checkpoints, branches,
+  synchronous lease-command log entries and `core:decision_lease` replay entries carry both whole-actor and
+  partitioned leases (active and revoked, including same-epoch revocations) and lease-command idempotency receipts.
+  `tests/addendum_01.rs`, `tests/narrative_requests.rs`.
 
 ## Holds, witnesses and places that offer work
 
