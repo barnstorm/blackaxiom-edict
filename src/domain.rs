@@ -251,7 +251,8 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
         "core:relocate_individual" => &["individual", "place"],
         "core:deactivate_individual" | "core:archive_individual" => &["individual"],
         "core:create_place" => &["name"],
-        "core:link_places" => &["from", "to"],
+        "core:set_place" => &["place"],
+        "core:link_places" | "core:set_place_link" | "core:unlink_places" => &["from", "to"],
         "core:create_institution" => &["name"],
         "core:add_member" | "core:remove_member" => &["institution", "individual"],
         "core:create_office" => &["institution", "title"],
@@ -695,6 +696,11 @@ pub fn apply(
                     ("tags", Value::List(str_list(p, "tags")?.into_iter().map(Value::from).collect())),
                 ],
             );
+            for key in ["resource", "access", "visibility"] {
+                if let Some(value) = p.get(key) {
+                    s.update("offers", &id, vec![(key, value.clone())]);
+                }
+            }
             let open = s.rec("offers", &id).and_then(|o| o.get("open")).and_then(Value::as_bool).unwrap_or(true);
             Ok(vec![offer_event(s, if open { "offer.opened" } else { "offer.closed" }, &id, vec![])])
         }
@@ -918,6 +924,11 @@ pub fn apply(
                     ("policies", Value::Map(map_opt(p, "policies")?)),
                 ],
             );
+            for key in ["conditions", "visibility", "place_type", "tags", "affordances", "hazards"] {
+                if let Some(value) = p.get(key) {
+                    s.update("places", &id, vec![(key, value.clone())]);
+                }
+            }
             Ok(vec![ev("place.created", vec![id.clone()], Value::map([("id", id.as_str().into())]))])
         }
         "core:link_places" => {
@@ -939,7 +950,61 @@ pub fn apply(
                     return Err(duplicate(format!("{id} already exists")));
                 }
                 s.put_new("place_links", &id, "place_link", vec![("from", a.as_str().into()), ("to", b.as_str().into()), ("cost", cost.into())]);
+                for key in ["available", "access", "visibility", "distance", "duration", "risk"] {
+                    if let Some(value) = p.get(key) {
+                        s.update("place_links", &id, vec![(key, value.clone())]);
+                    }
+                }
                 out.push(ev("place.linked", vec![a.clone(), b.clone()], Value::map([("from", a.as_str().into()), ("to", b.as_str().into()), ("cost", cost.into())])));
+            }
+            Ok(out)
+        }
+        "core:set_place" => {
+            let id = s_of(p, "place")?;
+            need(s, "places", &id)?;
+            let mut changed = false;
+            for key in ["capacity", "policies", "conditions", "visibility", "place_type", "tags", "affordances", "hazards"] {
+                if let Some(value) = p.get(key) {
+                    s.update("places", &id, vec![(key, value.clone())]);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Err(bad("no place fields to update"));
+            }
+            Ok(vec![ev("place.changed", vec![id.clone()], Value::map([("id", id.as_str().into())]))])
+        }
+        "core:set_place_link" => {
+            let (from, to) = (s_of(p, "from")?, s_of(p, "to")?);
+            let id = format!("link:{from}>{to}");
+            need(s, "place_links", &id)?;
+            let mut changed = false;
+            for key in ["cost", "available", "access", "visibility", "distance", "duration", "risk"] {
+                if let Some(value) = p.get(key) {
+                    if key == "cost" && value.as_int().map_or(true, |cost| cost < 0) {
+                        return Err(bad("cost must not be negative"));
+                    }
+                    s.update("place_links", &id, vec![(key, value.clone())]);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Err(bad("no place link fields to update"));
+            }
+            Ok(vec![ev("place.link_changed", vec![from, to], Value::map([("id", id.as_str().into())]))])
+        }
+        "core:unlink_places" => {
+            let (from, to) = (s_of(p, "from")?, s_of(p, "to")?);
+            let bidirectional = p.get("bidirectional").and_then(Value::as_bool).unwrap_or(false);
+            let pairs = if bidirectional { vec![(from.clone(), to.clone()), (to.clone(), from.clone())] } else { vec![(from.clone(), to.clone())] };
+            for (a, b) in &pairs {
+                need(s, "place_links", &format!("link:{a}>{b}"))?;
+            }
+            let mut out = Vec::new();
+            for (a, b) in pairs {
+                let id = format!("link:{a}>{b}");
+                s.collection_mut("place_links").remove(&id);
+                out.push(ev("place.unlinked", vec![a, b], Value::map([("id", id.as_str().into())])));
             }
             Ok(out)
         }

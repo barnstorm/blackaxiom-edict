@@ -15,6 +15,7 @@ pub mod ops;
 pub mod package;
 pub mod rules;
 pub mod state;
+pub mod topology;
 pub mod vocabulary;
 pub mod world;
 

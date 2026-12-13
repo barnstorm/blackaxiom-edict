@@ -3138,6 +3138,12 @@ impl World {
         if let Some(shared) = nexus::SharedQuery::try_from_value(query)? {
             return self.query_shared(shared, observer);
         }
+        if let Some(topology) = nexus::TopologyQuery::try_from_value(query)? {
+            if !self.cfg.profile.supports_society() {
+                return Err(NexusError::new(ErrorCode::Unsupported, format!("profile {} does not serve {}", self.cfg.profile.as_str(), topology.capability())));
+            }
+            return crate::topology::query(&self.state, self.frontier(), topology, observer);
+        }
         let kind = req_str(query, "kind")?;
         let opt = |k: &str| query.get(k).and_then(Value::as_str);
         let privileged = observer.unrestricted;
@@ -3225,6 +3231,15 @@ impl World {
                             continue;
                         }
                     }
+                    if matches!(coll.as_str(), "places" | "place_links" | "offers") && !domain::fact_readable(r, observer) {
+                        continue;
+                    }
+                    if coll == "offer_slots" {
+                        let offer = r.get("offer").and_then(Value::as_str).and_then(|id| self.state.rec("offers", id));
+                        if offer.map_or(true, |o| !domain::fact_readable(o, observer)) {
+                            continue;
+                        }
+                    }
                     // A collection instance and a pending operation are read as the observer may see them (E3.2, E8):
                     // a concealed order or declaration never leaves through the generic record read.
                     if coll == crate::general::COLLECTIONS {
@@ -3266,21 +3281,23 @@ impl World {
             }
             "local_resources" => {
                 let place = req_str(query, "place")?;
-                let pl = self.state.rec("places", &place).ok_or_else(|| state::unknown(&place))?.clone();
-                let mut totals: BTreeMap<String, i64> = BTreeMap::new();
-                for (id, ind) in self.state.recs("individuals") {
-                    if ind.get("place_id").and_then(Value::as_str) == Some(place.as_str()) {
-                        for a in self.state.accounts.values().filter(|a| &a.owner == id) {
-                            for (res, qty) in &a.balances {
-                                *totals.entry(res.clone()).or_insert(0) += qty;
+                let visible_place = self.state.rec("places", &place).filter(|p| domain::fact_readable(p, observer));
+                if let Some(pl) = visible_place {
+                    let mut totals: BTreeMap<String, i64> = BTreeMap::new();
+                    for (id, ind) in self.state.recs("individuals") {
+                        if ind.get("place_id").and_then(Value::as_str) == Some(place.as_str()) {
+                            for a in self.state.accounts.values().filter(|a| &a.owner == id && (privileged || observer.id == *id)) {
+                                for (res, qty) in &a.balances {
+                                    *totals.entry(res.clone()).or_insert(0) += qty;
+                                }
                             }
                         }
                     }
+                    items.push(Value::map([
+                        ("place", pl.clone()),
+                        ("totals", Value::Map(totals.into_iter().map(|(k, v)| (k, Value::Int(v))).collect())),
+                    ]));
                 }
-                items.push(Value::map([
-                    ("place", pl),
-                    ("totals", Value::Map(totals.into_iter().map(|(k, v)| (k, Value::Int(v))).collect())),
-                ]));
             }
             "commitments" => {
                 for (_, c) in self.state.recs("commitments") {
@@ -3337,7 +3354,7 @@ impl World {
                 }
                 return Ok(ProjectionPage { frontier: self.frontier(), items });
             }
-            other => return Err(bad(&format!("unknown query kind {other:?}"))),
+            other => return Err(NexusError::new(ErrorCode::Unsupported, format!("unsupported query kind {other:?}"))),
         }
         // Revision-bound pagination cursor: "r<rev>:<offset>" (spec 21.3).
         let offset = if let Some(cur) = opt("cursor") {
@@ -4534,6 +4551,7 @@ impl Provider for World {
         .iter()
         .map(|s| s.to_string())
         .collect();
+        d.capabilities.extend(crate::topology::capabilities(self.cfg.profile.supports_society()));
         d
     }
 
