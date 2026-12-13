@@ -206,7 +206,7 @@ fn a_branch_dispatches_nothing_live_and_answers_tasks_from_declared_results() {
     let mut b = w.create_branch(BranchSource::Current, BranchPolicy { task_results: vec![result("example:survey", "mine:1", 3)], ..Default::default() }).unwrap();
     b.advance_to(6).unwrap();
     let task = b.world().state().rec("external_tasks", "task:survey").unwrap().clone();
-    assert_eq!(task.get("status"), Some(&s("resolved")));
+    assert_eq!(task.get("status"), Some(&s("completed")));
     assert_eq!(task.get("result"), Some(&Value::map([("seam", s("iron"))])));
     assert!(b.world().events().iter().any(|e| e.event_type == "task.resolved" && e.subject_ids.contains(&"task:survey".to_string())));
     assert_eq!(b.incomplete().len(), 1, "only the decision provider is left unmodelled: {:?}", b.incomplete());

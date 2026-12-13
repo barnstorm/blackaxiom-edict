@@ -211,7 +211,7 @@ fn the_host_answers_with_a_vote_and_the_office_is_filled_with_the_authorising_ev
     let a = t.appointment_of(&office, "person:2");
     assert_eq!((a.get("appointment_procedure"), a.get("authorised_by")), (Some(&s("majority")), Some(&s(&decided))));
     assert_eq!(t.question(&office), None, "answered: no longer pending");
-    assert_eq!(t.w.state().rec("external_tasks", &task).unwrap().get("status"), Some(&s("resolved")));
+    assert_eq!(t.w.state().rec("external_tasks", &task).unwrap().get("status"), Some(&s("completed")));
     // A different answer for the resolved question is a conflict (spec 19.1).
     let other = Value::map([("task", s(&task)), ("idempotency_key", s("vote:2")), ("result", Value::map([("individual", s("person:1"))]))]);
     assert_eq!(t.run("core:resolve_external_task", other), Status::Failed);

@@ -64,6 +64,11 @@ fn the_reference_scenario_state_hash_is_pinned_at_30_ticks() {
     let mut w = scenario::create(1).unwrap();
     w.advance_to(30, None).unwrap();
     assert_eq!(w.tick(), 30);
-    assert_eq!(w.state_hash(), "ffd6309494c2e00723a0735ba2349fadfb8b1ffc9e28e9d173bd9d6dbffd690a");
+    // Pinned again at BA-CAR-002 (ED-R02.T1, ED-R03.T2): a grant record now identifies its grantor and its
+    // revocation conditions (spec 10.4), an office its appointment deadline (10.5), a commitment its reservations
+    // (12.3) and a task its action, participants, permitted result and late-result policy (19). The committed
+    // history (the journal hash below) is that of the path before; the state carries the specified fields. The
+    // former state hash was ffd63094...ffd690a.
+    assert_eq!(w.state_hash(), "672b47fc815778c300d566a58b6562730078d8c890a02371b20042507a7e804b");
     assert_eq!(w.journal_hash(), "12112e2aa3bc1c758156cfb2f578f726ea0ad812dfe057e4528d3ba97a1a7be5");
 }

@@ -312,9 +312,31 @@ fn the_same_world_declared_as_data_and_as_commands_has_the_same_hash_and_events(
     assert_eq!(c.state().entities, a.state().entities);
     assert_eq!(c.state().accounts, a.state().accounts);
     assert_eq!(c.state().relationships, a.state().relationships);
-    assert_eq!(c.state().records, a.state().records);
+    // The records are the same but for one field: a grant identifies its grantor (spec 10.4), which is the
+    // issuer of the grant command when none is named, so the two hosts' grants name each of them. Before
+    // BA-CAR-002 ED-R02.T1 the issuer left no trace in the state; the meaning after is that a grant says who
+    // gave it.
+    let without_grantor = |records: &std::collections::BTreeMap<String, std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<Value>>>>| {
+        records.iter().filter(|(k, _)| k.as_str() != "authority_grants").map(|(k, v)| (k.clone(), (**v).clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(without_grantor(&c.state().records), without_grantor(&a.state().records));
+    let grantors = |w: &edict::World| w.state().recs("authority_grants").map(|(_, g)| g.get("grantor").cloned()).collect::<Vec<_>>();
+    assert_eq!(grantors(&a), vec![Some(s(INITIAL_ISSUER))]);
+    assert_eq!(grantors(&c), vec![Some(s("host:test"))]);
+    // The history too, but for the grant event's `grantor`, which names the host that gave the grant.
     let history = |w: &edict::World| {
-        w.events().iter().map(|e| (e.event_type.clone(), e.tick, e.subject_ids.clone(), e.payload.clone())).collect::<Vec<_>>()
+        w.events()
+            .iter()
+            .map(|e| {
+                let mut payload = e.payload.clone();
+                if e.event_type == "authority.granted" {
+                    if let Value::Map(m) = &mut payload {
+                        m.remove("grantor");
+                    }
+                }
+                (e.event_type.clone(), e.tick, e.subject_ids.clone(), payload)
+            })
+            .collect::<Vec<_>>()
     };
     assert_eq!(history(&c), history(&a));
 }

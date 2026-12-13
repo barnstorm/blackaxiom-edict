@@ -2334,13 +2334,33 @@ impl World {
             Ok(None)
         };
         let tracking_error = reservation_to_hold.as_ref().err().or(reservation_to_release.as_ref().err()).cloned();
+        let scope = intent.parameters.get("authority_scope").and_then(Value::as_str);
+        let mut command_params = intent.parameters.clone();
+        // Spec 10.4: a grant identifies its grantor; a grant command that names none is given by its issuer.
+        let mut grantor_check = Ok(());
+        if intent.action_type == "core:grant_authority" {
+            match command_params.get("grantor").and_then(Value::as_str) {
+                None => {
+                    if let Value::Map(m) = &mut command_params {
+                        m.insert("grantor".into(), intent.issuer_id.as_str().into());
+                    }
+                }
+                // A named grantor is a subject of the world (spec 10.4); the issuer itself needs no record.
+                Some(g) if g != intent.issuer_id && !self.grant_subject_exists(g) => grantor_check = Err(state::unknown(g)),
+                _ => {}
+            }
+        }
         let auth_check = if let Err(e) = self.lease_fence(intent) {
             Err(e)
+        } else if let Err(e) = grantor_check {
+            Err(e)
+        } else if let Err(e) = self.institutional_decision_authority(intent) {
+            Err(e)
         } else if let Some(actor) = &intent.actor_ref {
-            if domain::explicitly_denied(&self.state, actor, &intent.action_type) {
+            if domain::explicitly_denied_in(&self.state, actor, &intent.action_type, scope) {
                 Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} is denied {}", intent.action_type)))
             } else if intent.parameters.get("require_authority").and_then(Value::as_bool) == Some(true)
-                && !domain::authorised(&self.state, actor, &intent.action_type)
+                && !domain::authorised_in(&self.state, actor, &intent.action_type, scope)
             {
                 Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} lacks authority for {}", intent.action_type)))
             } else {
@@ -2376,7 +2396,7 @@ impl World {
             }
             None => auth_check
                 .and_then(|_| self.refuse_if_restricted(&intent.action_type, intent.actor_ref.as_deref()))
-                .and_then(|_| Op::parse(&intent.action_type, &intent.parameters))
+                .and_then(|_| Op::parse(&intent.action_type, &command_params))
                 .and_then(|op| self.transact(&[op], &causes, Some(intent.operation_id.clone()), intent.actor_ref.clone(), domain::REASON_COMMAND)),
             })
         };
@@ -2405,6 +2425,29 @@ impl World {
         receipt.authority_revision = Some(self.revision());
         self.state.receipts.get_mut(&intent.operation_id).expect("receipt stored at submission").receipt = receipt;
         Ok(events)
+    }
+
+    /// Whether `id` is an individual, an institution or an office: a grant may name one as its grantor.
+    fn grant_subject_exists(&self, id: &str) -> bool {
+        self.state.rec("individuals", id).is_some() || self.state.rec("institutions", id).is_some() || self.state.rec("offices", id).is_some()
+    }
+
+    /// An institutional question (spec 10.5 External) is answered by the decision authority of the institution:
+    /// when another authority holds the decision scope of the institution (ED-A020), only its holder may resolve
+    /// the task.
+    fn institutional_decision_authority(&self, intent: &Intent) -> Result<()> {
+        if intent.action_type != "core:resolve_external_task" {
+            return Ok(());
+        }
+        let Some(task) = intent.parameters.get("task").and_then(Value::as_str).and_then(|id| self.state.rec("external_tasks", id)) else { return Ok(()) };
+        if task.get("kind").and_then(Value::as_str) != Some(domain::INSTITUTION_DECISION_TASK_KIND) {
+            return Ok(());
+        }
+        let institution = task.get("subject").and_then(Value::as_str).unwrap_or("");
+        match self.decision_leases.current(institution).filter(|l| l.active) {
+            Some(lease) if lease.holder != intent.issuer_id => Err(NexusError::new(ErrorCode::NotAuthorised, format!("the decision on {institution} belongs to {} at epoch {}; a result from {} is refused", lease.holder, lease.epoch, intent.issuer_id))),
+            _ => Ok(()),
+        }
     }
 
     /// Refuses an operation an active restriction rule prohibits, whoever requests it: a host, an actor, a
@@ -2900,11 +2943,10 @@ impl World {
         if let Some(pre) = &act.precondition {
             match pre.eval(state, Some(&ctx))? {
                 Value::Bool(true) => {}
-                other => {
-                    return Err(NexusError::new(
-                        ErrorCode::PreconditionFailed,
-                        format!("the precondition of {} does not hold (it is {})", act.id, if other == Value::Unknown { "unknown".to_string() } else { format!("{other:?}") }),
-                    ))
+                _ => {
+                    // The refusal says the same whether the precondition is false or unknown, so a receipt never
+                    // tells a scoped decision provider whether a concealed condition exists (ED-A019).
+                    return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the precondition of {} does not hold", act.id)))
                 }
             }
         }
@@ -4263,6 +4305,22 @@ fn migrate_state(from: i64, v: &mut Value) -> Result<()> {
         },
         // Version 3 adds the envelope's `decision_leases`; the state is unchanged (a missing list is none).
         2 => Ok(()),
+        // Version 4 names a completed external task `completed` (spec 19) where earlier formats wrote `resolved`.
+        3 => {
+            let Value::Map(m) = v else { return Err(bad("state must be an object")) };
+            let records = m.entry("records".to_string()).or_insert_with(|| Value::Map(BTreeMap::new()));
+            let Value::Map(records) = records else { return Err(bad("records must be an object")) };
+            if let Some(Value::Map(tasks)) = records.get_mut("external_tasks") {
+                for task in tasks.values_mut() {
+                    if let Value::Map(t) = task {
+                        if t.get("status").and_then(Value::as_str) == Some("resolved") {
+                            t.insert("status".to_string(), "completed".into());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
         other => Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("no migration from checkpoint format {other}"))),
     }
 }
@@ -4613,7 +4671,19 @@ impl Provider for World {
                 Self::content_action_ops_in(&mut scratch, &self.instance_id(), &act, &ai)?
             } else {
                 self.refuse_if_restricted(&intent.action_type, intent.actor_ref.as_deref())?;
-                vec![Op::parse(&intent.action_type, &intent.parameters)?]
+                let mut params = intent.parameters.clone();
+                if intent.action_type == "core:grant_authority" {
+                    match params.get("grantor").and_then(Value::as_str) {
+                        None => {
+                            if let Value::Map(m) = &mut params {
+                                m.insert("grantor".into(), intent.issuer_id.as_str().into());
+                            }
+                        }
+                        Some(g) if g != intent.issuer_id && !self.grant_subject_exists(g) => return Err(state::unknown(g)),
+                        _ => {}
+                    }
+                }
+                vec![Op::parse(&intent.action_type, &params)?]
             };
             let mut pend = Vec::new();
             for op in &ops {

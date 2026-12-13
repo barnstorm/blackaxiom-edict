@@ -178,7 +178,7 @@ fn external_tasks_are_idempotent_and_expire() {
     assert_eq!(run(&mut w, "core:resolve_external_task", res("k1", 1)), Status::Completed);
     let _ = w.revision();
     assert_eq!(run(&mut w, "core:resolve_external_task", res("k1", 1)), Status::Completed);
-    assert_eq!(w.state().rec("external_tasks", "task:1").unwrap().get("status"), Some(&s("resolved")));
+    assert_eq!(w.state().rec("external_tasks", "task:1").unwrap().get("status"), Some(&s("completed")));
     assert_eq!(run(&mut w, "core:resolve_external_task", res("k2", 2)), Status::Failed);
 
     let exp = w.state().tick + 2;
@@ -238,7 +238,7 @@ fn version_one_checkpoints_migrate() {
     assert_eq!(w.state().accounts["account:a"].balance("example:food"), 7);
     // a migrated world continues to work, and re-exports at the current version
     assert_eq!(run(&mut w, "core:create_place", Value::map([("name", s("p"))])), Status::Completed);
-    assert_eq!(w.export_checkpoint().get("format_version"), Some(&Value::Int(3)));
+    assert_eq!(w.export_checkpoint().get("format_version"), Some(&Value::Int(4)));
     // tampering is still detected
     let mut bad = cp.clone();
     if let Value::Map(m) = &mut bad {

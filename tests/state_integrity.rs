@@ -536,10 +536,7 @@ fn sys_r01_every_supported_checkpoint_version_migrates_and_unsupported_versions_
             10,
             "v{version} semantics continue"
         );
-        assert_eq!(
-            w.export_checkpoint().get("format_version"),
-            Some(&Value::Int(3))
-        );
+        assert_eq!(w.export_checkpoint().get("format_version"), Some(&Value::Int(4)));
         w.check_invariants().unwrap();
     }
 
@@ -547,7 +544,7 @@ fn sys_r01_every_supported_checkpoint_version_migrates_and_unsupported_versions_
     let mut c = Content::new();
     c.add_resource("example:food").unwrap();
     let mut live = World::restore(WorldConfig::new("legacy", 5), c.clone(), &original).unwrap();
-    for version in [0, 4, 99] {
+    for version in [0, 5, 99] {
         let mut cp = original.clone();
         let Value::Map(body) = &mut cp else {
             unreachable!()
@@ -568,6 +565,38 @@ fn sys_r01_every_supported_checkpoint_version_migrates_and_unsupported_versions_
             "v{version} refusal did not mutate the live world"
         );
     }
+}
+
+/// Format 3 wrote a completed task `resolved`; format 4 names it `completed` (spec 19: "States: pending, accepted,
+/// completed, failed, cancelled, expired"). The migration renames the record, keeps its result and receipt, and
+/// the world continues from it: a second, different result is still the conflict spec 19.1 names.
+#[test]
+fn sys_r01_a_version_three_checkpoint_with_a_resolved_task_migrates_to_the_spec_named_status() {
+    let cp = json::parse(include_str!("fixtures/checkpoint_v3.json")).unwrap();
+    assert_eq!(cp.get("format_version"), Some(&Value::Int(3)));
+    let task = cp.get("state").and_then(|s| s.get("records")).and_then(|r| r.get("external_tasks")).and_then(|t| t.get("task:1")).unwrap();
+    assert_eq!(task.get("status"), Some(&s("resolved")));
+    assert!(task.get("late_results").is_none() && task.get("participants").is_none(), "a format-3 task carries none of the format-4 fields");
+    let mut c = Content::new();
+    c.add_resource("example:food").unwrap();
+    let cfg = WorldConfig::new("legacy3", 11);
+    let mut w = World::restore(cfg.clone(), c.clone(), &cp).unwrap();
+    let task = w.state().rec("external_tasks", "task:1").unwrap().clone();
+    assert_eq!(task.get("status"), Some(&s("completed")));
+    assert_eq!(task.get("result").and_then(|r| r.get("done")), Some(&Value::Bool(true)));
+    assert_eq!(task.get("resolution_key"), Some(&s("k:1")));
+    assert_eq!(w.tick(), 3);
+    assert_eq!(w.export_checkpoint().get("format_version"), Some(&Value::Int(4)));
+    w.submit_command(&cmd("again", "core:resolve_external_task", Value::map([("task", s("task:1")), ("idempotency_key", s("k:2")), ("result", Value::map([("done", false.into())]))]))).unwrap();
+    w.step().unwrap();
+    let again = w.command_status("again").unwrap();
+    assert_eq!((again.status.clone(), again.code), (Status::Failed, Some(ErrorCode::DuplicateConflict)), "{}", again.message);
+    assert_eq!(w.state().rec("external_tasks", "task:1").unwrap().get("result").and_then(|r| r.get("done")), Some(&Value::Bool(true)), "the first result stands");
+    w.submit_command(&cmd("t2", "core:create_external_task", Value::map([("id", s("task:2")), ("kind", s("legacy:errand")), ("subject", s("person:1"))]))).unwrap();
+    w.step().unwrap();
+    assert_eq!(w.command_status("t2").unwrap().status, Status::Completed, "the migrated world carries on");
+    assert_eq!(w.state().rec("external_tasks", "task:2").unwrap().get("status"), Some(&s("pending")));
+    w.check_invariants().unwrap();
 }
 
 fn reservation_world_with_sparse(sparse: bool) -> World {

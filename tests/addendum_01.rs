@@ -692,9 +692,9 @@ fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoi
     assert_eq!(w.query_at_frontier(8, &q, &obs).unwrap().state_hash, live8_frontier_hash);
     assert_eq!(w.query_at_frontier(9, &q, &obs).unwrap().state_hash, live9_hash);
 
-    // 9. Checkpoint export (format 3) & restore & branch preserve active and revoked scoped leases.
+    // 9. Checkpoint export (format 4) & restore & branch preserve active and revoked scoped leases.
     let cp = w.export_checkpoint();
-    assert_eq!(cp.get("format_version").and_then(Value::as_int), Some(3));
+    assert_eq!(cp.get("format_version").and_then(Value::as_int), Some(4));
     let leases = cp.get("decision_leases").and_then(Value::as_list).unwrap();
     assert!(leases.iter().any(|l| l.get("scope") == Some(&s("person:a")) && l.get("active") == Some(&true.into())));
     assert!(leases.iter().any(|l| l.get("scope") == Some(&s("person:a#example:hang")) && l.get("epoch") == Some(&2.into()) && l.get("active") == Some(&true.into())));

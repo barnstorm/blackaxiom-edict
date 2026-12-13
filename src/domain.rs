@@ -17,6 +17,8 @@ pub const INDIVIDUAL_TYPE: &str = "individual";
 pub const PROCEDURE_AUTOMATIC: &str = "automatic";
 /// The kind of the external task that carries an appointment question (spec 10.5 External, spec 19).
 pub const APPOINTMENT_TASK_KIND: &str = "office_appointment";
+/// The kind of the external task that carries an institution's question under its `external` procedure (spec 10.5, 19).
+pub const INSTITUTION_DECISION_TASK_KIND: &str = "institution_decision";
 
 /// Who made a change, as a change's event records in its `reason` (spec 11.2 step 6, 12.2): a host command,
 /// an actor's intent, a rule reacting to an event, a module, or periodic decay.
@@ -293,6 +295,7 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
             if i_req(p, "quantity")? <= 0 {
                 return Err(bad("quantity must be positive"));
             }
+            check_reservations(p)?;
         }
         "core:set_belief" => check_belief_params(p)?,
         "core:set_beliefs" => {
@@ -346,9 +349,156 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
                 }
             }
         }
+        // Spec 10.4: a grant identifies its grantor (the issuer, unless named) and its revocation conditions.
+        "core:grant_authority" => {
+            s_opt(p, "grantor")?;
+            str_list(p, "revocation_conditions")?;
+        }
+        "core:revoke_authority" => {
+            s_opt(p, "revoker")?;
+        }
+        // Spec 10.5 External and spec 19: an institutional question is a task with a deadline and a late-result policy.
+        "core:institution_decide" => {
+            check_late_results(p)?;
+            check_future_tick(p, "expires_tick")?;
+            if let Some(v) = p.get("votes") {
+                let votes = v.as_map().ok_or_else(|| bad("votes must be an object of individual: yes | no | abstain"))?;
+                for (who, vote) in votes {
+                    if who.is_empty() {
+                        return Err(bad("a vote is keyed by an individual"));
+                    }
+                    if !matches!(vote.as_str(), Some("yes" | "no" | "abstain")) {
+                        return Err(bad("a vote is yes, no or abstain"));
+                    }
+                }
+            }
+        }
+        "core:create_office" => {
+            if i_opt(p, "appointment_expires_ticks")?.map_or(false, |n| n <= 0) {
+                return Err(bad("appointment_expires_ticks must be positive"));
+            }
+        }
+        "core:create_external_task" => {
+            check_late_results(p)?;
+            check_future_tick(p, "expires_tick")?;
+            check_permitted_result(p)?;
+            str_list(p, "participants")?;
+            s_opt(p, "action_id")?;
+            check_reservations(p)?;
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// `late_results` is absent, `reject` (the default) or `accept` (spec 19.1: "Late results shall follow the configured expiry policy").
+fn check_late_results(p: &Value) -> Result<()> {
+    match s_opt(p, "late_results")?.as_deref() {
+        None | Some("reject") | Some("accept") => Ok(()),
+        Some(_) => Err(bad("late_results must be reject or accept")),
+    }
+}
+
+fn check_future_tick(p: &Value, key: &str) -> Result<()> {
+    if i_opt(p, key)?.map_or(false, |t| t <= 0) {
+        return Err(bad(&format!("{key} must be a positive tick")));
+    }
+    Ok(())
+}
+
+/// `permitted_result` names the fields a result may carry and each one's type: `string`, `integer`, `bool` or `value`.
+fn check_permitted_result(p: &Value) -> Result<()> {
+    match p.get("permitted_result") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Map(m)) => {
+            for (field, kind) in m {
+                if field.is_empty() || !matches!(kind.as_str(), Some("string" | "integer" | "bool" | "value")) {
+                    return Err(bad("permitted_result maps each result field to string, integer, bool or value"));
+                }
+            }
+            Ok(())
+        }
+        Some(_) => Err(bad("permitted_result must be an object of field: type")),
+    }
+}
+
+/// A result against a task's `permitted_result`: every permitted field present with its type, and no other.
+fn result_permitted(permitted: &Value, result: &Value) -> Result<()> {
+    let Value::Map(m) = permitted else { return Ok(()) };
+    let fields = result.as_map().ok_or_else(|| bad("the result must be an object"))?;
+    for (field, kind) in m {
+        let value = fields.get(field).ok_or_else(|| bad(&format!("the result lacks {field}")))?;
+        let ok = match kind.as_str() {
+            Some("string") => value.as_str().is_some(),
+            Some("integer") => value.as_int().is_some(),
+            Some("bool") => value.as_bool().is_some(),
+            _ => !matches!(value, Value::Null),
+        };
+        if !ok {
+            return Err(bad(&format!("the result's {field} is not a {kind:?}")));
+        }
+    }
+    if let Some(extra) = fields.keys().find(|f| !m.contains_key(*f)) {
+        return Err(bad(&format!("the result carries {extra}, which is not permitted")));
+    }
+    Ok(())
+}
+
+/// `reservations` is absent or a non-empty list of `{account, resource, quantity}` with a positive quantity.
+fn check_reservations(p: &Value) -> Result<()> {
+    match p.get("reservations") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::List(l)) if !l.is_empty() => {
+            for r in l {
+                s_of(r, "account")?;
+                s_of(r, "resource")?;
+                if i_req(r, "quantity")? <= 0 {
+                    return Err(bad("reservation quantity must be positive"));
+                }
+            }
+            Ok(())
+        }
+        Some(_) => Err(bad("reservations must be a non-empty list of account, resource and quantity")),
+    }
+}
+
+/// Reserves each `{account, resource, quantity}` of `p.reservations` and returns the events with the stored list.
+fn reserve_list(s: &mut State, resources: &BTreeSet<String>, p: &Value) -> Result<(Vec<Pending>, Value)> {
+    let mut out = Vec::new();
+    let mut stored = Vec::new();
+    if let Some(Value::List(list)) = p.get("reservations") {
+        for r in list {
+            let (account, resource) = (s_of(r, "account")?, s_of(r, "resource")?);
+            let quantity = i_req(r, "quantity")?;
+            out.extend(apply_op(s, resources, &Op::Reserve { account: account.clone(), resource: resource.clone(), quantity })?);
+            stored.push(Value::map([("account", account.as_str().into()), ("resource", resource.as_str().into()), ("quantity", quantity.into())]));
+        }
+    }
+    Ok((out, Value::List(stored)))
+}
+
+/// Releases the reservations a record stored (`reservations`), as far as the account still holds them.
+fn release_stored(s: &mut State, resources: &BTreeSet<String>, reservations: &Value) -> Result<Vec<Pending>> {
+    let list: Vec<(String, String, i64)> = reservations
+        .as_list()
+        .map(|l| {
+            l.iter()
+                .filter_map(|r| {
+                    let a = r.get("account")?.as_str()?.to_string();
+                    let res = r.get("resource")?.as_str()?.to_string();
+                    let q = r.get("quantity")?.as_int()?;
+                    Some((a, res, q))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for (account, resource, quantity) in list {
+        if s.accounts.get(&account).map_or(false, |a| a.active && a.reserved.get(&resource).copied().unwrap_or(0) >= quantity) {
+            out.extend(apply_op(s, resources, &Op::Release { account, resource, quantity })?);
+        }
+    }
+    Ok(out)
 }
 
 fn need<'a>(s: &'a State, coll: &str, id: &str) -> Result<&'a Value> {
@@ -573,22 +723,62 @@ pub fn route(s: &State, from: &str, to: &str) -> Option<(i64, Vec<String>)> {
     None
 }
 
-/// Effective authority: deny overrides allow; subjects are the individual, its institutions and held offices.
-/// Ignores revoked grants and grants outside their validity period.
+/// The charter's policy-combination rule (spec 10.4: "Use deny-overrides as the default policy-combination rule.
+/// Permit an alternative explicit rule in the charter"): `deny_overrides`, the default, or `allow_overrides`.
+pub const ALLOW_OVERRIDES: &str = "allow_overrides";
+
+/// Effective authority (spec 10.4): permission is resolved from valid grants to the individual, its institutions
+/// and its offices. A grant with a scope authorises only a request in that scope. Revoked grants and grants
+/// outside their validity period are ignored. Deny overrides allow, unless the subject's charter declares
+/// `allow_overrides`.
 pub fn authorised(s: &State, individual: &str, action: &str) -> bool {
-    let mut subjects: BTreeSet<String> = BTreeSet::from([individual.to_string()]);
+    authorised_in(s, individual, action, None)
+}
+
+/// [`authorised`] for a request made in `scope`.
+pub fn authorised_in(s: &State, individual: &str, action: &str, scope: Option<&str>) -> bool {
+    let (allowed, denied) = resolve(s, individual, action, scope);
+    allowed && !denied
+}
+
+/// Whether an effective `deny` grant blocks `individual` from `action` (a request in `scope`).
+pub fn explicitly_denied_in(s: &State, individual: &str, action: &str, scope: Option<&str>) -> bool {
+    resolve(s, individual, action, scope).1
+}
+
+/// Returns true if an explicit active `deny` grant blocks `individual` from `action`.
+pub fn explicitly_denied(s: &State, individual: &str, action: &str) -> bool {
+    explicitly_denied_in(s, individual, action, None)
+}
+
+/// Whether any subject permits, and whether any subject denies, `action` for `individual` in `scope`.
+fn resolve(s: &State, individual: &str, action: &str, scope: Option<&str>) -> (bool, bool) {
+    // The subjects are the individual, the institutions it is an active member of and the offices it holds.
+    let mut subjects: Vec<String> = vec![individual.to_string()];
+    let mut declares_allow = false;
+    let mut declares_deny = false;
     for (_, m) in s.recs("memberships") {
         if field_str(m, "individual") == individual && m.get("active").and_then(Value::as_bool).unwrap_or(false) {
-            subjects.insert(field_str(m, "institution").to_string());
+            let institution = field_str(m, "institution").to_string();
+            match s.rec("institutions", &institution).and_then(|i| i.get("charter")).and_then(|c| c.get("authority_combination")).and_then(Value::as_str) {
+                Some(ALLOW_OVERRIDES) => declares_allow = true,
+                Some(_) => declares_deny = true,
+                None => {}
+            }
+            subjects.push(institution);
         }
     }
     for (id, o) in s.recs("offices") {
         if field_str(o, "holder") == individual {
-            subjects.insert(id.clone());
+            subjects.push(id.clone());
         }
     }
+    // The combination rule is the default, deny-overrides, unless a charter of the individual's institutions
+    // declares allow-overrides and none declares the default.
+    let allow_overrides = declares_allow && !declares_deny;
     let tick = s.tick;
-    let mut allowed = false;
+    let mut any_allowed = false;
+    let mut any_denied = false;
     for (_, g) in s.recs("authority_grants") {
         if g.get("revoked").and_then(Value::as_bool).unwrap_or(false) {
             continue;
@@ -604,46 +794,21 @@ pub fn authorised(s: &State, individual: &str, action: &str) -> bool {
             }
         }
         let act = field_str(g, "action");
-        if subjects.contains(field_str(g, "subject")) && (act == action || act == "*") {
+        let grant_scope = g.get("scope").and_then(Value::as_str).filter(|x| !x.is_empty() && *x != "*");
+        let in_scope = grant_scope.map_or(true, |gs| Some(gs) == scope);
+        if subjects.iter().any(|x| x == field_str(g, "subject")) && (act == action || act == "*") && in_scope {
             if field_str(g, "effect") == "deny" {
-                return false;
+                any_denied = true;
+            } else {
+                any_allowed = true;
             }
-            allowed = true;
         }
     }
-    allowed
-}
-
-/// Returns true if an explicit active `deny` grant blocks `individual` from `action`.
-pub fn explicitly_denied(s: &State, individual: &str, action: &str) -> bool {
-    let mut subjects: BTreeSet<String> = BTreeSet::from([individual.to_string()]);
-    for (_, m) in s.recs("memberships") {
-        if field_str(m, "individual") == individual && m.get("active").and_then(Value::as_bool).unwrap_or(false) {
-            subjects.insert(field_str(m, "institution").to_string());
-        }
+    if allow_overrides {
+        (any_allowed, !any_allowed && any_denied)
+    } else {
+        (any_allowed && !any_denied, any_denied)
     }
-    for (id, o) in s.recs("offices") {
-        if field_str(o, "holder") == individual {
-            subjects.insert(id.clone());
-        }
-    }
-    let tick = s.tick;
-    for (_, g) in s.recs("authority_grants") {
-        if g.get("revoked").and_then(Value::as_bool).unwrap_or(false) {
-            continue;
-        }
-        if g.get("valid_from").and_then(Value::as_int).map_or(false, |vf| tick < vf) {
-            continue;
-        }
-        if g.get("valid_until").and_then(Value::as_int).map_or(false, |vu| tick > vu) {
-            continue;
-        }
-        let act = field_str(g, "action");
-        if subjects.contains(field_str(g, "subject")) && (act == action || act == "*") && field_str(g, "effect") == "deny" {
-            return true;
-        }
-    }
-    false
 }
 
 const COMMITMENT_NEXT: &[(&str, &[&str])] = &[
@@ -860,12 +1025,17 @@ pub fn apply(
             // 1 open commitments are cancelled
             let open: Vec<String> = s.recs("commitments").filter(|(_, c)| open_commitment(field_str(c, "status")) && (field_str(c, "debtor") == id || field_str(c, "creditor") == id)).map(|(k, _)| k.clone()).collect();
             for c in open {
+                let held = need(s, "commitments", &c)?.get("reservations").cloned().unwrap_or(Value::Null);
+                out.extend(release_stored(s, resources, &held)?);
                 s.update("commitments", &c, vec![("status", "cancelled".into())]);
                 out.push(ev("commitment.cancelled", vec![c.clone(), id.clone()], Value::map([("id", c.as_str().into()), ("reason", "deactivation".into())])));
             }
-            // 2 pending external tasks naming the individual are cancelled
-            let tasks: Vec<String> = s.recs("external_tasks").filter(|(_, t)| field_str(t, "status") == "pending" && field_str(t, "subject") == id).map(|(k, _)| k.clone()).collect();
+            // 2 pending and accepted external tasks naming the individual are cancelled, their reservations released
+            // (spec 8.2 step 4: "Release resource reservations that are no longer valid")
+            let tasks: Vec<String> = s.recs("external_tasks").filter(|(_, t)| matches!(field_str(t, "status"), "pending" | "accepted") && field_str(t, "subject") == id).map(|(k, _)| k.clone()).collect();
             for t in tasks {
+                let held = need(s, "external_tasks", &t)?.get("reservations").cloned().unwrap_or(Value::Null);
+                out.extend(release_stored(s, resources, &held)?);
                 s.update("external_tasks", &t, vec![("status", "cancelled".into())]);
                 out.push(ev("task.cancelled", vec![t.clone()], Value::map([("id", t.as_str().into())])));
             }
@@ -1010,6 +1180,11 @@ pub fn apply(
         }
         "core:create_institution" => {
             let id = new_id(s, "institution", "institutions", s_opt(p, "id")?)?;
+            if let Some(rule) = map_opt(p, "charter")?.get("authority_combination") {
+                if !matches!(rule.as_str(), Some("deny_overrides" | ALLOW_OVERRIDES)) {
+                    return Err(bad("charter authority_combination is deny_overrides or allow_overrides"));
+                }
+            }
             s.put_new("institutions", &id, "institution", vec![("name", s_of(p, "name")?.into()), ("charter", Value::Map(map_opt(p, "charter")?))]);
             Ok(vec![ev("institution.created", vec![id.clone()], Value::map([("id", id.as_str().into())]))])
         }
@@ -1071,6 +1246,7 @@ pub fn apply(
                     ("required_capabilities", req_caps),
                     ("auto_appoint", auto_appoint.into()),
                     ("appointment_procedure", procedure.map_or(Value::Null, Value::from)),
+                    ("appointment_expires_ticks", i_opt(p, "appointment_expires_ticks")?.map_or(Value::Null, Value::from)),
                     ("vacant_since", tick.into()),
                 ],
             );
@@ -1096,6 +1272,11 @@ pub fn apply(
             if s.rec("individuals", &subject).is_none() && s.rec("institutions", &subject).is_none() && s.rec("offices", &subject).is_none() {
                 return Err(unknown(&subject));
             }
+            // A grant names its grantor: the one the command names (an individual, institution or office of the
+            // world, checked where it is admitted), else its issuer; a rule or module effect records the rule or
+            // module that made it (the reason the transaction manager passes).
+            let grantor = s_opt(p, "grantor")?.unwrap_or_else(|| reason.to_string());
+            let revocation_conditions = Value::List(str_list(p, "revocation_conditions")?.into_iter().map(Value::from).collect());
             let id = new_id(s, "grant", "authority_grants", s_opt(p, "id")?)?;
             let scope = s_opt(p, "scope")?.map_or(Value::Null, Value::from);
             let valid_from = i_opt(p, "valid_from")?.map_or(Value::Null, Value::from);
@@ -1111,10 +1292,12 @@ pub fn apply(
                     ("scope", scope),
                     ("valid_from", valid_from),
                     ("valid_until", valid_until),
+                    ("grantor", grantor.as_str().into()),
+                    ("revocation_conditions", revocation_conditions),
                     ("revoked", false.into()),
                 ],
             );
-            Ok(vec![ev("authority.granted", vec![subject.clone()], Value::map([("id", id.as_str().into()), ("effect", effect.as_str().into())]))])
+            Ok(vec![ev("authority.granted", vec![subject.clone()], Value::map([("id", id.as_str().into()), ("effect", effect.as_str().into()), ("grantor", grantor.as_str().into())]))])
         }
         "core:revoke_authority" => {
             let id = s_of(p, "grant")?;
@@ -1123,8 +1306,14 @@ pub fn apply(
                 return Err(transition_err(format!("grant {id} is already revoked")));
             }
             let subject = field_str(&g, "subject").to_string();
+            let grantor = field_str(&g, "grantor").to_string();
+            // Spec 10.4: a named revoker must be the grantor; unnamed, the host revokes.
+            let revoker = s_opt(p, "revoker")?;
+            if revoker.as_deref().map_or(false, |r| r != grantor) {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, format!("grant {id} was given by {grantor}; a revoker who is not the grantor may not revoke it")));
+            }
             s.update("authority_grants", &id, vec![("revoked", true.into())]);
-            Ok(vec![ev("authority.revoked", vec![id.clone(), subject], Value::map([("id", id.as_str().into())]))])
+            Ok(vec![ev("authority.revoked", vec![id.clone(), subject], Value::map([("id", id.as_str().into()), ("grantor", grantor.as_str().into()), ("revoker", revoker.map_or(Value::Null, |r| r.as_str().into()))]))])
         }
         "core:institution_decide" => decide(s, p),
         "core:create_commitment" => {
@@ -1138,6 +1327,8 @@ pub fn apply(
                 return Err(unknown(&resource));
             }
             let id = new_id(s, "commitment", "commitments", s_opt(p, "id")?)?;
+            // Spec 12.3: a commitment may hold reservations; they are released when a terminal state occurs.
+            let (mut out, reservations) = reserve_list(s, resources, p)?;
             s.put_new(
                 "commitments",
                 &id,
@@ -1148,10 +1339,12 @@ pub fn apply(
                     ("resource", resource.as_str().into()),
                     ("quantity", i_req(p, "quantity")?.into()),
                     ("due_tick", i_opt(p, "due_tick")?.map_or(Value::Null, Value::from)),
+                    ("reservations", reservations),
                     ("status", "proposed".into()),
                 ],
             );
-            Ok(vec![ev("commitment.proposed", vec![id.clone(), debtor, creditor], Value::map([("id", id.as_str().into())]))])
+            out.push(ev("commitment.proposed", vec![id.clone(), debtor, creditor], Value::map([("id", id.as_str().into())])));
+            Ok(out)
         }
         "core:transition_commitment" => {
             let (id, to) = (s_of(p, "commitment")?, s_of(p, "to")?);
@@ -1163,8 +1356,15 @@ pub fn apply(
             if to == "fulfilled" {
                 return Err(precondition("use settle_commitment to fulfil a commitment".into()));
             }
+            // Spec 12.3: reservations end with a terminal state; an accepted commitment still holds its claim.
+            let mut out = Vec::new();
+            if !open_commitment(&to) {
+                let held = need(s, "commitments", &id)?.get("reservations").cloned().unwrap_or(Value::Null);
+                out = release_stored(s, resources, &held)?;
+            }
             s.update("commitments", &id, vec![("status", to.as_str().into())]);
-            Ok(vec![ev(&format!("commitment.{to}"), vec![id.clone()], Value::map([("id", id.as_str().into()), ("from", from.as_str().into())]))])
+            out.push(ev(&format!("commitment.{to}"), vec![id.clone()], Value::map([("id", id.as_str().into()), ("from", from.as_str().into())])));
+            Ok(out)
         }
         "core:settle_commitment" => {
             let id = s_of(p, "commitment")?;
@@ -1178,6 +1378,7 @@ pub fn apply(
                 return Err(precondition("accounts must belong to the debtor and creditor".into()));
             }
             let mut out = crate::ops::apply_with_defs(s, resources, defs, &Op::Transfer { from: fa, to: ta, resource: field_str(&c, "resource").to_string(), quantity: c.get("quantity").and_then(Value::as_int).unwrap_or(0) })?;
+            out.extend(release_stored(s, resources, c.get("reservations").unwrap_or(&Value::Null))?);
             s.update("commitments", &id, vec![("status", "fulfilled".into())]);
             out.push(ev("commitment.fulfilled", vec![id.clone()], Value::map([("id", id.as_str().into())])));
             Ok(out)
@@ -1458,20 +1659,12 @@ pub fn apply(
             if expires.map_or(false, |e| e <= tick) {
                 return Err(precondition("expires_tick must be in the future".into()));
             }
-            let mut out = Vec::new();
-            let mut stored_res = Vec::new();
-            if let Some(Value::List(res_list)) = p.get("reservations") {
-                for r in res_list {
-                    let acct = s_of(r, "account")?;
-                    let res = s_of(r, "resource")?;
-                    let qty = i_req(r, "quantity")?;
-                    if qty <= 0 {
-                        return Err(bad("reservation quantity must be positive"));
-                    }
-                    out.extend(apply_op(s, resources, &Op::Reserve { account: acct.clone(), resource: res.clone(), quantity: qty })?);
-                    stored_res.push(Value::map([("account", acct.as_str().into()), ("resource", res.as_str().into()), ("quantity", qty.into())]));
-                }
+            // Spec 19: a task carries its action, participants, permitted result schema, optional deadline and
+            // reservations; spec 19.1: its late-result policy.
+            for who in str_list(p, "participants")? {
+                active_individual(s, &who)?;
             }
+            let (mut out, stored_res) = reserve_list(s, resources, p)?;
             s.put_new(
                 "external_tasks",
                 &id,
@@ -1480,7 +1673,11 @@ pub fn apply(
                     ("kind", s_of(p, "kind")?.into()),
                     ("subject", s_opt(p, "subject")?.map_or(Value::Null, Value::from)),
                     ("request", p.get("request").cloned().unwrap_or(Value::Null)),
-                    ("reservations", Value::List(stored_res)),
+                    ("action_id", s_opt(p, "action_id")?.map_or(Value::Null, Value::from)),
+                    ("participants", Value::List(str_list(p, "participants")?.into_iter().map(Value::from).collect())),
+                    ("permitted_result", p.get("permitted_result").cloned().unwrap_or(Value::Null)),
+                    ("late_results", s_opt(p, "late_results")?.map_or(Value::from("reject"), Value::from)),
+                    ("reservations", stored_res),
                     ("status", "pending".into()),
                     ("expires_tick", expires.map_or(Value::Null, Value::from)),
                     ("resolution_key", Value::Null),
@@ -1500,39 +1697,44 @@ pub fn apply(
         }
         "core:cancel_external_task" => {
             let id = s_of(p, "task")?;
-            let t = need(s, "external_tasks", &id)?;
-            if !matches!(field_str(t, "status"), "pending" | "accepted") {
-                return Err(transition_err(format!("task {id} is {}", field_str(t, "status"))));
+            let t = need(s, "external_tasks", &id)?.clone();
+            if !matches!(field_str(&t, "status"), "pending" | "accepted") {
+                return Err(transition_err(format!("task {id} is {}", field_str(&t, "status"))));
             }
-            let mut out = release_task_reservations(s, resources, &id)?;
+            let mut out = release_stored(s, resources, t.get("reservations").unwrap_or(&Value::Null))?;
             s.update("external_tasks", &id, vec![("status", "cancelled".into())]);
             out.push(ev("task.cancelled", vec![id.clone()], Value::map([("id", id.as_str().into())])));
             Ok(out)
         }
         "core:resolve_external_task" => {
             let (id, key) = (s_of(p, "task")?, s_of(p, "idempotency_key")?);
-            let t = need(s, "external_tasks", &id)?;
-            let (kind, subject) = (field_str(t, "kind").to_string(), field_str(t, "subject").to_string());
-            match field_str(t, "status") {
-                "resolved" => {
-                    return if field_str(t, "resolution_key") == key && t.get("result") == p.get("result") {
+            let t = need(s, "external_tasks", &id)?.clone();
+            let (kind, subject) = (field_str(&t, "kind").to_string(), field_str(&t, "subject").to_string());
+            let accepts_late = field_str(&t, "late_results") == "accept";
+            match field_str(&t, "status") {
+                // Spec 19.1: the same result again is answered by its receipt; a different one is a conflict.
+                "completed" => {
+                    return if field_str(&t, "resolution_key") == key && t.get("result") == p.get("result") {
                         Ok(vec![])
                     } else {
-                        Err(duplicate(format!("task {id} was already resolved differently")))
+                        Err(duplicate(format!("task {id} was already completed with another result")))
                     };
                 }
                 "pending" | "accepted" => {}
+                "expired" if accepts_late => {}
                 other => return Err(transition_err(format!("task {id} is {other}"))),
             }
-            let mut out = release_task_reservations(s, resources, &id)?;
             let result = p.get("result").cloned().unwrap_or(Value::Null);
-            s.update("external_tasks", &id, vec![("status", "resolved".into()), ("resolution_key", key.as_str().into()), ("result", result.clone())]);
+            result_permitted(t.get("permitted_result").unwrap_or(&Value::Null), &result)?;
+            let mut out = release_stored(s, resources, t.get("reservations").unwrap_or(&Value::Null))?;
+            s.update("external_tasks", &id, vec![("status", "completed".into()), ("resolution_key", key.as_str().into()), ("result", result.clone())]);
             out.push(ev("task.resolved", vec![id.clone()], Value::map([("id", id.as_str().into()), ("result", result.clone())])));
             // Spec 19.1 step 6: the engine validates the result and applies the configured outcome. For an
             // appointment question (spec 10.3, 10.5) the outcome is the appointment of the individual named, who
-            // must be a candidate now; a result naming nobody declines, and the office stays vacant.
+            // must be a candidate now; a result naming nobody declines, and the office stays vacant. For an
+            // institutional question (spec 10.5 External) the result names the outcome, recorded as the decision.
             if kind == APPOINTMENT_TASK_KIND {
-                let office = subject;
+                let office = subject.clone();
                 if let Some(ind) = result.get("individual").and_then(Value::as_str).filter(|x| !x.is_empty()) {
                     let cands = candidates(s, &office);
                     if !cands.iter().any(|c| c == ind) {
@@ -1541,35 +1743,24 @@ pub fn apply(
                     out.extend(appoint(s, &office, ind, s_opt(p, "cause_event_id")?.as_deref())?);
                 }
             }
+            if kind == INSTITUTION_DECISION_TASK_KIND {
+                let outcome = result.get("outcome").and_then(Value::as_str).filter(|o| matches!(*o, "accepted" | "rejected")).ok_or_else(|| bad("the result of an institutional decision names its outcome: accepted or rejected"))?;
+                let request = t.get("request").cloned().unwrap_or(Value::Null);
+                out.push(ev(
+                    "institution.decided",
+                    vec![subject.clone()],
+                    Value::map([
+                        ("institution", subject.as_str().into()),
+                        ("proposal", request.get("proposal").cloned().unwrap_or(Value::Null)),
+                        ("procedure", request.get("procedure").cloned().unwrap_or(Value::Null)),
+                        ("outcome", outcome.into()),
+                    ]),
+                ));
+            }
             Ok(out)
         }
         other => Err(bad(&format!("unknown command type {other:?}"))),
     }
-}
-
-fn release_task_reservations(s: &mut State, resources: &BTreeSet<String>, task_id: &str) -> Result<Vec<Pending>> {
-    let list: Vec<(String, String, i64)> = s
-        .rec("external_tasks", task_id)
-        .and_then(|t| t.get("reservations"))
-        .and_then(Value::as_list)
-        .map(|l| {
-            l.iter()
-                .filter_map(|r| {
-                    let a = r.get("account")?.as_str()?.to_string();
-                    let res = r.get("resource")?.as_str()?.to_string();
-                    let q = r.get("quantity")?.as_int()?;
-                    Some((a, res, q))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for (account, resource, quantity) in list {
-        if s.accounts.get(&account).map_or(false, |a| a.active && a.reserved.get(&resource).copied().unwrap_or(0) >= quantity) {
-            out.extend(apply_op(s, resources, &Op::Release { account, resource, quantity })?);
-        }
-    }
-    Ok(out)
 }
 
 fn vacate(s: &mut State, office: &str, reason: &str) -> Result<Vec<Pending>> {
@@ -1601,6 +1792,11 @@ fn appoint(s: &mut State, office: &str, ind: &str, authorised_by: Option<&str>) 
     active_individual(s, ind)?;
     if s.rec("memberships", &format!("membership:{inst}:{ind}")).and_then(|m| m.get("active")).and_then(Value::as_bool) != Some(true) {
         return Err(precondition(format!("{ind} is not a member of {inst}")));
+    }
+    // Spec 10.3: eligibility is the office's required capabilities; an appointment outside them is refused
+    // whoever makes it (a command, the fixed-order default or the answer to a question).
+    if !candidates(s, office).iter().any(|c| c == ind) {
+        return Err(precondition(format!("{ind} does not hold the capabilities {office} requires")));
     }
     let tick = s.tick;
     let aid = s.alloc_id("appointment");
@@ -1722,7 +1918,8 @@ pub fn fill_vacancies(s: &mut State, cause_of: &dyn Fn(&str) -> Option<String>) 
                     ("request", request),
                     ("reservations", Value::List(vec![])),
                     ("status", "pending".into()),
-                    ("expires_tick", Value::Null),
+                    // The office's `appointment_expires_ticks` gives the question its deadline (spec 10.5: "decision expiry").
+                    ("expires_tick", s.rec("offices", &office).and_then(|o| o.get("appointment_expires_ticks")).and_then(Value::as_int).map_or(Value::Null, |n| (s.tick + n).into())),
                     ("resolution_key", Value::Null),
                 ],
             );
@@ -1746,6 +1943,20 @@ fn decide(s: &mut State, p: &Value) -> Result<Vec<Pending>> {
         .collect();
     if members.is_empty() {
         return Err(precondition(format!("{inst} has no members")));
+    }
+    // A vote is cast by an active member of the institution (spec 10.2, 10.5): a non-member's key, an
+    // unavailable member's vote or a value other than yes, no or abstain is refused, never ignored. An
+    // abstention is recorded and counted as neither side.
+    for (who, vote) in &votes {
+        if !members.contains_key(who) {
+            return Err(bad(&format!("{who} is not a member of {inst} and may not vote")));
+        }
+        if !matches!(vote.as_str(), Some("yes" | "no" | "abstain")) {
+            return Err(bad(&format!("{who}'s vote is not yes, no or abstain")));
+        }
+        if s.rec("individuals", who).and_then(|r| r.get("status")).and_then(Value::as_str) != Some("active") {
+            return Err(bad(&format!("{who} is not active and may not vote")));
+        }
     }
     let tally = |weighted: bool| -> (i64, i64) {
         let (mut y, mut n) = (0, 0);
@@ -1777,9 +1988,31 @@ fn decide(s: &mut State, p: &Value) -> Result<Vec<Pending>> {
             let holder = need(s, "offices", office)?.get("holder").and_then(Value::as_str).map(str::to_string).ok_or_else(|| precondition(format!("{office} is vacant")))?;
             if votes.get(&holder).and_then(Value::as_str) == Some("yes") { "accepted" } else { "rejected" }
         }
+        // Spec 10.5 External and spec 19: the question is a task carrying the proposal, the procedure, the
+        // participants (the active members and their weights), an optional deadline and the late-result policy.
         "external" => {
+            let expires = i_opt(p, "expires_tick")?;
+            if expires.map_or(false, |e| e <= s.tick) {
+                return Err(precondition("expires_tick must be in the future".into()));
+            }
+            let participants: Vec<Value> = members.iter().map(|(who, weight)| Value::map([("individual", who.as_str().into()), ("weight", (*weight).into())])).collect();
             let tid = s.alloc_id("task");
-            s.put_new("external_tasks", &tid, "external_task", vec![("kind", "institution_decision".into()), ("subject", inst.as_str().into()), ("request", Value::map([("proposal", proposal.as_str().into())])), ("status", "pending".into()), ("expires_tick", Value::Null), ("resolution_key", Value::Null)]);
+            s.put_new(
+                "external_tasks",
+                &tid,
+                "external_task",
+                vec![
+                    ("kind", INSTITUTION_DECISION_TASK_KIND.into()),
+                    ("subject", inst.as_str().into()),
+                    ("request", Value::map([("proposal", proposal.as_str().into()), ("procedure", procedure.as_str().into())])),
+                    ("participants", Value::List(participants)),
+                    ("late_results", s_opt(p, "late_results")?.map_or(Value::from("reject"), Value::from)),
+                    ("reservations", Value::List(vec![])),
+                    ("status", "pending".into()),
+                    ("expires_tick", expires.map_or(Value::Null, Value::from)),
+                    ("resolution_key", Value::Null),
+                ],
+            );
             return Ok(vec![ev("task.created", vec![tid.clone(), inst], Value::map([("id", tid.as_str().into())]))]);
         }
         other => return Err(bad(&format!("unknown decision procedure {other:?}"))),
@@ -1819,14 +2052,20 @@ pub fn expire(s: &mut State, resources: &BTreeSet<String>) -> Vec<Pending> {
         .map(|(k, _)| k.clone())
         .collect();
     for t in tasks {
-        if let Ok(rel) = release_task_reservations(s, resources, &t) {
-            out.extend(rel);
+        if let Some(task) = s.rec("external_tasks", &t).cloned() {
+            if let Ok(rel) = release_stored(s, resources, task.get("reservations").unwrap_or(&Value::Null)) {
+                out.extend(rel);
+            }
         }
         s.update("external_tasks", &t, vec![("status", "expired".into())]);
         out.push(ev("task.expired", vec![t.clone()], Value::map([("id", t.as_str().into())])));
     }
     let cs: Vec<String> = s.recs("commitments").filter(|(_, c)| open_commitment(field_str(c, "status")) && c.get("due_tick").and_then(Value::as_int).map_or(false, |d| d < tick)).map(|(k, _)| k.clone()).collect();
     for c in cs {
+        let held = s.rec("commitments", &c).and_then(|x| x.get("reservations")).cloned().unwrap_or(Value::Null);
+        if let Ok(rel) = release_stored(s, resources, &held) {
+            out.extend(rel);
+        }
         s.update("commitments", &c, vec![("status", "expired".into())]);
         out.push(ev("commitment.expired", vec![c.clone()], Value::map([("id", c.as_str().into())])));
     }
