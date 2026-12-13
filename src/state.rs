@@ -621,6 +621,11 @@ impl State {
     }
 
     pub fn from_value(v: &Value) -> Result<State> {
+        Self::from_value_with_defs(v, &BTreeMap::new())
+    }
+
+    /// Restores state and checks its resource records against the same definitions the live world uses.
+    pub fn from_value_with_defs(v: &Value, defs: &BTreeMap<String, crate::rules::ResourceDef>) -> Result<State> {
         let u = |k: &str| -> Result<u64> {
             u64::try_from(req_int(v, k)?).map_err(|_| bad(&format!("{k} out of range")))
         };
@@ -667,7 +672,7 @@ impl State {
             let coll = x.as_map().ok_or_else(|| bad("collection must be an object"))?;
             s.records.insert(k.clone(), std::sync::Arc::new(coll.iter().map(|(i, r)| (i.clone(), std::sync::Arc::new(r.clone()))).collect()));
         }
-        s.validate_references()?;
+        s.validate_references_with_defs(defs)?;
         Ok(s)
     }
 

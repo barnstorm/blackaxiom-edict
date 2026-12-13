@@ -2023,6 +2023,14 @@ impl World {
         if let Some((&t, _)) = self.recorded_decisions.range(now + 1..).next() {
             consider(t);
         }
+        for (_, r) in self.state.recs("reservations") {
+            if let Some(t) = r.get("expiry_tick").and_then(Value::as_int) {
+                consider(t);
+            }
+        }
+        if let Some(interval) = self.cfg.invariant_check_interval.filter(|i| *i > 0) {
+            consider(now.saturating_add(interval - now.rem_euclid(interval)));
+        }
         let int_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_int);
         for (_, t) in self.state.recs("external_tasks") {
             if matches!(s_of(t, "status"), "pending" | "accepted") {
@@ -2113,7 +2121,8 @@ impl World {
 
         // Phase 3: due scheduled actions and expirations.
         self.current_phase = Phase::Scheduled as u8;
-        let mut exp = domain::expire(&mut self.state, &self.content.resources);
+        let mut exp = domain::expire_contract_reservations(&mut self.state, &self.content.resources)?;
+        exp.extend(domain::expire(&mut self.state, &self.content.resources));
         // Addendum 01 E7.2: a window whose deadline has come expires, and its open operations with it.
         exp.extend(crate::general::expire_windows(&mut self.state, &self.content)?);
         // EDICT 12.1: quantities whose credits have reached their expiry tick, after the releases above.
@@ -2307,6 +2316,24 @@ impl World {
     }
 
     fn execute(&mut self, intent: &Intent) -> Result<Vec<Event>> {
+        let reservation_to_hold = if intent.action_type == "core:reserve" {
+            match intent.parameters.get("reservation") {
+                None => Ok(None),
+                Some(v) => nexus::Reservation::from_value(v).map(Some),
+            }
+        } else {
+            Ok(None)
+        };
+        let reservation_to_release = if intent.action_type == "core:release" {
+            match intent.parameters.get("reservation_id") {
+                None => Ok(None),
+                Some(Value::Str(id)) if !id.is_empty() => Ok(Some(id.clone())),
+                Some(_) => Err(bad("reservation_id must be a non-empty string")),
+            }
+        } else {
+            Ok(None)
+        };
+        let tracking_error = reservation_to_hold.as_ref().err().or(reservation_to_release.as_ref().err()).cloned();
         let auth_check = if let Err(e) = self.lease_fence(intent) {
             Err(e)
         } else if let Some(actor) = &intent.actor_ref {
@@ -2323,7 +2350,10 @@ impl World {
             Ok(())
         };
         let action = self.content.actions.iter().find(|a| a.id == intent.action_type).cloned();
-        let outcome = self.causes_of(&intent.parameters).and_then(|causes| match action {
+        let outcome = if let Some(e) = tracking_error {
+            Err(e)
+        } else {
+            self.causes_of(&intent.parameters).and_then(|causes| match action {
             // A content action from the host: resolved like an actor's intent (precondition against the state as it
             // stands, then the command and the action's effects in one transaction), acting as `actor_ref` or the
             // issuer. Capabilities are not checked: the host is the authority for its own reports.
@@ -2348,10 +2378,19 @@ impl World {
                 .and_then(|_| self.refuse_if_restricted(&intent.action_type, intent.actor_ref.as_deref()))
                 .and_then(|_| Op::parse(&intent.action_type, &intent.parameters))
                 .and_then(|op| self.transact(&[op], &causes, Some(intent.operation_id.clone()), intent.actor_ref.clone(), domain::REASON_COMMAND)),
-        });
+            })
+        };
         let mut receipt = Receipt::new(&intent.operation_id, Status::Completed);
         let events = match outcome {
             Ok(events) => {
+                if let Ok(Some(req)) = reservation_to_hold {
+                    self.state.collection_mut("reservations").insert(req.reservation_id.clone(), std::sync::Arc::new(req.to_value()));
+                }
+                if let Ok(Some(id)) = reservation_to_release {
+                    if self.state.records.contains_key("reservations") {
+                        self.state.collection_mut("reservations").remove(&id);
+                    }
+                }
                 receipt.event_refs = events.iter().map(|e| e.event_id.clone()).collect();
                 events
             }
@@ -2417,14 +2456,9 @@ impl World {
     /// Applies `ops` as one transaction on behalf of `reason` (who makes the change; see
     /// `domain::REASON_*`), every event they commit caused by `causes`, grouped by `corr` and made by `actor`.
     fn transact(&mut self, ops: &[Op], causes: &[String], corr: Option<String>, actor: Option<String>, reason: &str) -> Result<Vec<Event>> {
-        // Only multi-step commands can fail after mutating, so only they pay for a state backup.
-        // A general command can write before a later check of its own fails (a move, a submission that pays), and
-        // a transaction that breaks a content invariant is refused whole (Addendum 01 E6).
-        let needs_backup = ops.len() > 1
-            || !self.content.invariants.is_empty()
-            || self.content.resource_defs.values().any(|d| d.conserved || d.conserved_total.is_some())
-            || ops.iter().any(|o| matches!(o, Op::General { .. }) || matches!(o, Op::Domain { command, .. } if domain::MULTI_STEP.contains(&command.as_str())));
-        let backup = needs_backup.then(|| self.state.clone());
+        // Every command can have several effects before a later effect or invariant fails. The copy-on-write
+        // backup covers all of them: no mutating path can commit its earlier writes when the unit is refused.
+        let backup = Some(self.state.clone());
         let mut pend = Vec::new();
         for op in ops {
             match ops::apply_in(&mut self.state, &self.content, op, reason) {
@@ -3612,7 +3646,7 @@ impl World {
         for from in version..state::FORMAT_VERSION {
             migrate_state(from, &mut state_value)?;
         }
-        let mut st = State::from_value(&state_value)?;
+        let mut st = State::from_value_with_defs(&state_value, &content.resource_defs)?;
         let journal = req(checkpoint, "journal")?
             .as_list()
             .ok_or_else(|| bad("journal must be a list"))?
@@ -3657,7 +3691,7 @@ impl World {
         let after_inputs = log_accepted.iter().any(|&a| a >= restored_tick);
         let point = HistoryPoint { state: std::sync::Arc::new(st.clone()), journal_len: journal.len(), log_len: log.len(), leases, ledger: ledger_sums(&content, &journal, BTreeMap::new()) };
         let history_checkpoints = BTreeMap::from([((restored_tick, after_inputs as u8), point)]);
-        Ok(World {
+        let world = World {
             cfg,
             content,
             state: st,
@@ -3684,7 +3718,10 @@ impl World {
             fault: None,
             commit_points: 0,
             settled: None,
-        })
+        };
+        // Validate the fully migrated state before making it available (base 23.2 step 4, 29.1).
+        world.check_invariants()?;
+        Ok(world)
     }
 
     /// Rebuilds a world from its configuration and accepted command log.
@@ -3759,7 +3796,10 @@ impl World {
                 self.advance_to(tick, None)?;
                 let rec = param("reservation");
                 let id = rec.get("reservation_id").and_then(Value::as_str).ok_or_else(|| bad("recorded reservation has no id"))?.to_string();
-                self.state.collection_mut("reservations").insert(id, std::sync::Arc::new(rec));
+                let carried = self.log.iter().any(|x| x.action_type == "core:reserve" && x.operation_id == id && x.parameters.get("reservation").is_some());
+                if !carried {
+                    self.state.collection_mut("reservations").insert(id, std::sync::Arc::new(rec));
+                }
                 return Ok(());
             }
             REFUSED_COMMAND => {
@@ -3799,8 +3839,10 @@ impl World {
             }
             RESERVATION_DROPPED => {
                 self.advance_to(tick, None)?;
-                if self.state.records.contains_key("reservations") {
-                    self.state.collection_mut("reservations").remove(&text("reservation_id"));
+                let id = text("reservation_id");
+                let carried = self.log.iter().any(|x| x.action_type == "core:release" && x.parameters.get("reservation_id").and_then(Value::as_str) == Some(id.as_str()));
+                if !carried && self.state.records.contains_key("reservations") {
+                    self.state.collection_mut("reservations").remove(&id);
                 }
                 return Ok(());
             }
@@ -4044,6 +4086,7 @@ impl World {
     /// Installs modules in dependency order. Modules with persisted state (after `restore`) have it restored,
     /// migrated if the schema is older; new modules are initialised. State is stored in `module_state`.
     pub fn attach_modules(&mut self, mut registry: ModuleRegistry) -> Result<()> {
+        let backup = self.state.clone();
         for l in registry.ordered.iter_mut() {
             let man = l.module.manifest();
             let saved = self.state.rec("module_state", &man.id).cloned();
@@ -4052,17 +4095,33 @@ impl World {
                     let ver = s.get("version").and_then(Value::as_int).unwrap_or(0);
                     let mut data = s.get("state").cloned().unwrap_or(Value::Null);
                     if ver > man.state_schema_version {
+                        self.state = backup;
                         return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("module {} state is newer than supported", man.id)));
                     }
                     for v in ver..man.state_schema_version {
-                        data = l.module.migrate_state(v, data)?;
+                        data = match l.module.migrate_state(v, data) {
+                            Ok(data) => data,
+                            Err(e) => {
+                                self.state = backup;
+                                return Err(e);
+                            }
+                        };
                     }
-                    l.module.restore_state(&data)?;
+                    if let Err(e) = l.module.restore_state(&data) {
+                        self.state = backup;
+                        return Err(e);
+                    }
                     l.module.export_state()
                 }
                 None => {
                     let ctx = ModuleContext::new(&self.state, &man.id);
-                    l.module.initialize(&ctx, &l.config)?
+                    match l.module.initialize(&ctx, &l.config) {
+                        Ok(data) => data,
+                        Err(e) => {
+                            self.state = backup;
+                            return Err(e);
+                        }
+                    }
                 }
             };
             let _ = init;
@@ -4374,20 +4433,20 @@ impl nexus::Advance for World {
 /// release must come from the lease epoch that acquired it (fencing).
 impl nexus::ReservationProvider for World {
     fn acquire_reservation(&mut self, req: nexus::Reservation) -> Result<Receipt> {
+        let actor = self.state.accounts.get(&req.owner).map(|a| a.owner.clone()).ok_or_else(|| state::unknown(&req.owner))?;
         let intent = Intent {
             operation_id: req.reservation_id.clone(),
             issuer_id: "reservation".into(),
-            actor_ref: Some(req.owner.clone()),
+            actor_ref: Some(actor),
             action_type: "core:reserve".into(),
             schema_version: 1,
             effective_tick: None,
             expected_revisions: Default::default(),
             execution_epoch: Some(req.lease_epoch),
-            parameters: Value::map([("account", req.owner.as_str().into()), ("resource", req.resource.as_str().into()), ("quantity", req.quantity.into())]),
+            parameters: Value::map([("account", req.owner.as_str().into()), ("resource", req.resource.as_str().into()), ("quantity", req.quantity.into()), ("reservation", req.to_value())]),
         };
         let r = self.submit_command(&intent)?;
         if r.status != Status::Rejected {
-            self.state.collection_mut("reservations").insert(req.reservation_id.clone(), std::sync::Arc::new(req.to_value()));
             let tick = self.state.tick;
             self.log_input(RESERVATION_HELD, Value::map([("reservation", req.to_value())]), tick, tick);
         }
@@ -4400,21 +4459,19 @@ impl nexus::ReservationProvider for World {
         if req.lease_epoch != lease_epoch {
             return Err(NexusError::new(ErrorCode::NotAuthorised, format!("reservation {reservation_id} was acquired under lease epoch {}; a release under epoch {} is refused", req.lease_epoch, lease_epoch)));
         }
+        let actor = self.state.accounts.get(&req.owner).map(|a| a.owner.clone()).ok_or_else(|| state::unknown(&req.owner))?;
         let intent = Intent {
             operation_id: format!("{reservation_id}:release"),
             issuer_id: "reservation".into(),
-            actor_ref: Some(req.owner.clone()),
+            actor_ref: Some(actor),
             action_type: "core:release".into(),
             schema_version: 1,
             effective_tick: None,
             expected_revisions: Default::default(),
             execution_epoch: Some(lease_epoch),
-            parameters: Value::map([("account", req.owner.as_str().into()), ("resource", req.resource.as_str().into()), ("quantity", req.quantity.into())]),
+            parameters: Value::map([("account", req.owner.as_str().into()), ("resource", req.resource.as_str().into()), ("quantity", req.quantity.into()), ("reservation_id", reservation_id.into())]),
         };
         let r = self.submit_command(&intent)?;
-        if self.state.records.contains_key("reservations") {
-            self.state.collection_mut("reservations").remove(reservation_id);
-        }
         let tick = self.state.tick;
         self.log_input(RESERVATION_DROPPED, Value::map([("reservation_id", reservation_id.into())]), tick, tick);
         Ok(r)

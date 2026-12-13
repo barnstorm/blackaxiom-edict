@@ -132,8 +132,7 @@ fn check_invariants_reports_a_lost_or_duplicated_quantity() {
 
     // Lost quantity: acct:a drops from 6 to 5 (total 7 != 8).
     let lost_cp = tamper_account_balance(&cp, "acct:a", "example:gold", 5);
-    let lost_world = World::restore(WorldConfig::new("conserve", 11), c.clone(), &lost_cp).unwrap();
-    let err_lost = lost_world.check_invariants().unwrap_err();
+    let err_lost = World::restore(WorldConfig::new("conserve", 11), c.clone(), &lost_cp).err().unwrap();
     assert!(
         err_lost.message.contains("example:gold") && err_lost.message.contains("conservation"),
         "expected conservation error for lost quantity, got: {}",
@@ -142,8 +141,7 @@ fn check_invariants_reports_a_lost_or_duplicated_quantity() {
 
     // Duplicated quantity: acct:a rises from 6 to 7 (total 9 != 8).
     let dup_cp = tamper_account_balance(&cp, "acct:a", "example:gold", 7);
-    let dup_world = World::restore(WorldConfig::new("conserve", 11), c.clone(), &dup_cp).unwrap();
-    let err_dup = dup_world.check_invariants().unwrap_err();
+    let err_dup = World::restore(WorldConfig::new("conserve", 11), c.clone(), &dup_cp).err().unwrap();
     assert!(
         err_dup.message.contains("example:gold") && err_dup.message.contains("conservation"),
         "expected conservation error for duplicated quantity, got: {}",
@@ -166,8 +164,7 @@ fn check_invariants_reports_a_lost_or_duplicated_quantity() {
     wf.check_invariants().unwrap();
     // ... so only a state no operation made (a corrupted checkpoint) can hold more than it, and the check reports it.
     let over = tamper_account_balance(&wf.export_checkpoint(), "acct:b", "example:token", 1);
-    let wf = World::restore(WorldConfig::new("conserve", 11), wf.content().clone(), &over).unwrap();
-    let err_fixed = wf.check_invariants().unwrap_err();
+    let err_fixed = World::restore(WorldConfig::new("conserve", 11), wf.content().clone(), &over).err().unwrap();
     assert!(
         err_fixed.message.contains("example:token") && err_fixed.message.contains("conservation"),
         "expected conservation error for declared total, got: {}",
@@ -387,11 +384,10 @@ fn a_unit_that_would_break_a_declared_conserved_total_is_refused_at_commit_by_ev
 }
 
 /// Spec 29.1: "Run invariant checks after each committed transaction in tests. Run them at configurable intervals in
-/// production." With `WorldConfig::invariant_check_interval`, a tick whose number is a multiple of it runs
-/// `check_invariants` before it commits, and a tick that would leave a broken invariant (here a balance a corrupted
-/// checkpoint carries, which no ledger event explains) is refused whole and rolled back.
+/// production." Restore runs the same checks before making a checkpoint available (spec 23.2 step 4):
+/// a balance no ledger event explains is refused, and restoring it into a live world changes nothing.
 #[test]
-fn a_configured_interval_runs_the_invariant_checks_in_production_and_refuses_a_broken_tick() {
+fn restore_runs_the_invariant_checks_and_refuses_a_broken_checkpoint() {
     let mut c = Content::new();
     let mut gold = ResourceDef::new("example:gold").unwrap();
     gold.conserved = true;
@@ -400,13 +396,10 @@ fn a_configured_interval_runs_the_invariant_checks_in_production_and_refuses_a_b
     w.submit_command(&cmd("g", "core:produce", Value::map([("account", "acct:a".into()), ("resource", "example:gold".into()), ("quantity", 8.into())]))).unwrap();
     w.step().unwrap();
     let bad = tamper_account_balance(&w.export_checkpoint(), "acct:a", "example:gold", 9);
-    let mut cfg = WorldConfig::new("conserve", 11);
-    let mut unchecked = World::restore(cfg.clone(), c.clone(), &bad).unwrap();
-    unchecked.step().expect("without the interval nothing checks it at run time");
-    cfg.invariant_check_interval = Some(1);
-    let mut checked = World::restore(cfg, c, &bad).unwrap();
-    let (tick, hash, journal) = (checked.tick(), checked.state_hash(), checked.journal_hash());
-    let e = checked.step().unwrap_err();
+    let e = World::restore(WorldConfig::new("conserve", 11), c.clone(), &bad).err().unwrap();
     assert!(e.message.contains("conservation") && e.message.contains("example:gold"), "{}", e.message);
-    assert_eq!((checked.tick(), checked.state_hash(), checked.journal_hash()), (tick, hash, journal), "the tick was rolled back");
+    let before = w.state_hash();
+    let e = nexus::Checkpoint::restore_checkpoint(&mut w, &bad).unwrap_err();
+    assert!(e.message.contains("conservation") && e.message.contains("example:gold"), "{}", e.message);
+    assert_eq!(w.state_hash(), before, "a refused restore leaves the live world unchanged");
 }

@@ -1061,21 +1061,9 @@ fn with_the_invariant_interval_every_frontier_around_a_recorded_checkpoint_is_th
             let r = w.query_at_frontier(t, &q, &obs).unwrap_or_else(|e| panic!("interval {interval}, frontier {t}: {e:?}"));
             assert_eq!((r.state_hash, r.revision), live[t as usize - 1], "interval {interval}, frontier {t}");
         }
-        // Spec 29.1 live: the same interval refuses a tick over a state whose ledger does not add up.
-        // (The token: a food balance out of step with its expiring credits is refused at restore already.)
+        // Spec 23.2 step 4 and 29.1: a checkpoint whose ledger does not add up is refused at restore.
         let bad = tamper_balance(&cp10, "account:a", "example:token", 5);
-        let mut tampered = World::restore(cfg, conserved_content(), &bad).unwrap();
-        let mut refused = None;
-        for _ in 0..interval {
-            let before = (tampered.tick(), tampered.state_hash(), tampered.journal_hash());
-            if let Err(e) = tampered.step() {
-                assert_eq!((tampered.tick(), tampered.state_hash(), tampered.journal_hash()), before, "the refused tick was rolled back");
-                refused = Some(e);
-                break;
-            }
-        }
-        let e = refused.expect("a tick at the interval is refused");
+        let e = World::restore(cfg, conserved_content(), &bad).err().expect("the corrupt checkpoint is refused");
         assert!(e.message.contains("conservation") && e.message.contains("example:token"), "{}", e.message);
-        assert_eq!((tampered.tick() + 1) % interval, 0, "the refused tick was the one at the interval");
     }
 }

@@ -74,6 +74,8 @@ pub const READABLE_COLLECTIONS: &[&str] = &[
 
 /// Upper bound on a collection query's `limit`.
 pub const MAX_QUERY_LIMIT: i64 = 100_000;
+/// Maximum expression-tree depth accepted from content or evaluated at run time (SYS-R04.T4).
+pub const MAX_EXPR_DEPTH: usize = 64;
 
 fn collection_name(x: &Value, form: &str) -> Result<String> {
     let c = req_str(x, "collection").map_err(|_| bad(&format!("{form}.collection must name a record collection")))?;
@@ -83,8 +85,8 @@ fn collection_name(x: &Value, form: &str) -> Result<String> {
     Ok(c)
 }
 
-fn sub(x: &Value, form: &str, key: &str) -> Result<Box<Expr>> {
-    Ok(Box::new(Expr::parse(x.get(key).ok_or_else(|| bad(&format!("{form}.{key}")))?)?))
+fn sub(x: &Value, form: &str, key: &str, depth: usize) -> Result<Box<Expr>> {
+    Ok(Box::new(Expr::parse_at(x.get(key).ok_or_else(|| bad(&format!("{form}.{key}")))?, depth + 1)?))
 }
 
 fn path_of(s: &str, what: &str) -> Result<Vec<String>> {
@@ -107,6 +109,13 @@ pub const OPS: [&str; 21] = ["and", "or", "not", "eq", "ne", "lt", "le", "gt", "
 
 impl Expr {
     pub fn parse(v: &Value) -> Result<Expr> {
+        Self::parse_at(v, 0)
+    }
+
+    fn parse_at(v: &Value, depth: usize) -> Result<Expr> {
+        if depth >= MAX_EXPR_DEPTH {
+            return Err(bad(&format!("expression nesting exceeds the depth budget {MAX_EXPR_DEPTH}")));
+        }
         let m = match v {
             Value::Map(m) => m,
             other => return Ok(Expr::Lit(other.clone())),
@@ -120,7 +129,7 @@ impl Expr {
                 return Err(bad(&format!("unknown operator {op:?}")));
             }
             let args = m.get("args").and_then(Value::as_list).ok_or_else(|| bad("args must be a list"))?;
-            let args = args.iter().map(Expr::parse).collect::<Result<Vec<_>>>()?;
+            let args = args.iter().map(|v| Expr::parse_at(v, depth + 1)).collect::<Result<Vec<_>>>()?;
             let arity_ok = match op {
                 "not" | "len" => args.len() == 1,
                 "if" => args.len() == 3,
@@ -139,10 +148,10 @@ impl Expr {
                 let p = x.as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad("event_field must be a path string"))?;
                 Ok(Expr::EventField(p.split('.').map(str::to_string).collect()))
             }
-            "attr" => Ok(Expr::Attr(Box::new(Expr::parse(x.get("entity").ok_or_else(|| bad("attr.entity"))?)?), req_str(x, "key")?)),
-            "derived" => Ok(Expr::Derived(Box::new(Expr::parse(x.get("entity").ok_or_else(|| bad("derived.entity"))?)?), req_str(x, "field")?)),
+            "attr" => Ok(Expr::Attr(Box::new(Expr::parse_at(x.get("entity").ok_or_else(|| bad("attr.entity"))?, depth + 1)?), req_str(x, "key")?)),
+            "derived" => Ok(Expr::Derived(Box::new(Expr::parse_at(x.get("entity").ok_or_else(|| bad("derived.entity"))?, depth + 1)?), req_str(x, "field")?)),
             "balance" => Ok(Expr::Balance(
-                Box::new(Expr::parse(x.get("account").ok_or_else(|| bad("balance.account"))?)?),
+                Box::new(Expr::parse_at(x.get("account").ok_or_else(|| bad("balance.account"))?, depth + 1)?),
                 req_str(x, "resource")?,
             )),
             "rand" => match x.get("bound") {
@@ -151,30 +160,30 @@ impl Expr {
             },
             "map" => {
                 let inner = x.as_map().ok_or_else(|| bad("map must be an object"))?;
-                Ok(Expr::MapOf(inner.iter().map(|(k, v)| Ok((k.clone(), Expr::parse(v)?))).collect::<Result<_>>()?))
+                Ok(Expr::MapOf(inner.iter().map(|(k, v)| Ok((k.clone(), Expr::parse_at(v, depth + 1)?))).collect::<Result<_>>()?))
             }
             "record" => Ok(Expr::Record {
                 collection: collection_name(x, "record")?,
-                id: sub(x, "record", "id")?,
+                id: sub(x, "record", "id", depth)?,
                 field: path_of(&req_str(x, "field").map_err(|_| bad("record.field"))?, "record.field")?,
             }),
             "dimension" => Ok(Expr::Dimension {
-                from: sub(x, "dimension", "from")?,
-                to: sub(x, "dimension", "to")?,
+                from: sub(x, "dimension", "from", depth)?,
+                to: sub(x, "dimension", "to", depth)?,
                 name: req_str(x, "name").map_err(|_| bad("dimension.name"))?,
             }),
             // Shorthand for a content projection's current value (Unknown before the first tick ends).
             "projection" => Ok(Expr::Record {
                 collection: "projections".into(),
-                id: Box::new(Expr::parse(x)?),
+                id: Box::new(Expr::parse_at(x, depth + 1)?),
                 field: vec!["value".into()],
             }),
-            "belief" => Ok(Expr::Belief { holder: sub(x, "belief", "holder")?, fact: sub(x, "belief", "fact")? }),
+            "belief" => Ok(Expr::Belief { holder: sub(x, "belief", "holder", depth)?, fact: sub(x, "belief", "fact", depth)? }),
             "count" | "first" => {
                 let collection = collection_name(x, k)?;
                 let filter = match x.get("where") {
                     None => BTreeMap::new(),
-                    Some(Value::Map(w)) => w.iter().map(|(f, e)| Ok((f.clone(), Expr::parse(e)?))).collect::<Result<_>>()?,
+                    Some(Value::Map(w)) => w.iter().map(|(f, e)| Ok((f.clone(), Expr::parse_at(e, depth + 1)?))).collect::<Result<_>>()?,
                     Some(_) => return Err(bad(&format!("{k}.where must be an object of field: value"))),
                 };
                 let limit = match x.get("limit") {
@@ -218,6 +227,13 @@ impl Expr {
     }
 
     pub fn eval(&self, st: &mut State, ev: Option<&Event>) -> Result<Value> {
+        self.eval_at(st, ev, 0)
+    }
+
+    fn eval_at(&self, st: &mut State, ev: Option<&Event>, depth: usize) -> Result<Value> {
+        if depth >= MAX_EXPR_DEPTH {
+            return Err(NexusError::new(ErrorCode::WorkLimitReached, format!("expression evaluation exceeds the depth budget {MAX_EXPR_DEPTH}")));
+        }
         match self {
             Expr::Lit(v) => Ok(v.clone()),
             Expr::EventField(path) => {
@@ -241,18 +257,18 @@ impl Expr {
                 Ok(cur)
             }
             Expr::Attr(e, key) => {
-                let id = string(e.eval(st, ev)?)?;
+                let id = string(e.eval_at(st, ev, depth + 1)?)?;
                 let ent = st.entities.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
                 Ok(ent.attrs.get(key).cloned().unwrap_or(Value::Unknown))
             }
             Expr::Derived(e, field) => {
-                let id = string(e.eval(st, ev)?)?;
+                let id = string(e.eval_at(st, ev, depth + 1)?)?;
                 let ent = st.entities.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
                 let Some(base) = ent.attrs.get(field).and_then(Value::as_int) else { return Ok(Value::Unknown) };
                 Ok(Value::Int(crate::ext::compute_derived(st, &id, field, base, &crate::general::active_rules(st))))
             }
             Expr::Balance(e, res) => {
-                let id = string(e.eval(st, ev)?)?;
+                let id = string(e.eval_at(st, ev, depth + 1)?)?;
                 let a = st.accounts.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
                 Ok(Value::Int(a.balance(res)))
             }
@@ -260,29 +276,29 @@ impl Expr {
             Expr::MapOf(m) => {
                 let mut out = BTreeMap::new();
                 for (k, e) in m {
-                    out.insert(k.clone(), e.eval(st, ev)?);
+                    out.insert(k.clone(), e.eval_at(st, ev, depth + 1)?);
                 }
                 Ok(Value::Map(out))
             }
-            Expr::Call(op, args) => call(op, args, st, ev),
+            Expr::Call(op, args) => call(op, args, st, ev, depth),
             Expr::Record { collection, id, field } => {
-                let id = string(id.eval(st, ev)?)?;
+                let id = string(id.eval_at(st, ev, depth + 1)?)?;
                 Ok(st.rec(collection, &id).and_then(|r| field_at(r, field)).cloned().unwrap_or(Value::Unknown))
             }
             Expr::Dimension { from, to, name } => {
-                let (from, to) = (string(from.eval(st, ev)?)?, string(to.eval(st, ev)?)?);
+                let (from, to) = (string(from.eval_at(st, ev, depth + 1)?)?, string(to.eval_at(st, ev, depth + 1)?)?);
                 let Some(def) = st.rec("dimensions", &format!("dimension:{name}")) else { return Ok(Value::Unknown) };
                 let initial = def.get("initial").cloned().unwrap_or(Value::Int(0));
                 Ok(st.rec("relationship_dimensions", &format!("dim:{name}:{from}>{to}")).and_then(|r| r.get("value")).cloned().unwrap_or(initial))
             }
             Expr::Belief { holder, fact } => {
-                let (holder, fact) = (string(holder.eval(st, ev)?)?, string(fact.eval(st, ev)?)?);
+                let (holder, fact) = (string(holder.eval_at(st, ev, depth + 1)?)?, string(fact.eval_at(st, ev, depth + 1)?)?);
                 Ok(st.rec("beliefs", &format!("belief:{holder}:{fact}")).and_then(|b| b.get("confidence")).cloned().unwrap_or(Value::Unknown))
             }
             Expr::Query { first, collection, filter, limit } => {
                 let mut want = Vec::with_capacity(filter.len());
                 for (f, e) in filter {
-                    want.push((path_of(f, "where field")?, e.eval(st, ev)?));
+                    want.push((path_of(f, "where field")?, e.eval_at(st, ev, depth + 1)?));
                 }
                 let mut examined = 0i64;
                 let mut count = 0i64;
@@ -326,11 +342,11 @@ fn boolean(v: Value) -> Result<bool> {
     v.as_bool().ok_or_else(|| precondition("expected a boolean"))
 }
 
-fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<Value> {
+fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>, depth: usize) -> Result<Value> {
     match op {
         "and" => {
             for a in args {
-                if !boolean(a.eval(st, ev)?)? {
+                if !boolean(a.eval_at(st, ev, depth + 1)?)? {
                     return Ok(false.into());
                 }
             }
@@ -338,23 +354,23 @@ fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<V
         }
         "or" => {
             for a in args {
-                if boolean(a.eval(st, ev)?)? {
+                if boolean(a.eval_at(st, ev, depth + 1)?)? {
                     return Ok(true.into());
                 }
             }
             Ok(false.into())
         }
-        "not" => Ok((!boolean(args[0].eval(st, ev)?)?).into()),
-        "if" => match args[0].eval(st, ev)? {
-            Value::Bool(true) => args[1].eval(st, ev),
-            Value::Bool(false) => args[2].eval(st, ev),
+        "not" => Ok((!boolean(args[0].eval_at(st, ev, depth + 1)?)?).into()),
+        "if" => match args[0].eval_at(st, ev, depth + 1)? {
+            Value::Bool(true) => args[1].eval_at(st, ev, depth + 1),
+            Value::Bool(false) => args[2].eval_at(st, ev, depth + 1),
             Value::Unknown => Ok(Value::Unknown),
             _ => Err(precondition("expected a boolean")),
         },
         "min" | "max" => {
             let mut best: Option<i64> = None;
             for a in args {
-                let x = int(a.eval(st, ev)?)?;
+                let x = int(a.eval_at(st, ev, depth + 1)?)?;
                 best = Some(match best {
                     None => x,
                     Some(b) if op == "min" => b.min(x),
@@ -363,7 +379,7 @@ fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<V
             }
             Ok(best.expect("at least one argument").into())
         }
-        "len" => match args[0].eval(st, ev)? {
+        "len" => match args[0].eval_at(st, ev, depth + 1)? {
             Value::List(l) => Ok(Value::Int(l.len() as i64)),
             Value::Map(m) => Ok(Value::Int(m.len() as i64)),
             Value::Str(x) => Ok(Value::Int(x.chars().count() as i64)),
@@ -371,7 +387,7 @@ fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<V
             _ => Err(precondition("len takes a list, a map or text")),
         },
         "contains" => {
-            let (a, b) = (args[0].eval(st, ev)?, args[1].eval(st, ev)?);
+            let (a, b) = (args[0].eval_at(st, ev, depth + 1)?, args[1].eval_at(st, ev, depth + 1)?);
             match (&a, &b) {
                 (Value::Unknown, _) | (_, Value::Unknown) => Ok(Value::Unknown),
                 (Value::List(l), x) => Ok(l.contains(x).into()),
@@ -383,7 +399,7 @@ fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<V
         }
         "coalesce" => {
             for a in args {
-                match a.eval(st, ev)? {
+                match a.eval_at(st, ev, depth + 1)? {
                     Value::Unknown | Value::Null => continue,
                     v => return Ok(v),
                 }
@@ -393,7 +409,7 @@ fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<V
         "concat" => {
             let mut out = String::new();
             for a in args {
-                match a.eval(st, ev)? {
+                match a.eval_at(st, ev, depth + 1)? {
                     Value::Str(x) => out.push_str(&x),
                     Value::Int(x) => out.push_str(&x.to_string()),
                     _ => return Err(precondition("concat joins text and integers")),
@@ -402,8 +418,8 @@ fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<V
             Ok(out.into())
         }
         _ => {
-            let a = args[0].eval(st, ev)?;
-            let b = args[1].eval(st, ev)?;
+            let a = args[0].eval_at(st, ev, depth + 1)?;
+            let b = args[1].eval_at(st, ev, depth + 1)?;
             match op {
                 "eq" => Ok((a == b).into()),
                 "ne" => Ok((a != b).into()),

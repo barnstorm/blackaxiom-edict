@@ -1722,6 +1722,28 @@ fn decide(s: &mut State, p: &Value) -> Result<Vec<Pending>> {
     Ok(vec![ev("institution.decided", vec![inst.clone()], Value::map([("institution", inst.as_str().into()), ("proposal", proposal.as_str().into()), ("procedure", procedure.as_str().into()), ("outcome", outcome.into())]))])
 }
 
+/// Expire NEXUS reservations at their declared tick, removing the tracking record and ledger hold together.
+pub fn expire_contract_reservations(s: &mut State, resources: &BTreeSet<String>) -> Result<Vec<Pending>> {
+    let tick = s.tick;
+    let ids: Vec<String> = s
+        .recs("reservations")
+        .filter(|(_, r)| r.get("expiry_tick").and_then(Value::as_int).map_or(false, |t| t <= tick))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut out = Vec::new();
+    for id in ids {
+        let req = nexus::Reservation::from_value(need(s, "reservations", &id)?)?;
+        out.extend(apply_op(s, resources, &Op::Release { account: req.owner.clone(), resource: req.resource.clone(), quantity: req.quantity })?);
+        s.collection_mut("reservations").remove(&id);
+        if let Some(stored) = s.receipts.get_mut(&id) {
+            stored.receipt.status = nexus::Status::Expired;
+            stored.receipt.message = format!("reservation expired at tick {tick}");
+        }
+        out.push(ev("reservation.expired", vec![id.clone(), req.owner], Value::map([("id", id.as_str().into()), ("resource", req.resource.as_str().into()), ("quantity", req.quantity.into())])));
+    }
+    Ok(out)
+}
+
 /// Expires pending external tasks (releasing any reservations) and overdue commitments; run in phase 3.
 pub fn expire(s: &mut State, resources: &BTreeSet<String>) -> Vec<Pending> {
     let tick = s.tick;
