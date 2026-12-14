@@ -75,6 +75,14 @@ impl<'a> ModuleContext<'a> {
     }
 }
 
+/// An executable extension module (spec 24.2). The coordinator calls it in dependency and priority order, and it
+/// changes the world only through the effects it returns.
+///
+/// A module's own in-memory state is part of the tick: each tick takes a copy of every module (`boxed_clone`) with
+/// its backup, and a tick that fails puts that copy back, as it puts back the world's state and random streams
+/// (spec 17: "If a tick fails, restore its initial state and random stream positions"; BA-CAR-001 ED-01.T2). So
+/// anything a module keeps in its own fields is as it was before the failed tick: a flag meant to survive a failure
+/// (fail once, then succeed) cannot live there; it lives outside the module, in something its clones share.
 pub trait Module {
     fn manifest(&self) -> ModuleManifest;
     fn validate_config(&self, _config: &Value) -> Result<()> {
@@ -89,6 +97,13 @@ pub trait Module {
     }
     fn handle_event(&mut self, _ctx: &ModuleContext, _event: &Event) -> Result<Batch> {
         Ok(Vec::new())
+    }
+    /// Whether the module's decision phase must run every tick even when no work is due anywhere (the default: a
+    /// module may act on the state alone at any tick, so a skipped tick could skip its work). A module that acts
+    /// only when an event reaches it or when due work calls it returns false, which lets `World::advance_to` cross
+    /// the idle ticks (EDICT 26: "Apply periodic changes only when due"; BA-CAR-001 ED-02.T3).
+    fn needs_every_tick(&self) -> bool {
+        true
     }
     fn export_state(&self) -> Value {
         Value::Null

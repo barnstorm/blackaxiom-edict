@@ -10,7 +10,7 @@ fn cmd(id: &str, ty: &str, params: Value) -> Intent {
         action_type: ty.into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: params,
     }
@@ -102,6 +102,31 @@ fn rules_build_the_world_and_ledger_conserves() {
 }
 
 #[test]
+fn an_intent_names_the_revision_its_world_is_expected_at_and_a_mismatch_changes_nothing() {
+    // NEXUS 9: expected_revisions is one revision per authority, by provider instance id. The world compares its
+    // own; another authority's is not its to check. A mismatch is a rejection that changes nothing.
+    let mut w = run_settlement(7, 1);
+    let id = w.instance_id();
+    // A refusal is receipted (the receipt is state); the world itself does not move: same revision, no event.
+    let (before_rev, before_events) = (w.revision(), w.events().len());
+    let mut intent = cmd("host:rev", "core:emit", Value::map([("event_type", "example:ping".into())]));
+    intent.expected_revisions.insert(id.clone(), "r999999".into());
+    let r = w.submit_command(&intent).unwrap();
+    assert_eq!((r.status.clone(), r.code), (Status::Rejected, Some(ErrorCode::RevisionConflict)));
+    assert_eq!((w.revision(), w.events().len()), (before_rev, before_events), "nothing changed");
+    // The world's revision: accepted, and a retry with new preconditions is the same operation (same receipt id).
+    intent.expected_revisions.insert(id.clone(), w.revision());
+    let r2 = w.submit_command(&intent).unwrap();
+    assert_eq!(r2.status, Status::Rejected, "the first refusal is the receipt the operation id keeps (NEXUS 9: the original receipt)");
+    let mut fresh = cmd("host:rev2", "core:emit", Value::map([("event_type", "example:ping".into())]));
+    fresh.expected_revisions.insert(id.clone(), w.revision());
+    assert_eq!(w.submit_command(&fresh).unwrap().status, Status::Queued);
+    let mut other = cmd("host:rev3", "core:emit", Value::map([("event_type", "example:ping".into())]));
+    other.expected_revisions.insert("alife:1".into(), "r0".into());
+    assert_eq!(w.submit_command(&other).unwrap().status, Status::Queued, "another authority's revision is not this world's to check");
+}
+
+#[test]
 fn events_have_causal_links_and_visibility() {
     let mut w = run_settlement(7, 1);
     let created = w.events().iter().find(|e| e.event_type == "account.created").unwrap();
@@ -113,11 +138,11 @@ fn events_have_causal_links_and_visibility() {
     w.submit_command(&cmd("host:secret", "core:emit", Value::map([("event_type", "example:secret".into()), ("visibility", "policy:council".into())]))).unwrap();
     w.step().unwrap();
     let head = w.frontier().cursor;
-    let scoped = w.read_events(head - 1, 10, &Observer::scoped("npc", &[])).unwrap();
+    let scoped = w.read_events(nexus::journal::WORLD, head - 1, None, &nexus::EventFilter::any(), &Observer::scoped("npc", &[]), 10).unwrap();
     assert!(scoped.events.is_empty());
     assert_eq!(scoped.next_cursor, head);
-    assert_eq!(w.read_events(head - 1, 10, &Observer::scoped("c", &["policy:council"])).unwrap().events.len(), 1);
-    assert_eq!(w.read_events(head + 1, 10, &Observer::unrestricted("x")).unwrap_err().code, ErrorCode::StaleCursor);
+    assert_eq!(w.read_events(nexus::journal::WORLD, head - 1, None, &nexus::EventFilter::any(), &Observer::scoped("c", &["policy:council"]), 10).unwrap().events.len(), 1);
+    assert_eq!(w.read_events(nexus::journal::WORLD, head + 1, None, &nexus::EventFilter::any(), &Observer::unrestricted("x"), 10).unwrap_err().code, ErrorCode::StaleCursor);
 }
 
 #[test]
@@ -137,7 +162,7 @@ fn idempotency_revision_and_authority() {
     stranger.issuer_id = "host:evil".into();
     assert_eq!(w.submit_command(&stranger).unwrap().code, Some(ErrorCode::NotAuthorised));
     let mut stale = agent(3);
-    stale.expected_revision = Some("r99".into());
+    stale.expected_revisions.insert(w.instance_id(), "r99".into());
     assert_eq!(w.submit_command(&stale).unwrap().code, Some(ErrorCode::RevisionConflict));
     assert_eq!(w.submit_command(&cmd("host:bad", "core:nope", Value::map([]))).unwrap().code, Some(ErrorCode::InvalidSchema));
     w.step().unwrap();
@@ -240,15 +265,45 @@ fn pending_commands_survive_checkpoint_and_cancel_works() {
 #[test]
 fn works_as_a_nexus_provider() {
     let mut w = World::create(WorldConfig::new("t5", 1), content()).unwrap();
-    nexus::conformance::check_submission_contract(&mut w, &agent(1)).unwrap();
+    nexus::conformance::check_submission_contract(&mut w, nexus::journal::WORLD, &agent(1)).unwrap();
     assert!(!w.validate(&cmd("host:v", "core:consume", Value::map([("account", "account:9".into()), ("resource", "example:food".into()), ("quantity", 1.into())]))).unwrap().ok);
 
     let mut bus = LocalBus::new();
     bus.attach(Box::new(World::create(WorldConfig::new("a", 1), content()).unwrap())).unwrap();
-    bus.attach(Box::new(World::create(WorldConfig::new("b", 1), content()).unwrap())).unwrap();
+    // Two unpartitioned worlds claim the same shared state families, so attaching a second is refused (I-05).
+    assert_eq!(bus.attach(Box::new(World::create(WorldConfig::new("b", 1), content()).unwrap())).unwrap_err().code, ErrorCode::DuplicateConflict);
     assert_eq!(bus.submit("edict:a", &agent(1)).unwrap().status, Status::Queued);
-    assert!(bus.registry.owner_of("edict:a.ledger").is_some());
-    assert_eq!(bus.provider("edict:b").unwrap().get_frontier("w").unwrap().cursor, 0);
+    assert_eq!(bus.registry.owner_of(nexus::ownership::family::RESOURCES), Some("edict:a"));
+}
+
+/// EDICT 16.3: a rule whose effect fails records `rule.failed` and the tick commits. A scheduled or host trigger is
+/// not a committed event, so the failure cannot name it as a cause (spec 20: no forward or invalid cause
+/// references); it names it in the payload instead. Before this, any failing scheduled or host-triggered rule
+/// failed the whole tick with an internal error.
+#[test]
+fn a_failing_scheduled_or_host_rule_records_its_failure_and_the_tick_commits() {
+    let mut c = Content::new();
+    c.add_resource("example:food").unwrap();
+    c.add_rule(&json::parse(r#"{"id":"example:weekly","trigger":"scheduled","interval":2,"effects":[{"type":"core:produce","args":{"account":"account:none","resource":"example:food","quantity":1}}]}"#).unwrap()).unwrap();
+    c.add_rule(&json::parse(r#"{"id":"example:on_ping","trigger":"example:ping","effects":[{"type":"core:produce","args":{"account":"account:none","resource":"example:food","quantity":1}}]}"#).unwrap()).unwrap();
+    c.add_rule(&json::parse(r#"{"id":"example:on_host","trigger":{"host":"go"},"effects":[{"type":"core:consume","args":{"account":"account:none","resource":"example:food","quantity":1}}]}"#).unwrap()).unwrap();
+    let mut w = World::create(WorldConfig::new("rf", 1), c).unwrap();
+    w.step().unwrap();
+    w.step().unwrap();
+    w.submit_command(&cmd("host:ping", "core:emit", Value::map([("event_type", "example:ping".into())]))).unwrap();
+    w.step().unwrap();
+    let failed: Vec<(i64, String, Vec<String>)> = w.events().iter().filter(|e| e.event_type == "rule.failed").map(|e| (e.tick, e.payload.get("rule").and_then(Value::as_str).unwrap().to_string(), e.cause_event_ids.clone())).collect();
+    assert_eq!(failed, vec![(2, "example:weekly".to_string(), vec![]), (3, "example:on_ping".to_string(), w.events().iter().filter(|e| e.event_type == "example:ping").map(|e| e.event_id.clone()).collect())]);
+    let scheduled = w.events().iter().find(|e| e.event_type == "rule.failed" && e.tick == 2).unwrap();
+    assert_eq!(scheduled.payload.get("event").and_then(Value::as_str), Some("scheduled:2"));
+    assert_eq!(scheduled.payload.get("code").and_then(Value::as_str), Some("UNKNOWN_REFERENCE"));
+    // A host trigger returns the effects its rules committed, and a failed rule commits none: the failure is in the journal.
+    assert!(w.trigger_host_rules("go", Value::Null).unwrap().is_empty());
+    let host = w.events().iter().rev().find(|e| e.event_type == "rule.failed").unwrap();
+    assert_eq!(host.payload.get("rule").and_then(Value::as_str), Some("example:on_host"));
+    assert!(host.cause_event_ids.is_empty());
+    assert_eq!(host.payload.get("event").and_then(Value::as_str), Some("host_trigger:go:3"));
+    w.check_invariants().unwrap();
 }
 
 #[test]
@@ -264,4 +319,193 @@ fn content_validation_rejects_bad_rules() {
     }
     c.add_rule(&json::parse(r#"{"id":"example:ok","trigger":"x","effects":[]}"#).unwrap()).unwrap();
     assert_eq!(c.add_rule(&json::parse(r#"{"id":"example:ok","trigger":"x","effects":[]}"#).unwrap()).unwrap_err().code, ErrorCode::DuplicateConflict);
+}
+
+#[test]
+fn a_tick_backup_shares_what_the_tick_does_not_write_and_a_write_copies_only_its_collection() {
+    // EDICT 17 ("atomic tick transaction or an equivalent recoverable transaction protocol"): the backup every tick
+    // takes is a State clone; with the domain records held copy-on-write per collection, the clone shares each
+    // collection until the tick first writes it, and copies only that one. A world whose beliefs are the actors'
+    // (NEXUS 7) grows its records many times over, and the tick must not copy all of them every time.
+    use edict::state::State;
+    use std::sync::Arc;
+    let s = |x: &str| nexus::Value::from(x);
+    let mut state = State::new("cow", 1);
+    state.put_new("things", "b1", "belief", vec![("holder", s("individual:1"))]);
+    state.put_new("notes", "f1", "fact", vec![]);
+    let backup = state.clone();
+    assert!(Arc::ptr_eq(state.records.get("things").unwrap(), backup.records.get("things").unwrap()), "shared until written");
+    assert!(Arc::ptr_eq(state.records.get("notes").unwrap(), backup.records.get("notes").unwrap()));
+    state.collection_mut("things").insert("b2".into(), std::sync::Arc::new(nexus::Value::Null));
+    assert!(!Arc::ptr_eq(state.records.get("things").unwrap(), backup.records.get("things").unwrap()), "the written collection is copied");
+    // Per record: the collection's copy is shallow, and only the record written is copied.
+    let at = |s: &State, id: &str| s.rec("things", id).map(|r| r as *const nexus::Value).unwrap();
+    let backup2 = state.clone();
+    state.update("things", "b1", vec![("note", 1.into())]);
+    assert_ne!(at(&state, "b1"), at(&backup2, "b1"), "the record written is a new allocation");
+    assert_eq!(at(&state, "b2"), at(&backup2, "b2"), "a record not written is shared");
+    assert!(Arc::ptr_eq(state.records.get("notes").unwrap(), backup.records.get("notes").unwrap()), "an untouched one is still shared");
+    assert!(backup.rec("things", "b2").is_none() && state.rec("things", "b2").is_some(), "the clone keeps what it saw");
+    assert_eq!(backup.recs("things").count(), 1);
+    // Every State write goes through the copy: put_new and update on a shared collection leave the clone alone.
+    state.put_new("notes", "f2", "fact", vec![]);
+    state.update("things", "b1", vec![("confidence", 5.into())]);
+    assert!(backup.rec("notes", "f2").is_none());
+    assert_eq!(backup.rec("things", "b1").and_then(|b| b.get("confidence")), None);
+    assert_eq!(state.rec("things", "b1").and_then(|b| b.get("confidence")), Some(&nexus::Value::Int(5)));
+    // Updating a record that does not exist still creates nothing.
+    state.update("nowhere", "x", vec![("a", 1.into())]);
+    assert!(state.records.get("nowhere").is_none() || state.records.get("nowhere").unwrap().is_empty());
+    // The canonical form and the round trip are unchanged by the sharing.
+    let again = State::from_value(&state.to_value()).unwrap();
+    assert_eq!(again.hash(), state.hash());
+}
+
+
+#[test]
+fn the_rules_an_event_triggers_are_indexed_and_match_a_scan_of_the_content() {
+    // EDICT 16.3: reactions are processed in stable order for each committed event. Which rules an event type
+    // triggers is fixed by the content, so it is indexed once instead of scanned for every event of every tick.
+    use edict::rules::{RuleTrigger};
+    let mut c = Content::new();
+    for (id, trigger) in [("example:on_raid", "example:raid"), ("example:on_raid_again", "example:raid"), ("example:on_job", "example:job_done")] {
+        c.add_rule(&json::parse(&format!(r#"{{"id":"{id}","trigger":"{trigger}","effects":[{{"type":"core:emit","args":{{"event_type":"example:echo"}}}}]}}"#)).unwrap()).unwrap();
+    }
+    let w = World::create(WorldConfig::new("idx", 1), c).unwrap();
+    let scan = |ty: &str| -> Vec<String> { w.content().rules.iter().filter(|r| matches!(&r.trigger_kind, RuleTrigger::Event(t) | RuleTrigger::StateTransition { event_type: t } if t == ty)).map(|r| r.id.clone()).collect() };
+    for ty in ["example:raid", "example:job_done", "example:nothing"] {
+        assert_eq!(w.rules_triggered_by(ty), scan(ty), "{ty}");
+    }
+    assert_eq!(w.rules_triggered_by("example:raid"), vec!["example:on_raid".to_string(), "example:on_raid_again".to_string()], "in content order");
+    // A state-transition trigger is indexed under its event type too.
+    let mut c = Content::new();
+    c.add_rule(&json::parse(r#"{"id":"example:left","trigger":{"state_transition":"example:departed"},"effects":[]}"#).unwrap()).unwrap();
+    let w = World::create(WorldConfig::new("idx2", 1), c).unwrap();
+    assert_eq!(w.rules_triggered_by("example:departed").len(), 1, "{:?}", w.content().rules.iter().map(|r| (&r.id, &r.trigger_kind)).collect::<Vec<_>>());
+}
+
+/// EDICT 17: "The coordinator shall use an atomic tick transaction or an equivalent recoverable transaction
+/// protocol. If a tick fails, restore its initial state and random stream positions." (AT-25: "Interrupt a tick
+/// before commitment. State and random stream positions restore.") The refused tick here had already committed
+/// its command's event, fired the forage rule (phase 8) and drawn from the forage stream when the module refused
+/// it; the next steps must reach the world that never refused.
+#[test]
+fn a_tick_that_fails_after_committing_events_firing_rules_and_drawing_random_restores_everything() {
+    use edict::module::{Batch, Module, ModuleContext, ModuleManifest, ModuleRegistry};
+    use nexus::{Event, NexusError, Tick};
+    use std::{cell::Cell, rc::Rc};
+
+    /// Counts the events it is shown (its persisted state) and, while armed, refuses the tick on the first
+    /// `resource.produced` event of `fail_on_tick`. The switch is shared with the test and is not part of what
+    /// `boxed_clone` copies, so the retry of the tick is not refused by the module's own restored state.
+    #[derive(Clone)]
+    struct RefusesOnProduced {
+        seen: i64,
+        fail_on_tick: Tick,
+        armed: Rc<Cell<bool>>,
+    }
+
+    impl Module for RefusesOnProduced {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest {
+                id: "test:refuses_on_produced".into(),
+                version: "1".into(),
+                dependencies: vec![],
+                operations: vec![],
+                config_schema_version: 1,
+                state_schema_version: 1,
+                priority: 0,
+            }
+        }
+        fn handle_event(&mut self, ctx: &ModuleContext, event: &Event) -> nexus::Result<Batch> {
+            self.seen += 1;
+            if ctx.tick() == self.fail_on_tick && event.event_type == "resource.produced" && self.armed.get() {
+                let quantity = event.payload.get("quantity").and_then(Value::as_int).unwrap_or(-1);
+                return Err(NexusError::new(ErrorCode::Internal, format!("refused in phase 8 on resource.produced of {quantity}")));
+            }
+            Ok(vec![])
+        }
+        fn export_state(&self) -> Value {
+            Value::map([("seen", self.seen.into())])
+        }
+        fn restore_state(&mut self, s: &Value) -> nexus::Result<()> {
+            self.seen = s.get("seen").and_then(Value::as_int).unwrap_or(0);
+            Ok(())
+        }
+        fn boxed_clone(&self) -> Box<dyn Module> {
+            Box::new(self.clone())
+        }
+    }
+
+    // The forage world of this file, with the module attached.
+    fn world(seed: u64, armed: Rc<Cell<bool>>) -> World {
+        let mut w = World::create(WorldConfig::new("t1", seed), content()).unwrap();
+        let module = RefusesOnProduced { seen: 0, fail_on_tick: 2, armed };
+        w.attach_modules(ModuleRegistry::load(vec![(Box::new(module), Value::Null)]).unwrap()).unwrap();
+        for n in 1..=20 {
+            w.submit_command(&agent(n)).unwrap();
+        }
+        w.step().unwrap();
+        w
+    }
+    fn forage(w: &mut World, t: i64) {
+        let acct = account_of(w, &format!("agent:{}", (t % 20) + 1));
+        w.submit_command(&cmd(&format!("host:forage:{t}"), "core:emit", Value::map([
+            ("event_type", "example:forage".into()),
+            ("payload", Value::map([("account", acct.as_str().into())])),
+        ]))).unwrap();
+    }
+    let seen = |w: &World| {
+        w.state().rec("module_state", "test:refuses_on_produced").and_then(|s| s.get("state")).and_then(|s| s.get("seen")).and_then(Value::as_int).unwrap()
+    };
+    let produced = |w: &World| {
+        w.events().iter().find(|e| e.tick == 2 && e.event_type == "resource.produced").unwrap().payload.get("quantity").and_then(Value::as_int).unwrap()
+    };
+
+    // One world whose module will refuse tick 2, and the same world whose module never refuses.
+    let armed = Rc::new(Cell::new(false));
+    let mut w = world(7, armed.clone());
+    let mut control = world(7, Rc::new(Cell::new(false)));
+    assert_eq!((w.state_hash(), w.journal_hash()), (control.state_hash(), control.journal_hash()));
+    forage(&mut w, 2);
+    forage(&mut control, 2);
+    assert_eq!(seen(&w), w.events().len() as i64, "the module counted every committed event of tick 1");
+    let snapshot = |w: &World| (w.state_hash(), w.tick(), w.journal_hash(), w.state().rng.clone(), w.command_log().len(), w.state().receipts.len());
+    let before = snapshot(&w);
+    assert_eq!(before.3.get("forage"), None, "nothing has drawn from the forage stream yet");
+
+    // Refused in phase 8: the command's event was committed and the forage rule fired, so the stream was drawn.
+    armed.set(true);
+    let err = w.step().unwrap_err();
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert!(err.message.contains("refused in phase 8"), "{}", err.message);
+    let drawn: i64 = err.message.rsplit(' ').next().unwrap().parse().unwrap();
+    assert!((1..=5).contains(&drawn), "the forage rule's quantity is 1 + rand(0..5)");
+    // Everything is as it was before the tick: the state and its hash, the clock, the journal, the stream
+    // positions and draw counts, the command log and the receipts.
+    assert_eq!(snapshot(&w), before);
+    assert_eq!(w.state().rng.get("forage"), None, "the refused attempt's draw is not on the stream");
+    assert_eq!(w.command_status("host:forage:2").unwrap().status, Status::Queued, "the refused tick's command is still to run: neither done nor lost");
+    w.check_invariants().unwrap();
+
+    // The next steps reach the state and journal of the world that never refused: the retry draws what the
+    // refused attempt drew, and the module's count is the control's (its in-memory state was restored too).
+    armed.set(false);
+    w.step().unwrap();
+    control.step().unwrap();
+    assert_eq!(produced(&w), drawn, "the retry draws from the restored stream position");
+    assert_eq!(w.command_status("host:forage:2").unwrap().status, Status::Completed);
+    assert_eq!((w.state().rng["forage"].draws, control.state().rng["forage"].draws), (1, 1));
+    assert_eq!(seen(&w), seen(&control), "the events of the refused attempt are not counted twice");
+    assert_eq!((w.state_hash(), w.journal_hash()), (control.state_hash(), control.journal_hash()));
+    for t in 3..=12 {
+        forage(&mut w, t);
+        forage(&mut control, t);
+        w.step().unwrap();
+        control.step().unwrap();
+    }
+    assert_eq!(w.tick(), 12);
+    assert_eq!(w.state_hash(), control.state_hash());
+    assert_eq!(w.journal_hash(), control.journal_hash());
+    w.check_invariants().unwrap();
 }

@@ -9,25 +9,113 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Typed expression. No source text is ever evaluated.
 ///
 /// JSON forms: scalars and lists are literals; `{"lit": v}`; `{"event_field": "a.b"}`;
-/// `{"attr": {"entity": e, "key": "k"}}`; `{"balance": {"account": e, "resource": "r"}}`;
+/// `{"attr": {"entity": e, "key": "k"}}`; `{"derived": {"entity": e, "field": "f"}}` (the attribute with the active
+/// rule instances applied, Addendum 01 E4.3); `{"balance": {"account": e, "resource": "r"}}`;
 /// `{"rand": {"stream": "s", "bound": 10}}`; `{"map": {"k": e}}`;
 /// `{"op": "lt", "args": [e, ...]}`.
-/// `event_field` reads payload keys; event metadata uses `$type`, `$tick`, `$event_id`, `$actor_id`, `$subjects`.
+/// `event_field` reads payload keys (a dotted path; a numeric segment indexes a list); event metadata uses `$type`, `$tick`, `$event_id`, `$actor_id`, `$subjects`.
+///
+/// Record references and bounded collection queries over domain records (spec 16.1):
+/// - `{"record": {"collection": "offices", "id": e, "field": "holder"}}` reads one field (a dotted path);
+///   a missing record or field reads as unknown.
+/// - `{"dimension": {"from": e, "to": e, "name": "trust"}}` reads a directional relationship dimension; an
+///   absent edge reads as the dimension's initial value (spec 11.2); an undefined dimension reads as unknown.
+/// - `{"belief": {"holder": e, "fact": e}}` reads the holder's confidence in a fact; no belief reads as unknown,
+///   never as the authoritative value (spec 13.4).
+/// - `{"count": {"collection": c, "where": {"field": e}, "limit": n}}` counts records whose fields equal the
+///   given values; `{"first": {...}}` returns the first matching record id in canonical order, or null.
+///   Both examine at most `limit` records and fail with `WORK_LIMIT_REACHED` beyond it (spec 14.4, 26).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     Lit(Value),
     EventField(Vec<String>),
     Attr(Box<Expr>, String),
+    /// `{"derived": {"entity": .., "field": ..}}`: an integer attribute of an entity with the active rule instances
+    /// that modify it applied in precedence order (Addendum 01 E4.3). The base attribute is not changed.
+    Derived(Box<Expr>, String),
     Balance(Box<Expr>, String),
     Rand(String, i64),
     MapOf(BTreeMap<String, Expr>),
     Call(String, Vec<Expr>),
+    Record { collection: String, id: Box<Expr>, field: Vec<String> },
+    Dimension { from: Box<Expr>, to: Box<Expr>, name: String },
+    Belief { holder: Box<Expr>, fact: Box<Expr> },
+    Query { first: bool, collection: String, filter: BTreeMap<String, Expr>, limit: i64 },
 }
 
-pub const OPS: [&str; 13] = ["and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge", "add", "sub", "mul", "div"];
+/// Domain record collections that expressions may read. Engine bookkeeping (cooldowns, module state) is not
+/// readable, so content cannot depend on it.
+pub const READABLE_COLLECTIONS: &[&str] = &[
+    "individuals",
+    "institutions",
+    "memberships",
+    "offices",
+    "appointments",
+    "authority_grants",
+    "places",
+    "place_links",
+    "dimensions",
+    "relationship_dimensions",
+    "facts",
+    "fact_definitions",
+    "beliefs",
+    "channels",
+    "pending_deliveries",
+    "commitments",
+    "goals",
+    "external_tasks",
+    "collections",
+    "incarnations",
+    "windows",
+    "pending_ops",
+    "projections",
+    "conditions",
+];
+
+/// Upper bound on a collection query's `limit`.
+pub const MAX_QUERY_LIMIT: i64 = 100_000;
+/// Maximum expression-tree depth accepted from content or evaluated at run time (SYS-R04.T4).
+pub const MAX_EXPR_DEPTH: usize = 64;
+
+fn collection_name(x: &Value, form: &str) -> Result<String> {
+    let c = req_str(x, "collection").map_err(|_| bad(&format!("{form}.collection must name a record collection")))?;
+    if !READABLE_COLLECTIONS.contains(&c.as_str()) {
+        return Err(bad(&format!("{form}.collection {c:?} is not a readable record collection")));
+    }
+    Ok(c)
+}
+
+fn sub(x: &Value, form: &str, key: &str, depth: usize) -> Result<Box<Expr>> {
+    Ok(Box::new(Expr::parse_at(x.get(key).ok_or_else(|| bad(&format!("{form}.{key}")))?, depth + 1)?))
+}
+
+fn path_of(s: &str, what: &str) -> Result<Vec<String>> {
+    if s.is_empty() || s.split('.').any(str::is_empty) {
+        return Err(bad(&format!("{what} must be a non-empty dotted path")));
+    }
+    Ok(s.split('.').map(str::to_string).collect())
+}
+
+fn field_at<'a>(rec: &'a Value, path: &[String]) -> Option<&'a Value> {
+    path.iter().try_fold(rec, |cur, seg| cur.get(seg))
+}
+
+/// Operators. Besides Boolean, comparison and arithmetic: `if` (condition, then, else; an unknown condition gives
+/// unknown), `min` and `max` over integers, and `concat`, which joins text and integers into one identifier.
+/// Operators. Besides logic, comparison and arithmetic: `if` (3 args); `min`, `max`, `concat` (1 or more);
+/// `len` (the size of a list, map or text); `contains` (a list holds a value, a map has a key, text has a piece);
+/// `coalesce` (the first argument that is neither unknown nor null, else null); `mod` (Euclidean remainder).
+pub const OPS: [&str; 21] = ["and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge", "add", "sub", "mul", "div", "if", "min", "max", "concat", "len", "contains", "coalesce", "mod"];
 
 impl Expr {
     pub fn parse(v: &Value) -> Result<Expr> {
+        Self::parse_at(v, 0)
+    }
+
+    fn parse_at(v: &Value, depth: usize) -> Result<Expr> {
+        if depth >= MAX_EXPR_DEPTH {
+            return Err(bad(&format!("expression nesting exceeds the depth budget {MAX_EXPR_DEPTH}")));
+        }
         let m = match v {
             Value::Map(m) => m,
             other => return Ok(Expr::Lit(other.clone())),
@@ -41,10 +129,11 @@ impl Expr {
                 return Err(bad(&format!("unknown operator {op:?}")));
             }
             let args = m.get("args").and_then(Value::as_list).ok_or_else(|| bad("args must be a list"))?;
-            let args = args.iter().map(Expr::parse).collect::<Result<Vec<_>>>()?;
+            let args = args.iter().map(|v| Expr::parse_at(v, depth + 1)).collect::<Result<Vec<_>>>()?;
             let arity_ok = match op {
-                "not" => args.len() == 1,
-                "and" | "or" => !args.is_empty(),
+                "not" | "len" => args.len() == 1,
+                "if" => args.len() == 3,
+                "and" | "or" | "min" | "max" | "concat" | "coalesce" => !args.is_empty(),
                 _ => args.len() == 2,
             };
             if !arity_ok {
@@ -59,9 +148,10 @@ impl Expr {
                 let p = x.as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad("event_field must be a path string"))?;
                 Ok(Expr::EventField(p.split('.').map(str::to_string).collect()))
             }
-            "attr" => Ok(Expr::Attr(Box::new(Expr::parse(x.get("entity").ok_or_else(|| bad("attr.entity"))?)?), req_str(x, "key")?)),
+            "attr" => Ok(Expr::Attr(Box::new(Expr::parse_at(x.get("entity").ok_or_else(|| bad("attr.entity"))?, depth + 1)?), req_str(x, "key")?)),
+            "derived" => Ok(Expr::Derived(Box::new(Expr::parse_at(x.get("entity").ok_or_else(|| bad("derived.entity"))?, depth + 1)?), req_str(x, "field")?)),
             "balance" => Ok(Expr::Balance(
-                Box::new(Expr::parse(x.get("account").ok_or_else(|| bad("balance.account"))?)?),
+                Box::new(Expr::parse_at(x.get("account").ok_or_else(|| bad("balance.account"))?, depth + 1)?),
                 req_str(x, "resource")?,
             )),
             "rand" => match x.get("bound") {
@@ -70,13 +160,80 @@ impl Expr {
             },
             "map" => {
                 let inner = x.as_map().ok_or_else(|| bad("map must be an object"))?;
-                Ok(Expr::MapOf(inner.iter().map(|(k, v)| Ok((k.clone(), Expr::parse(v)?))).collect::<Result<_>>()?))
+                Ok(Expr::MapOf(inner.iter().map(|(k, v)| Ok((k.clone(), Expr::parse_at(v, depth + 1)?))).collect::<Result<_>>()?))
+            }
+            "record" => Ok(Expr::Record {
+                collection: collection_name(x, "record")?,
+                id: sub(x, "record", "id", depth)?,
+                field: path_of(&req_str(x, "field").map_err(|_| bad("record.field"))?, "record.field")?,
+            }),
+            "dimension" => Ok(Expr::Dimension {
+                from: sub(x, "dimension", "from", depth)?,
+                to: sub(x, "dimension", "to", depth)?,
+                name: req_str(x, "name").map_err(|_| bad("dimension.name"))?,
+            }),
+            // Shorthand for a content projection's current value (Unknown before the first tick ends).
+            "projection" => Ok(Expr::Record {
+                collection: "projections".into(),
+                id: Box::new(Expr::parse_at(x, depth + 1)?),
+                field: vec!["value".into()],
+            }),
+            "belief" => Ok(Expr::Belief { holder: sub(x, "belief", "holder", depth)?, fact: sub(x, "belief", "fact", depth)? }),
+            "count" | "first" => {
+                let collection = collection_name(x, k)?;
+                let filter = match x.get("where") {
+                    None => BTreeMap::new(),
+                    Some(Value::Map(w)) => w.iter().map(|(f, e)| Ok((f.clone(), Expr::parse_at(e, depth + 1)?))).collect::<Result<_>>()?,
+                    Some(_) => return Err(bad(&format!("{k}.where must be an object of field: value"))),
+                };
+                let limit = match x.get("limit") {
+                    Some(Value::Int(n)) if *n > 0 && *n <= MAX_QUERY_LIMIT => *n,
+                    _ => return Err(bad(&format!("{k}.limit must be a positive integer up to {MAX_QUERY_LIMIT}"))),
+                };
+                Ok(Expr::Query { first: k == "first", collection, filter, limit })
             }
             other => Err(bad(&format!("unknown expression form {other:?}"))),
         }
     }
 
+    /// Whether the value depends on the event context: it reads an event field or draws from a random stream (a
+    /// draw is state: its count is hashed). An expression that does not, evaluated at two ticks between which no
+    /// work committed, gives the same value both times.
+    pub fn depends_on_event(&self) -> bool {
+        match self {
+            Expr::Lit(_) => false,
+            Expr::Rand(..) | Expr::EventField(_) => true,
+            Expr::Attr(e, _) | Expr::Derived(e, _) | Expr::Balance(e, _) | Expr::Record { id: e, .. } => e.depends_on_event(),
+            Expr::MapOf(m) => m.values().any(Expr::depends_on_event),
+            Expr::Call(_, args) => args.iter().any(Expr::depends_on_event),
+            Expr::Dimension { from, to, .. } | Expr::Belief { holder: from, fact: to } => from.depends_on_event() || to.depends_on_event(),
+            Expr::Query { filter, .. } => filter.values().any(Expr::depends_on_event),
+        }
+    }
+
+    /// Whether the value depends on the tick it is evaluated at or on a random draw: it reads the event's tick
+    /// (`$tick` or the payload's `tick`) or draws from a stream.
+    pub fn depends_on_tick(&self) -> bool {
+        match self {
+            Expr::Lit(_) => false,
+            Expr::Rand(..) => true,
+            Expr::EventField(p) => p[0] == "$tick" || p[0] == "tick",
+            Expr::Attr(e, _) | Expr::Derived(e, _) | Expr::Balance(e, _) | Expr::Record { id: e, .. } => e.depends_on_tick(),
+            Expr::MapOf(m) => m.values().any(Expr::depends_on_tick),
+            Expr::Call(_, args) => args.iter().any(Expr::depends_on_tick),
+            Expr::Dimension { from, to, .. } | Expr::Belief { holder: from, fact: to } => from.depends_on_tick() || to.depends_on_tick(),
+            Expr::Query { filter, .. } => filter.values().any(Expr::depends_on_tick),
+        }
+    }
+
     pub fn eval(&self, st: &mut State, ev: Option<&Event>) -> Result<Value> {
+        self.eval_at(st, ev, 0)
+    }
+
+    fn eval_at(&self, st: &mut State, ev: Option<&Event>, depth: usize) -> Result<Value> {
+        if depth >= MAX_EXPR_DEPTH {
+            return Err(NexusError::new(ErrorCode::WorkLimitReached, format!("expression evaluation exceeds the depth budget {MAX_EXPR_DEPTH}")));
+        }
         match self {
             Expr::Lit(v) => Ok(v.clone()),
             Expr::EventField(path) => {
@@ -91,17 +248,27 @@ impl Expr {
                 };
                 let mut cur = head;
                 for seg in &path[1..] {
-                    cur = cur.get(seg).cloned().unwrap_or(Value::Unknown);
+                    cur = match &cur {
+                        // A list is indexed by position (`hanged.0`); past the end reads as unknown.
+                        Value::List(l) => seg.parse::<usize>().ok().and_then(|i| l.get(i)).cloned().unwrap_or(Value::Unknown),
+                        _ => cur.get(seg).cloned().unwrap_or(Value::Unknown),
+                    };
                 }
                 Ok(cur)
             }
             Expr::Attr(e, key) => {
-                let id = string(e.eval(st, ev)?)?;
+                let id = string(e.eval_at(st, ev, depth + 1)?)?;
                 let ent = st.entities.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
                 Ok(ent.attrs.get(key).cloned().unwrap_or(Value::Unknown))
             }
+            Expr::Derived(e, field) => {
+                let id = string(e.eval_at(st, ev, depth + 1)?)?;
+                let ent = st.entities.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
+                let Some(base) = ent.attrs.get(field).and_then(Value::as_int) else { return Ok(Value::Unknown) };
+                Ok(Value::Int(crate::ext::compute_derived(st, &id, field, base, &crate::general::active_rules(st))))
+            }
             Expr::Balance(e, res) => {
-                let id = string(e.eval(st, ev)?)?;
+                let id = string(e.eval_at(st, ev, depth + 1)?)?;
                 let a = st.accounts.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
                 Ok(Value::Int(a.balance(res)))
             }
@@ -109,11 +276,49 @@ impl Expr {
             Expr::MapOf(m) => {
                 let mut out = BTreeMap::new();
                 for (k, e) in m {
-                    out.insert(k.clone(), e.eval(st, ev)?);
+                    out.insert(k.clone(), e.eval_at(st, ev, depth + 1)?);
                 }
                 Ok(Value::Map(out))
             }
-            Expr::Call(op, args) => call(op, args, st, ev),
+            Expr::Call(op, args) => call(op, args, st, ev, depth),
+            Expr::Record { collection, id, field } => {
+                let id = string(id.eval_at(st, ev, depth + 1)?)?;
+                Ok(st.rec(collection, &id).and_then(|r| field_at(r, field)).cloned().unwrap_or(Value::Unknown))
+            }
+            Expr::Dimension { from, to, name } => {
+                let (from, to) = (string(from.eval_at(st, ev, depth + 1)?)?, string(to.eval_at(st, ev, depth + 1)?)?);
+                let Some(def) = st.rec("dimensions", &format!("dimension:{name}")) else { return Ok(Value::Unknown) };
+                let initial = def.get("initial").cloned().unwrap_or(Value::Int(0));
+                Ok(st.rec("relationship_dimensions", &format!("dim:{name}:{from}>{to}")).and_then(|r| r.get("value")).cloned().unwrap_or(initial))
+            }
+            Expr::Belief { holder, fact } => {
+                let (holder, fact) = (string(holder.eval_at(st, ev, depth + 1)?)?, string(fact.eval_at(st, ev, depth + 1)?)?);
+                Ok(st.rec("beliefs", &format!("belief:{holder}:{fact}")).and_then(|b| b.get("confidence")).cloned().unwrap_or(Value::Unknown))
+            }
+            Expr::Query { first, collection, filter, limit } => {
+                let mut want = Vec::with_capacity(filter.len());
+                for (f, e) in filter {
+                    want.push((path_of(f, "where field")?, e.eval_at(st, ev, depth + 1)?));
+                }
+                let mut examined = 0i64;
+                let mut count = 0i64;
+                for (id, rec) in st.recs(collection) {
+                    examined += 1;
+                    if examined > *limit {
+                        return Err(NexusError::new(
+                            ErrorCode::WorkLimitReached,
+                            format!("{collection} has more than {limit} records; raise the query limit"),
+                        ));
+                    }
+                    if want.iter().all(|(p, v)| field_at(rec, p) == Some(v)) {
+                        if *first {
+                            return Ok(id.as_str().into());
+                        }
+                        count += 1;
+                    }
+                }
+                Ok(if *first { Value::Null } else { Value::Int(count) })
+            }
         }
     }
 }
@@ -137,11 +342,11 @@ fn boolean(v: Value) -> Result<bool> {
     v.as_bool().ok_or_else(|| precondition("expected a boolean"))
 }
 
-fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<Value> {
+fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>, depth: usize) -> Result<Value> {
     match op {
         "and" => {
             for a in args {
-                if !boolean(a.eval(st, ev)?)? {
+                if !boolean(a.eval_at(st, ev, depth + 1)?)? {
                     return Ok(false.into());
                 }
             }
@@ -149,16 +354,72 @@ fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<V
         }
         "or" => {
             for a in args {
-                if boolean(a.eval(st, ev)?)? {
+                if boolean(a.eval_at(st, ev, depth + 1)?)? {
                     return Ok(true.into());
                 }
             }
             Ok(false.into())
         }
-        "not" => Ok((!boolean(args[0].eval(st, ev)?)?).into()),
+        "not" => Ok((!boolean(args[0].eval_at(st, ev, depth + 1)?)?).into()),
+        "if" => match args[0].eval_at(st, ev, depth + 1)? {
+            Value::Bool(true) => args[1].eval_at(st, ev, depth + 1),
+            Value::Bool(false) => args[2].eval_at(st, ev, depth + 1),
+            Value::Unknown => Ok(Value::Unknown),
+            _ => Err(precondition("expected a boolean")),
+        },
+        "min" | "max" => {
+            let mut best: Option<i64> = None;
+            for a in args {
+                let x = int(a.eval_at(st, ev, depth + 1)?)?;
+                best = Some(match best {
+                    None => x,
+                    Some(b) if op == "min" => b.min(x),
+                    Some(b) => b.max(x),
+                });
+            }
+            Ok(best.expect("at least one argument").into())
+        }
+        "len" => match args[0].eval_at(st, ev, depth + 1)? {
+            Value::List(l) => Ok(Value::Int(l.len() as i64)),
+            Value::Map(m) => Ok(Value::Int(m.len() as i64)),
+            Value::Str(x) => Ok(Value::Int(x.chars().count() as i64)),
+            Value::Unknown => Ok(Value::Unknown),
+            _ => Err(precondition("len takes a list, a map or text")),
+        },
+        "contains" => {
+            let (a, b) = (args[0].eval_at(st, ev, depth + 1)?, args[1].eval_at(st, ev, depth + 1)?);
+            match (&a, &b) {
+                (Value::Unknown, _) | (_, Value::Unknown) => Ok(Value::Unknown),
+                (Value::List(l), x) => Ok(l.contains(x).into()),
+                (Value::Map(m), Value::Str(k)) => Ok(m.contains_key(k).into()),
+                (Value::Str(t), Value::Str(x)) => Ok(t.contains(x.as_str()).into()),
+                (Value::Null, _) => Ok(false.into()),
+                _ => Err(precondition("contains takes a list and a value, a map and a key, or two texts")),
+            }
+        }
+        "coalesce" => {
+            for a in args {
+                match a.eval_at(st, ev, depth + 1)? {
+                    Value::Unknown | Value::Null => continue,
+                    v => return Ok(v),
+                }
+            }
+            Ok(Value::Null)
+        }
+        "concat" => {
+            let mut out = String::new();
+            for a in args {
+                match a.eval_at(st, ev, depth + 1)? {
+                    Value::Str(x) => out.push_str(&x),
+                    Value::Int(x) => out.push_str(&x.to_string()),
+                    _ => return Err(precondition("concat joins text and integers")),
+                }
+            }
+            Ok(out.into())
+        }
         _ => {
-            let a = args[0].eval(st, ev)?;
-            let b = args[1].eval(st, ev)?;
+            let a = args[0].eval_at(st, ev, depth + 1)?;
+            let b = args[1].eval_at(st, ev, depth + 1)?;
             match op {
                 "eq" => Ok((a == b).into()),
                 "ne" => Ok((a != b).into()),
@@ -178,6 +439,12 @@ fn call(op: &str, args: &[Expr], st: &mut State, ev: Option<&Event>) -> Result<V
                                 return Err(precondition("division by zero"));
                             }
                             x.checked_div(y).ok_or_else(overflow)?.into()
+                        }
+                        "mod" => {
+                            if y == 0 {
+                                return Err(precondition("division by zero"));
+                            }
+                            x.checked_rem_euclid(y).ok_or_else(overflow)?.into()
                         }
                         _ => unreachable!("operator validated at parse"),
                     })
@@ -202,6 +469,25 @@ impl Effect {
         }
         Op::parse(&self.op_type, &Value::Map(params))
     }
+}
+
+/// Parses effect templates (`{"type": command, "args": {name: expression}}`), shared by rules and actions.
+pub fn parse_effects(list: &[Value]) -> Result<Vec<Effect>> {
+    let mut effects = Vec::new();
+    for e in list {
+        let t = req_str(e, "type")?;
+        if t != EMIT && !COMMAND_TYPES.contains(&t.as_str()) {
+            return Err(bad(&format!("unknown effect type {t:?}")));
+        }
+        let mut args = BTreeMap::new();
+        if let Some(a) = e.get("args") {
+            for (k, x) in a.as_map().ok_or_else(|| bad("args must be an object"))? {
+                args.insert(k.clone(), Expr::parse(x)?);
+            }
+        }
+        effects.push(Effect { op_type: t, args });
+    }
+    Ok(effects)
 }
 
 /// Trigger kind for a declarative rule (spec 16.1).
@@ -287,23 +573,13 @@ impl Rule {
             _ => return Err(bad("cooldown must be a non-negative integer")),
         };
         let condition = v.get("condition").map(Expr::parse).transpose()?;
-        let mut effects = Vec::new();
-        for e in v.get("effects").and_then(Value::as_list).ok_or_else(|| bad("effects must be a list"))? {
-            let t = req_str(e, "type")?;
-            if t != EMIT && !COMMAND_TYPES.contains(&t.as_str()) {
-                return Err(bad(&format!("unknown effect type {t:?}")));
-            }
-            let mut args = BTreeMap::new();
-            if let Some(a) = e.get("args") {
-                for (k, x) in a.as_map().ok_or_else(|| bad("args must be an object"))? {
-                    args.insert(k.clone(), Expr::parse(x)?);
-                }
-            }
-            effects.push(Effect { op_type: t, args });
-        }
+        let effects = parse_effects(v.get("effects").and_then(Value::as_list).ok_or_else(|| bad("effects must be a list"))?)?;
         Ok(Rule { id, trigger, trigger_kind, priority, condition, effects, max_per_tick, cooldown, raw: v.clone() })
     }
 }
+
+/// The unit of a resource whose definition names none.
+pub const DEFAULT_UNIT: &str = "unit";
 
 /// Rich resource definition (spec 12.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,7 +589,22 @@ pub struct ResourceDef {
     pub precision: i64,
     pub allow_debt: bool,
     pub max_per_account: Option<i64>,
+    /// EDICT 12.1's "optional expiry rules": a quantity credited to an account (produced, received by a transfer
+    /// or a settlement, refunded) expires this many ticks after the tick of its credit. In phase 3 of that tick the
+    /// world removes it from the balance and commits `resource.expired` (`account`, `resource`, `quantity`,
+    /// `balance` left). A debit takes the credit that expires first; a reserved quantity does not expire while it
+    /// is reserved. `None`: the type never expires and its accounts are what they were before expiry existed.
     pub expiry_ticks: Option<nexus::Tick>,
+    /// Whether account balances sum to produced minus consumed minus expired (EDICT 12.2; BA-CAR-001 ED-03.T1): the
+    /// transaction manager refuses at commit a unit that would change the accounts' total other than through the
+    /// ledger events it commits, and `check_invariants` checks it against the journal.
+    pub conserved: bool,
+    /// Optional declared conserved total across all accounts (BA-CAR-001 ED-03.T1). The resource is then conserved
+    /// as with `conserved`, and the transaction manager refuses at commit (`INVALID_TRANSITION`) a unit that would
+    /// take what the accounts hold plus what has expired above it, or consume any of it: the total is issued by
+    /// production, in one unit or several, up to the declared total, and kept once issued. `check_invariants` checks
+    /// the same.
+    pub conserved_total: Option<i64>,
 }
 
 impl ResourceDef {
@@ -321,11 +612,13 @@ impl ResourceDef {
         QualifiedId::parse(id)?;
         Ok(ResourceDef {
             id: id.to_string(),
-            unit: "unit".into(),
+            unit: DEFAULT_UNIT.into(),
             precision: 1,
             allow_debt: false,
             max_per_account: None,
             expiry_ticks: None,
+            conserved: false,
+            conserved_total: None,
         })
     }
 
@@ -352,18 +645,34 @@ impl ResourceDef {
         };
         d.max_per_account = opt_pos("max_per_account")?;
         d.expiry_ticks = opt_pos("expiry_ticks")?;
+        match v.get("conserved") {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(b)) => d.conserved = *b,
+            _ => return Err(bad("resource conserved must be a boolean")),
+        }
+        match v.get("conserved_total") {
+            None | Some(Value::Null) => {}
+            Some(Value::Int(t)) if *t >= 0 => d.conserved_total = Some(*t),
+            _ => return Err(bad("resource conserved_total must be a non-negative integer or null")),
+        }
         Ok(d)
     }
 
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("id", self.id.as_str().into()),
-            ("unit", self.unit.as_str().into()),
-            ("precision", self.precision.into()),
-            ("allow_debt", self.allow_debt.into()),
-            ("max_per_account", self.max_per_account.map_or(Value::Null, Value::from)),
-            ("expiry_ticks", self.expiry_ticks.map_or(Value::Null, Value::from)),
-        ])
+        let mut m = BTreeMap::new();
+        m.insert("id".to_string(), self.id.as_str().into());
+        m.insert("unit".to_string(), self.unit.as_str().into());
+        m.insert("precision".to_string(), self.precision.into());
+        m.insert("allow_debt".to_string(), self.allow_debt.into());
+        m.insert("max_per_account".to_string(), self.max_per_account.map_or(Value::Null, Value::from));
+        m.insert("expiry_ticks".to_string(), self.expiry_ticks.map_or(Value::Null, Value::from));
+        if self.conserved {
+            m.insert("conserved".to_string(), Value::Bool(true));
+        }
+        if let Some(t) = self.conserved_total {
+            m.insert("conserved_total".to_string(), Value::Int(t));
+        }
+        Value::Map(m)
     }
 }
 
@@ -381,11 +690,152 @@ pub struct ActionDef {
     pub expected_risk: i64,
     pub time_cost: i64,
     pub parameters: BTreeMap<String, Expr>,
+    /// The action's own effects (spec 14.2, 15.2 steps 5-8): evaluated from the same state as the precondition
+    /// and committed with the action's command in one transaction when an intent names the action.
+    pub effects: Vec<Effect>,
+    /// Spec 14.2 "Execution mode: immediate, scheduled, or external."
+    pub execution_mode: ExecutionMode,
+    /// Spec 15.4: a scheduled action's duration, the ticks it runs before it completes.
+    pub duration_ticks: Option<i64>,
+    /// Spec 14.2 "Reservation requirements": held from the start of a scheduled action (15.4) or checked at
+    /// the execution of an immediate one.
+    pub reservations: Vec<CostSpec>,
+    /// Spec 14.2 "Resource and time costs": consumed when the action executes (immediately, or at the completion
+    /// of a scheduled action); the time cost of a scheduled action is its duration.
+    pub costs: Vec<CostSpec>,
+    pub interruption_policy: InterruptionPolicy,
+    /// Spec 14.2 "Cancellation, interruption, and failure effects".
+    pub interruption_effects: Vec<Effect>,
+    pub cancellation_effects: Vec<Effect>,
+    pub failure_effects: Vec<Effect>,
+    /// Spec 14.2 "Parameter types": each named parameter's type, checked at execution.
+    pub parameter_types: BTreeMap<String, ParamType>,
+    /// Spec 14.2 "Target selection rules", spec 14.4: the records whose ids become the bindings of one parameter.
+    pub targets: Option<TargetSpec>,
+    /// Spec 14.2 "Preconditions and permission requirements": the actor must hold authority for the action.
+    pub requires_authority: bool,
+    pub authority_scope: Option<String>,
+    /// Spec 14.2 "Expected effects and outcome alternatives", 15.2 step 5: the first alternative whose condition
+    /// holds supplies the effects and names the outcome; otherwise the action's effects with outcome "default".
+    pub outcomes: Vec<OutcomeSpec>,
+    /// Spec 15.3: "If an earlier intent removes the conditions for a later intent, reject or defer the later intent
+    /// according to its action definition." A deferred intent is resolved again at the next tick.
+    pub on_rival: RivalPolicy,
     pub raw: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RivalPolicy {
+    Reject,
+    Defer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionMode {
+    Immediate,
+    Scheduled,
+    External,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptionPolicy {
+    Cancel,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamType {
+    Str,
+    Int,
+    Bool,
+    Value,
+}
+
+impl ParamType {
+    pub fn parse(s: &str) -> Result<ParamType> {
+        match s {
+            "string" => Ok(ParamType::Str),
+            "integer" => Ok(ParamType::Int),
+            "bool" => Ok(ParamType::Bool),
+            "value" => Ok(ParamType::Value),
+            other => Err(bad(&format!("a parameter type is string, integer, bool or value, not {other:?}"))),
+        }
+    }
+
+    pub fn holds(&self, v: &Value) -> bool {
+        match self {
+            ParamType::Str => v.as_str().is_some(),
+            ParamType::Int => v.as_int().is_some(),
+            ParamType::Bool => v.as_bool().is_some(),
+            ParamType::Value => !matches!(v, Value::Null),
+        }
+    }
+}
+
+/// A quantity of a resource of an account: the reservation or cost of an action (spec 14.2).
+#[derive(Clone, Debug)]
+pub struct CostSpec {
+    pub account: Expr,
+    pub resource: String,
+    pub quantity: Expr,
+}
+
+/// Spec 14.2 target selection: the ids of the records of a readable collection whose fields match, in canonical
+/// order, at most a number of them, bound to one parameter.
+#[derive(Clone, Debug)]
+pub struct TargetSpec {
+    pub parameter: String,
+    pub collection: String,
+    pub r#where: BTreeMap<String, Value>,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct OutcomeSpec {
+    pub name: String,
+    pub when: Option<Expr>,
+    pub effects: Vec<Effect>,
+}
+
+/// Every key an action definition may carry (spec 14.2); any other is refused.
+pub const ACTION_KEYS: &[&str] = &[
+    "id", "command", "required_capabilities", "precondition", "goal_contribution", "expected_benefit", "preference",
+    "resource_cost", "expected_risk", "time_cost", "parameters", "effects", "execution_mode", "duration_ticks",
+    "reservations", "costs", "interruption_policy", "interruption_effects", "cancellation_effects", "failure_effects",
+    "parameter_types", "targets", "requires_authority", "authority_scope", "outcomes", "on_rival",
+];
+
+fn parse_costs(v: &Value, key: &str) -> Result<Vec<CostSpec>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::List(l)) => l
+            .iter()
+            .map(|c| {
+                for k in c.as_map().ok_or_else(|| bad(&format!("{key} entries are objects of account, resource and quantity")))?.keys() {
+                    if !matches!(k.as_str(), "account" | "resource" | "quantity") {
+                        return Err(bad(&format!("{key} entries carry account, resource and quantity, not {k:?}")));
+                    }
+                }
+                Ok(CostSpec { account: Expr::parse(c.get("account").ok_or_else(|| bad(&format!("{key} entries name an account")))?)?, resource: req_str(c, "resource")?, quantity: Expr::parse(c.get("quantity").ok_or_else(|| bad(&format!("{key} entries name a quantity")))?)? })
+            })
+            .collect(),
+        Some(_) => Err(bad(&format!("{key} must be a list"))),
+    }
+}
+
+fn parse_effects_field(v: &Value, key: &str) -> Result<Vec<Effect>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(l) => parse_effects(l.as_list().ok_or_else(|| bad(&format!("action {key} must be a list")))?),
+    }
 }
 
 impl ActionDef {
     pub fn parse(v: &Value) -> Result<ActionDef> {
+        let object = v.as_map().ok_or_else(|| bad("an action definition must be an object"))?;
+        if let Some(k) = object.keys().find(|k| !ACTION_KEYS.contains(&k.as_str())) {
+            return Err(bad(&format!("unknown action definition field {k:?}")));
+        }
         let id = req_str(v, "id")?;
         QualifiedId::parse(&id)?;
         let command = req_str(v, "command")?;
@@ -401,32 +851,160 @@ impl ActionDef {
             _ => return Err(bad("required_capabilities must be a list")),
         };
         let precondition = v.get("precondition").map(Expr::parse).transpose()?;
-        let int_or = |k: &str| v.get(k).and_then(Value::as_int).unwrap_or(0);
+        // The score terms are integers (spec 14.3); a term of another type is a defect of the content.
+        let term = |k: &str| -> Result<i64> {
+            match v.get(k) {
+                None | Some(Value::Null) => Ok(0),
+                Some(Value::Int(n)) => Ok(*n),
+                Some(_) => Err(bad(&format!("action {k} must be an integer"))),
+            }
+        };
         let mut parameters = BTreeMap::new();
         if let Some(p) = v.get("parameters") {
             for (k, x) in p.as_map().ok_or_else(|| bad("action parameters must be an object"))? {
                 parameters.insert(k.clone(), Expr::parse(x)?);
             }
         }
+        let execution_mode = match v.get("execution_mode") {
+            None | Some(Value::Null) => ExecutionMode::Immediate,
+            Some(Value::Str(m)) if m == "immediate" => ExecutionMode::Immediate,
+            Some(Value::Str(m)) if m == "scheduled" => ExecutionMode::Scheduled,
+            Some(Value::Str(m)) if m == "external" => ExecutionMode::External,
+            Some(_) => return Err(bad("execution_mode is immediate, scheduled or external")),
+        };
+        let duration_ticks = match (v.get("duration_ticks"), execution_mode) {
+            (None, ExecutionMode::Scheduled) | (Some(Value::Null), ExecutionMode::Scheduled) => return Err(bad("a scheduled action names its duration_ticks")),
+            (None, _) | (Some(Value::Null), _) => None,
+            (Some(Value::Int(n)), _) if *n > 0 => Some(*n),
+            (Some(_), _) => return Err(bad("duration_ticks must be a positive integer")),
+        };
+        let interruption_policy = match v.get("interruption_policy") {
+            None | Some(Value::Null) => InterruptionPolicy::Cancel,
+            Some(Value::Str(p)) if p == "cancel" => InterruptionPolicy::Cancel,
+            Some(Value::Str(p)) if p == "complete" => InterruptionPolicy::Complete,
+            Some(_) => return Err(bad("interruption_policy is cancel or complete")),
+        };
+        let mut parameter_types = BTreeMap::new();
+        if let Some(t) = v.get("parameter_types") {
+            for (k, x) in t.as_map().ok_or_else(|| bad("parameter_types must be an object of parameter: type"))? {
+                parameter_types.insert(k.clone(), ParamType::parse(x.as_str().ok_or_else(|| bad("a parameter type is a string"))?)?);
+            }
+        }
+        let targets = match v.get("targets") {
+            None | Some(Value::Null) => None,
+            Some(t) => {
+                for k in t.as_map().ok_or_else(|| bad("targets must be an object"))?.keys() {
+                    if !matches!(k.as_str(), "parameter" | "collection" | "where" | "limit") {
+                        return Err(bad(&format!("targets carries parameter, collection, where and limit, not {k:?}")));
+                    }
+                }
+                let collection = collection_name(t, "targets")?;
+                let r#where = t.get("where").and_then(Value::as_map).cloned().unwrap_or_default();
+                let limit = match t.get("limit") {
+                    None => 1,
+                    Some(Value::Int(n)) if *n > 0 && *n <= MAX_QUERY_LIMIT => *n as usize,
+                    Some(_) => return Err(bad("targets.limit must be a positive integer")),
+                };
+                Some(TargetSpec { parameter: req_str(t, "parameter")?, collection, r#where, limit })
+            }
+        };
+        let requires_authority = v.get("requires_authority").and_then(Value::as_bool).unwrap_or(false);
+        let authority_scope = v.get("authority_scope").and_then(Value::as_str).map(str::to_string);
+        let mut outcomes = Vec::new();
+        if let Some(list) = v.get("outcomes") {
+            for o in list.as_list().ok_or_else(|| bad("outcomes must be a list"))? {
+                for k in o.as_map().ok_or_else(|| bad("an outcome alternative is an object"))?.keys() {
+                    if !matches!(k.as_str(), "name" | "when" | "effects") {
+                        return Err(bad(&format!("an outcome alternative carries name, when and effects, not {k:?}")));
+                    }
+                }
+                let name = req_str(o, "name")?;
+                if name.is_empty() {
+                    return Err(bad("an outcome alternative names itself"));
+                }
+                outcomes.push(OutcomeSpec { name, when: o.get("when").map(Expr::parse).transpose()?, effects: parse_effects_field(o, "effects")? });
+            }
+        }
+        let on_rival = match v.get("on_rival") {
+            None | Some(Value::Null) => RivalPolicy::Reject,
+            Some(Value::Str(p)) if p == "reject" => RivalPolicy::Reject,
+            Some(Value::Str(p)) if p == "defer" => RivalPolicy::Defer,
+            Some(_) => return Err(bad("on_rival is reject or defer")),
+        };
         Ok(ActionDef {
             id,
             command,
             required_capabilities,
             precondition,
-            goal_contribution: int_or("goal_contribution"),
-            expected_benefit: int_or("expected_benefit"),
-            preference: int_or("preference"),
-            resource_cost: int_or("resource_cost"),
-            expected_risk: int_or("expected_risk"),
-            time_cost: int_or("time_cost"),
+            goal_contribution: term("goal_contribution")?,
+            expected_benefit: term("expected_benefit")?,
+            preference: term("preference")?,
+            resource_cost: term("resource_cost")?,
+            expected_risk: term("expected_risk")?,
+            time_cost: term("time_cost")?,
             parameters,
+            effects: parse_effects_field(v, "effects")?,
+            execution_mode,
+            duration_ticks,
+            reservations: parse_costs(v, "reservations")?,
+            costs: parse_costs(v, "costs")?,
+            interruption_policy,
+            interruption_effects: parse_effects_field(v, "interruption_effects")?,
+            cancellation_effects: parse_effects_field(v, "cancellation_effects")?,
+            failure_effects: parse_effects_field(v, "failure_effects")?,
+            parameter_types,
+            targets,
+            requires_authority,
+            authority_scope,
+            outcomes,
+            on_rival,
             raw: v.clone(),
         })
     }
-
     pub fn score(&self) -> i64 {
         self.goal_contribution + self.expected_benefit + self.preference - self.resource_cost - self.expected_risk - self.time_cost
     }
+}
+
+/// A value derived from committed state (spec 9 phase 9, 25): evaluated at the end of every tick, in definition
+/// order, and kept in the `projections` record collection as `{value, tick}`. A later projection may read an
+/// earlier one. Rules and conditions read the value as of the last completed tick.
+#[derive(Clone, Debug)]
+pub struct ProjectionDef {
+    pub id: String,
+    pub expr: Expr,
+    pub raw: Value,
+}
+
+/// A condition evaluated at the end of every tick (spec 9 phase 9), after the projections. When it becomes true the
+/// world emits `world.condition_met`, and `world.condition_cleared` when it stops being true. A `terminal` condition
+/// marks the world as ended while it holds; the host decides what ending means. Its state is kept in the
+/// `conditions` record collection.
+#[derive(Clone, Debug)]
+pub struct ConditionDef {
+    pub id: String,
+    pub when: Expr,
+    pub terminal: bool,
+    pub raw: Value,
+}
+
+fn parse_projection(v: &Value) -> Result<ProjectionDef> {
+    let id = req_str(v, "id")?;
+    QualifiedId::parse(&id)?;
+    let expr = Expr::parse(v.get("expr").ok_or_else(|| bad("a projection needs expr"))?)?;
+    Ok(ProjectionDef { id, expr, raw: v.clone() })
+}
+
+fn parse_condition(v: &Value) -> Result<ConditionDef> {
+    let id = req_str(v, "id")?;
+    QualifiedId::parse(&id)?;
+    let when = Expr::parse(v.get("when").ok_or_else(|| bad("a condition needs when"))?)?;
+    let terminal = match v.get("terminal") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad("condition terminal must be a boolean")),
+    };
+    Ok(ConditionDef { id, when, terminal, raw: v.clone() })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -435,6 +1013,60 @@ pub struct Content {
     pub resource_defs: BTreeMap<String, ResourceDef>,
     pub rules: Vec<Rule>,
     pub actions: Vec<ActionDef>,
+    pub projections: Vec<ProjectionDef>,
+    pub conditions: Vec<ConditionDef>,
+    /// How phase 7 orders intents of equal priority and due tick (spec 15.3). `false` (stable): by actor id. `true`
+    /// (rotating): by a hash of the world seed, the tick and the actor, so no actor is always first; still
+    /// deterministic and replayable.
+    pub rotating_intent_order: bool,
+    /// Event types only those present see (visibility from presence). An event of one of these types, or any
+    /// event emitted with visibility `witnessed`, is committed with the list of its witnesses.
+    pub witnessed_events: BTreeSet<String>,
+    /// Report templates: how a committed event reads as news (spec 25 structured reports).
+    pub reports: Vec<ReportDef>,
+    /// Addendum 01 E3.2: what collections may exist, what they hold and how they may change (`crate::general`).
+    pub collection_defs: Vec<crate::general::CollectionDefinition>,
+    /// Addendum 01 E7.1-E7.2: procedures, their steps and the operations each step permits.
+    pub procedures: Vec<crate::general::ProcedureDefinition>,
+    /// Addendum 01 E6, ED-A015: stabilization rules, in (group, id) order.
+    pub stabilization: Vec<crate::general::StabilizationRule>,
+    /// Addendum 01 E6: conditions that hold at every commitment boundary.
+    pub invariants: Vec<crate::general::InvariantDef>,
+}
+
+/// A report template. An event of `event_type` whose payload matches `where_fields` yields a report with the
+/// template's severity, title and body. In the title and body, `{name}` is a payload field, and `{actor}`,
+/// `{subject}`, `{place}` and `{tick}` are the event's own.
+#[derive(Clone, Debug)]
+pub struct ReportDef {
+    pub id: String,
+    pub event_type: String,
+    pub severity: String,
+    pub title: String,
+    pub body: String,
+    pub where_fields: BTreeMap<String, Value>,
+    pub raw: Value,
+}
+
+impl ReportDef {
+    pub fn parse(v: &Value) -> Result<ReportDef> {
+        let id = req_str(v, "id")?;
+        QualifiedId::parse(&id)?;
+        let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let severity = if text("severity").is_empty() { "info".to_string() } else { text("severity") };
+        if !matches!(severity.as_str(), "info" | "notice" | "warning" | "critical") {
+            return Err(bad(&format!("report {id}: severity is info, notice, warning or critical, not {severity:?}")));
+        }
+        if text("title").is_empty() {
+            return Err(bad(&format!("report {id} needs a title")));
+        }
+        let where_fields = match v.get("where") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Map(m)) => m.clone(),
+            Some(_) => return Err(bad(&format!("report {id}: where must be an object of field to value"))),
+        };
+        Ok(ReportDef { event_type: req_str(v, "event_type")?, severity, title: text("title"), body: text("body"), where_fields, raw: v.clone(), id })
+    }
 }
 
 impl Content {
@@ -466,6 +1098,81 @@ impl Content {
         Ok(())
     }
 
+    /// Validates and registers a derived value, evaluated after any registered before it.
+    pub fn add_projection(&mut self, def: &Value) -> Result<()> {
+        let p = parse_projection(def)?;
+        if self.projections.iter().any(|x| x.id == p.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate projection {}", p.id)));
+        }
+        self.projections.push(p);
+        Ok(())
+    }
+
+    /// Validates and registers an end-of-tick condition.
+    pub fn add_condition(&mut self, def: &Value) -> Result<()> {
+        let c = parse_condition(def)?;
+        if self.conditions.iter().any(|x| x.id == c.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate condition {}", c.id)));
+        }
+        self.conditions.push(c);
+        Ok(())
+    }
+
+    /// Validates and registers a report template.
+    pub fn add_report(&mut self, def: &Value) -> Result<()> {
+        let r = ReportDef::parse(def)?;
+        if self.reports.iter().any(|x| x.id == r.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate report {}", r.id)));
+        }
+        self.reports.push(r);
+        Ok(())
+    }
+
+    /// Validates and registers a collection definition (Addendum 01 E3.2).
+    pub fn add_collection_def(&mut self, def: &Value) -> Result<()> {
+        let d = crate::general::CollectionDefinition::parse(def)?;
+        if self.collection_defs.iter().any(|x| x.id == d.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate collection definition {}", d.id)));
+        }
+        self.collection_defs.push(d);
+        self.collection_defs.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(())
+    }
+
+    /// Validates and registers a procedure definition (Addendum 01 E7.2). What its steps permit is checked against
+    /// the actions, commands and resources by [`crate::general::validate`] when the content is loaded whole.
+    pub fn add_procedure(&mut self, def: &Value) -> Result<()> {
+        let d = crate::general::ProcedureDefinition::parse(def)?;
+        if self.procedures.iter().any(|x| x.id == d.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate procedure {}", d.id)));
+        }
+        self.procedures.push(d);
+        self.procedures.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(())
+    }
+
+    /// Validates and registers a stabilization rule (Addendum 01 E6, ED-A015).
+    pub fn add_stabilization(&mut self, def: &Value) -> Result<()> {
+        let r = crate::general::StabilizationRule::parse(def)?;
+        if self.stabilization.iter().any(|x| x.id == r.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate stabilization rule {}", r.id)));
+        }
+        self.stabilization.push(r);
+        self.stabilization.sort_by(|a, b| (a.group, &a.id).cmp(&(b.group, &b.id)));
+        Ok(())
+    }
+
+    /// Validates and registers a content invariant (Addendum 01 E6).
+    pub fn add_invariant(&mut self, def: &Value) -> Result<()> {
+        let i = crate::general::InvariantDef::parse(def)?;
+        if self.invariants.iter().any(|x| x.id == i.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate invariant {}", i.id)));
+        }
+        self.invariants.push(i);
+        self.invariants.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(())
+    }
+
     /// Validates and registers a rule definition. Rejects duplicates and unknown effect types.
     pub fn add_rule(&mut self, def: &Value) -> Result<()> {
         let r = Rule::parse(def)?;
@@ -482,7 +1189,7 @@ impl Content {
     pub fn from_manifest(v: &Value) -> Result<Content> {
         let m = v.as_map().ok_or_else(|| bad("content must be an object"))?;
         for k in m.keys() {
-            if !matches!(k.as_str(), "resources" | "resource_defs" | "rules" | "actions") {
+            if !matches!(k.as_str(), "resources" | "resource_defs" | "rules" | "actions" | "projections" | "conditions" | "intent_order" | "witnessed_events" | "reports" | "collections" | "procedures" | "stabilization" | "invariants") {
                 return Err(bad(&format!("unknown content section {k:?}")));
             }
         }
@@ -504,6 +1211,38 @@ impl Content {
         for a in list("actions")? {
             c.add_action(a)?;
         }
+        for p in list("projections")? {
+            c.add_projection(p)?;
+        }
+        for x in list("conditions")? {
+            c.add_condition(x)?;
+        }
+        c.rotating_intent_order = match m.get("intent_order") {
+            None => false,
+            Some(Value::Str(o)) if o == "stable" => false,
+            Some(Value::Str(o)) if o == "rotating" => true,
+            Some(_) => return Err(bad("intent_order must be stable or rotating")),
+        };
+        for r in list("reports")? {
+            c.add_report(r)?;
+        }
+        for t in list("witnessed_events")? {
+            c.witnessed_events.insert(t.as_str().filter(|t| !t.is_empty()).ok_or_else(|| bad("witnessed_events must hold event type names"))?.to_string());
+        }
+        // Addendum 01's declarative sections: each is optional, and content without them loads as before.
+        for d in list("collections")? {
+            c.add_collection_def(d)?;
+        }
+        for d in list("procedures")? {
+            c.add_procedure(d)?;
+        }
+        for d in list("stabilization")? {
+            c.add_stabilization(d)?;
+        }
+        for d in list("invariants")? {
+            c.add_invariant(d)?;
+        }
+        crate::general::validate(&c)?;
         Ok(c)
     }
 
@@ -521,6 +1260,35 @@ impl Content {
         }
         if !self.actions.is_empty() {
             m.insert("actions".to_string(), Value::List(self.actions.iter().map(|a| a.raw.clone()).collect()));
+        }
+        if !self.projections.is_empty() {
+            m.insert("projections".to_string(), Value::List(self.projections.iter().map(|p| p.raw.clone()).collect()));
+        }
+        if !self.conditions.is_empty() {
+            m.insert("conditions".to_string(), Value::List(self.conditions.iter().map(|c| c.raw.clone()).collect()));
+        }
+        if self.rotating_intent_order {
+            m.insert("intent_order".to_string(), "rotating".into());
+        }
+        if !self.reports.is_empty() {
+            m.insert("reports".to_string(), Value::List(self.reports.iter().map(|r| r.raw.clone()).collect()));
+        }
+        if !self.witnessed_events.is_empty() {
+            m.insert("witnessed_events".to_string(), Value::List(self.witnessed_events.iter().map(|t| t.as_str().into()).collect()));
+        }
+        // Left out when empty, so content written before the sections existed keeps its hash.
+        let raws = |l: Vec<&Value>| Value::List(l.into_iter().cloned().collect());
+        if !self.collection_defs.is_empty() {
+            m.insert("collections".to_string(), raws(self.collection_defs.iter().map(|d| &d.raw).collect()));
+        }
+        if !self.procedures.is_empty() {
+            m.insert("procedures".to_string(), raws(self.procedures.iter().map(|d| &d.raw).collect()));
+        }
+        if !self.stabilization.is_empty() {
+            m.insert("stabilization".to_string(), raws(self.stabilization.iter().map(|d| &d.raw).collect()));
+        }
+        if !self.invariants.is_empty() {
+            m.insert("invariants".to_string(), raws(self.invariants.iter().map(|d| &d.raw).collect()));
         }
         Value::Map(m)
     }

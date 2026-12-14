@@ -13,7 +13,7 @@ fn intent(id: &str, ty: &str, p: Value) -> Intent {
         action_type: ty.into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: p,
     }
@@ -129,7 +129,7 @@ fn rule_traces_attribute_events_to_rules_without_changing_state() {
 #[test]
 fn catalog_covers_every_core_command() {
     let listed: BTreeSet<&str> = schema::CORE_COMMANDS.iter().map(|c| c.command).collect();
-    let mut expected: BTreeSet<&str> = COMMAND_TYPES.iter().copied().filter(|c| !edict::domain::is_command(c)).collect();
+    let mut expected: BTreeSet<&str> = COMMAND_TYPES.iter().copied().filter(|c| !edict::domain::is_command(c) && !edict::general::is_command(c)).collect();
     expected.insert(EMIT);
     assert_eq!(listed, expected);
     for c in schema::CORE_COMMANDS {

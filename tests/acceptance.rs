@@ -13,7 +13,7 @@ fn cmd(id: &str, ty: &str, p: Value) -> Intent {
         action_type: ty.into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: p,
     }
@@ -44,7 +44,7 @@ struct CompetingHook {
 }
 
 impl DecisionHook for CompetingHook {
-    fn collect(&mut self, _view: &edict::state::State, tick: Tick, _budget: usize) -> nexus::Result<Vec<AutonomousIntent>> {
+    fn collect(&mut self, _view: &dyn nexus::Provider, _observer: &nexus::Observer, tick: Tick, _budget: usize) -> nexus::Result<Vec<AutonomousIntent>> {
         if tick == 2 {
             Ok(self.intents.clone())
         } else {
@@ -244,6 +244,19 @@ fn at13_and_at14_unobserved_facts_and_information_channels() {
     assert!(w.state().rec("beliefs", "belief:person:2:fact:harvest").is_none());
     w.advance_to(w.tick() + 2, None).unwrap();
     assert_eq!(w.state().rec("beliefs", "belief:person:2:fact:harvest").unwrap().get("confidence"), Some(&Value::Int(600)));
+    // The delivery says what arrived: who learned it, the fact, what it is about and how strongly it was carried.
+    let d = &w.events().iter().find(|e| e.event_type == "information.delivered").unwrap().payload;
+    assert_eq!(d.get("recipient"), Some(&s("person:2")));
+    assert_eq!(d.get("fact"), Some(&s("fact:harvest")));
+    assert_eq!(d.get("subject"), Some(&s("place:s1")));
+    assert_eq!(d.get("confidence"), Some(&Value::Int(600)));
+    // And what it says and whose word it is, so the one told can believe it without reading the fact records.
+    let fact = w.state().rec("facts", "fact:harvest").unwrap().clone();
+    assert_eq!(d.get("predicate"), fact.get("predicate"));
+    assert_eq!(d.get("value"), fact.get("value"));
+    assert_eq!((d.get("sender"), d.get("source")), (Some(&s("person:1")), Some(&s("person:1"))));
+    let t = &w.events().iter().find(|e| e.event_type == "information.transmitted").unwrap().payload;
+    assert_eq!((t.get("sender"), t.get("recipient"), t.get("fact")), (Some(&s("person:1")), Some(&s("person:2")), Some(&s("fact:harvest"))));
 
     // AT-14: Duplicate transmission from same source does not corroborate
     run(&mut w, "tx2", "core:transmit_information", Value::map([("channel", s("channel:courier")), ("sender", s("person:1")), ("recipient", s("person:2")), ("fact", s("fact:harvest")), ("confidence", 600.into())]));
@@ -421,8 +434,9 @@ fn at28_reference_scenario_invariants_reports_branch_and_conformance() {
     assert_ne!(w.state_hash(), branch.state_hash());
 
     // NEXUS conformance checks
-    conformance::check_stale_cursor(&w).unwrap();
-    conformance::check_filtered_cursor(&w, "belief:person:1").unwrap();
+    conformance::check_stale_cursor(&w, nexus::journal::WORLD).unwrap();
+    conformance::check_filtered_cursor(&w, nexus::journal::WORLD, "belief:person:1").unwrap();
+    conformance::check_scope_and_through(&w, nexus::journal::WORLD).unwrap();
 
     // Close summary
     let summary = w.close();
@@ -534,7 +548,7 @@ fn filtered_journal_pagination_and_projections() {
         event_type: Some("commitment.proposed".into()),
         ..Default::default()
     };
-    let evs = w.query_events(0, 100, &filter, &obs).unwrap();
+    let evs = w.read_events(nexus::journal::WORLD, 0, None, &filter, &obs, 100).unwrap();
     assert!(!evs.events.is_empty());
     assert!(evs.events.iter().all(|e| e.event_type == "commitment.proposed" && e.tick >= 2 && e.tick <= 10));
 

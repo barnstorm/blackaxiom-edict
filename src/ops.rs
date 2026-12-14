@@ -22,7 +22,10 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:deactivate_individual",
     "core:archive_individual",
     "core:create_place",
+    "core:set_place",
     "core:link_places",
+    "core:set_place_link",
+    "core:unlink_places",
     "core:create_institution",
     "core:add_member",
     "core:remove_member",
@@ -35,9 +38,11 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:create_commitment",
     "core:transition_commitment",
     "core:settle_commitment",
+    "core:define_fact",
     "core:assert_fact",
     "core:update_fact",
     "core:set_belief",
+    "core:set_beliefs",
     "core:create_channel",
     "core:transmit_information",
     "core:set_dimension",
@@ -47,6 +52,32 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:accept_external_task",
     "core:cancel_external_task",
     "core:resolve_external_task",
+    "core:cancel_scheduled_action",
+    "core:place_hold",
+    "core:release_hold",
+    "core:offer_work",
+    "core:set_offer",
+    "core:take_offer",
+    "core:leave_offer",
+    nexus::contract::REGISTER_DECISION_PROVIDER_ACTION,
+    nexus::contract::REVOKE_DECISION_PROVIDER_ACTION,
+    // Addendum 01's general-purpose state (`crate::general`): collections, active rule instances, procedure windows
+    // and pending operations. Active in every profile (ED-A006: they need no society record).
+    "core:create_collection",
+    "core:collection_insert",
+    "core:collection_remove",
+    "core:collection_move",
+    "core:collection_swap",
+    "core:collection_reorder",
+    "core:collection_shuffle",
+    "core:activate_rule",
+    "core:deactivate_rule",
+    "core:open_window",
+    "core:submit_operation",
+    "core:pass_window",
+    "core:cancel_operation",
+    "core:resolve_operation",
+    "core:close_window",
 ];
 
 pub const EMIT: &str = "core:emit";
@@ -60,12 +91,16 @@ pub enum Op {
     Produce { account: String, resource: String, quantity: i64 },
     Consume { account: String, resource: String, quantity: i64 },
     Transfer { from: String, to: String, resource: String, quantity: i64 },
+    /// Atomic multi-leg transfer: all legs commit or none (EDICT 12.2; BA-CAR-001 ED-03.T1).
+    TransferLegs(Vec<(String, String, String, i64)>),
     Reserve { account: String, resource: String, quantity: i64 },
     Release { account: String, resource: String, quantity: i64 },
     Relate { id: Option<String>, kind: String, from: String, to: String, attrs: BTreeMap<String, Value> },
     Unrelate { id: String },
     Emit { event_type: String, payload: Value, subjects: Vec<String>, visibility: String },
     Domain { command: String, params: Value },
+    /// A command of Addendum 01's general-purpose state, which reads the content's definitions ([`apply_in`]).
+    General { command: String, params: Value },
 }
 
 /// Event produced by a transaction, before sequence assignment.
@@ -78,7 +113,7 @@ pub struct Pending {
 }
 
 fn pending(t: &str, subjects: &[&str], payload: Value) -> Pending {
-    Pending { event_type: t.into(), subjects: subjects.iter().map(|s| s.to_string()).collect(), payload, visibility: "public".into() }
+    Pending { event_type: t.into(), subjects: subjects.iter().map(|s| s.to_string()).collect(), payload, visibility: crate::world::PUBLIC.into() }
 }
 
 pub(crate) fn p_str(p: &Value, k: &str) -> Result<String> {
@@ -128,12 +163,26 @@ impl Op {
             "core:create_account" => Op::CreateAccount { id: p_opt_str(p, "id")?, owner: p_str(p, "owner")? },
             "core:produce" => Op::Produce { account: acct(p)?, resource: p_str(p, "resource")?, quantity: p_qty(p, "quantity")? },
             "core:consume" => Op::Consume { account: acct(p)?, resource: p_str(p, "resource")?, quantity: p_qty(p, "quantity")? },
-            "core:transfer" => Op::Transfer {
-                from: p_str(p, "from")?,
-                to: p_str(p, "to")?,
-                resource: p_str(p, "resource")?,
-                quantity: p_qty(p, "quantity")?,
-            },
+            "core:transfer" => {
+                if let Some(legs_val) = p.get("legs") {
+                    let list = legs_val.as_list().ok_or_else(|| bad("legs must be a list"))?;
+                    if list.is_empty() {
+                        return Err(bad("legs must not be empty"));
+                    }
+                    let mut legs = Vec::with_capacity(list.len());
+                    for leg in list {
+                        legs.push((p_str(leg, "from")?, p_str(leg, "to")?, p_str(leg, "resource")?, p_qty(leg, "quantity")?));
+                    }
+                    Op::TransferLegs(legs)
+                } else {
+                    Op::Transfer {
+                        from: p_str(p, "from")?,
+                        to: p_str(p, "to")?,
+                        resource: p_str(p, "resource")?,
+                        quantity: p_qty(p, "quantity")?,
+                    }
+                }
+            }
             "core:reserve" => Op::Reserve { account: acct(p)?, resource: p_str(p, "resource")?, quantity: p_qty(p, "quantity")? },
             "core:release" => Op::Release { account: acct(p)?, resource: p_str(p, "resource")?, quantity: p_qty(p, "quantity")? },
             "core:relate" => Op::Relate {
@@ -155,8 +204,12 @@ impl Op {
                         .collect::<Result<_>>()?,
                     _ => return Err(bad("subjects must be a list")),
                 },
-                visibility: p_opt_str(p, "visibility")?.unwrap_or_else(|| "public".into()),
+                visibility: p_opt_str(p, "visibility")?.unwrap_or_else(|| crate::world::PUBLIC.into()),
             },
+            other if crate::general::is_command(other) => {
+                crate::general::check(other, p)?;
+                Op::General { command: other.to_string(), params: p.clone() }
+            }
             other if crate::domain::is_command(other) => {
                 crate::domain::check(other, p)?;
                 Op::Domain { command: other.to_string(), params: p.clone() }
@@ -199,6 +252,31 @@ fn known_resource(res: &BTreeSet<String>, r: &str) -> Result<()> {
     }
 }
 
+/// The ticks after its credit at which a quantity of `resource` expires, if its type declares expiry (EDICT 12.1).
+pub(crate) fn expiry(defs: &BTreeMap<String, crate::rules::ResourceDef>, resource: &str) -> Option<nexus::Tick> {
+    defs.get(resource).and_then(|d| d.expiry_ticks)
+}
+
+/// Phase 3 (spec 17, "Resolve due scheduled actions and expirations"): every quantity whose credit has reached its
+/// expiry tick, and is not held by a reservation, is removed from its account, and each removal commits
+/// `resource.expired` with the quantity and the balance it leaves (EDICT 12.1). Accounts and resource types in
+/// canonical order.
+pub fn expire_resources(s: &mut State) -> Vec<Pending> {
+    let tick = s.tick;
+    let mut out = Vec::new();
+    for a in s.accounts.values_mut() {
+        let types: Vec<String> = a.expiring.keys().cloned().collect();
+        for r in types {
+            let quantity = a.expire_due(&r, tick);
+            if quantity > 0 {
+                touch(a, tick);
+                out.push(pending("resource.expired", &[&a.id], ledger_payload(&a.id, &r, quantity, a.balance(&r))));
+            }
+        }
+    }
+    out
+}
+
 fn touch(a: &mut Account, tick: i64) {
     a.updated_tick = tick;
     a.revision += 1;
@@ -227,14 +305,43 @@ pub fn apply(s: &mut State, resources: &BTreeSet<String>, op: &Op) -> Result<Vec
     apply_with_defs(s, resources, &BTreeMap::new(), op)
 }
 
-/// Applies one operation with optional rich resource definitions (capacity, debt rules; spec 12.1).
+/// Applies one operation with optional rich resource definitions (capacity, debt rules; spec 12.1). The change
+/// is recorded as made by a command; [`apply_from`] says who else makes it.
 pub fn apply_with_defs(
     s: &mut State,
     resources: &BTreeSet<String>,
     defs: &BTreeMap<String, crate::rules::ResourceDef>,
     op: &Op,
 ) -> Result<Vec<Pending>> {
+    apply_from(s, resources, defs, op, crate::domain::REASON_COMMAND)
+}
+
+/// Applies one operation of a world with `content` on behalf of `reason`: what [`apply_from`] does, and the
+/// commands of Addendum 01's general-purpose state, which read the content's collection and procedure definitions.
+pub fn apply_in(s: &mut State, content: &crate::rules::Content, op: &Op, reason: &str) -> Result<Vec<Pending>> {
+    match op {
+        Op::General { command, params } => crate::general::apply(s, content, command, params),
+        other => apply_from(s, &content.resources, &content.resource_defs, other, reason),
+    }
+}
+
+/// Applies one operation on behalf of `reason`, the change's cause as its events record it (spec 11.2 step 6,
+/// 12.2): a command, an actor's intent, a rule or a module ([`crate::domain::REASON_COMMAND`] and its siblings).
+/// Each operation validates fully before mutating, so a failure leaves the state untouched.
+pub fn apply_from(
+    s: &mut State,
+    resources: &BTreeSet<String>,
+    defs: &BTreeMap<String, crate::rules::ResourceDef>,
+    op: &Op,
+    reason: &str,
+) -> Result<Vec<Pending>> {
     let tick = s.tick;
+    match op {
+        Op::SetAttr { entity, .. } => crate::domain::refuse_if_held(s, "core:set_attr", [entity.as_str()])?,
+        Op::ArchiveEntity { entity, .. } => crate::domain::refuse_if_held(s, "core:archive_entity", [entity.as_str()])?,
+        Op::Relate { from, to, .. } => crate::domain::refuse_if_held(s, "core:relate", [from.as_str(), to.as_str()])?,
+        _ => {}
+    }
     match op {
         Op::CreateEntity { id, etype, attrs } => {
             let id = fresh_id(s, "entity", id, |s, i| s.entities.contains_key(i))?;
@@ -294,10 +401,10 @@ pub fn apply_with_defs(
                 for (aid, r, q) in moves {
                     let to = s.accounts.get_mut(&dest).unwrap();
                     let nb = to.balance(&r).checked_add(q).ok_or_else(|| precondition("balance overflow".into()))?;
-                    to.balances.insert(r.clone(), nb);
+                    to.set_balance(&r, nb, tick, expiry(defs, &r));
                     touch(to, tick);
                     let from = s.accounts.get_mut(&aid).unwrap();
-                    from.balances.insert(r.clone(), 0);
+                    from.set_balance(&r, 0, tick, expiry(defs, &r));
                     touch(from, tick);
                     events.push(pending(
                         "resource.transferred",
@@ -344,6 +451,7 @@ pub fn apply_with_defs(
                     balances: BTreeMap::new(),
                     reserved: BTreeMap::new(),
                     active: true,
+                    expiring: BTreeMap::new(),
                     created_tick: tick,
                     updated_tick: tick,
                     revision: 1,
@@ -363,7 +471,7 @@ pub fn apply_with_defs(
                 }
             }
             let a = s.accounts.get_mut(account).unwrap();
-            a.balances.insert(resource.clone(), nb);
+            a.set_balance(resource, nb, tick, expiry(defs, resource));
             touch(a, tick);
             Ok(vec![pending("resource.produced", &[account], ledger_payload(account, resource, *quantity, nb))])
         }
@@ -376,46 +484,26 @@ pub fn apply_with_defs(
             }
             let nb = a.balance(resource).checked_sub(*quantity).ok_or_else(|| precondition("balance underflow".into()))?;
             let a = s.accounts.get_mut(account).unwrap();
-            a.balances.insert(resource.clone(), nb);
+            a.set_balance(resource, nb, tick, expiry(defs, resource));
             touch(a, tick);
             Ok(vec![pending("resource.consumed", &[account], ledger_payload(account, resource, *quantity, nb))])
         }
         Op::Transfer { from, to, resource, quantity } => {
-            known_resource(resources, resource)?;
-            if from == to {
-                return Err(precondition("transfer endpoints must differ".into()));
-            }
-            let f = active_account(s, from)?;
-            let t = active_account(s, to)?;
-            let allow_debt = defs.get(resource).map_or(false, |d| d.allow_debt);
-            if !allow_debt && f.available(resource) < *quantity {
-                return Err(insufficient(from, resource, *quantity, f.available(resource)));
-            }
-            let tb = t.balance(resource).checked_add(*quantity).ok_or_else(|| precondition("balance overflow".into()))?;
-            if let Some(cap) = defs.get(resource).and_then(|d| d.max_per_account) {
-                if tb > cap {
-                    return Err(precondition(format!("{to} would exceed capacity {cap} for {resource}")));
+            Ok(vec![apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, tick)?])
+        }
+        Op::TransferLegs(legs) => {
+            let backup = s.accounts.clone();
+            let mut out = Vec::with_capacity(legs.len());
+            for (from, to, resource, quantity) in legs {
+                match apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, tick) {
+                    Ok(ev) => out.push(ev),
+                    Err(e) => {
+                        s.accounts = backup;
+                        return Err(e);
+                    }
                 }
             }
-            let fb = f.balance(resource).checked_sub(*quantity).ok_or_else(|| precondition("balance underflow".into()))?;
-            let fa = s.accounts.get_mut(from).unwrap();
-            fa.balances.insert(resource.clone(), fb);
-            touch(fa, tick);
-            let ta = s.accounts.get_mut(to).unwrap();
-            ta.balances.insert(resource.clone(), tb);
-            touch(ta, tick);
-            Ok(vec![pending(
-                "resource.transferred",
-                &[from, to],
-                Value::map([
-                    ("from", from.as_str().into()),
-                    ("to", to.as_str().into()),
-                    ("resource", resource.as_str().into()),
-                    ("quantity", (*quantity).into()),
-                    ("from_balance", fb.into()),
-                    ("to_balance", tb.into()),
-                ]),
-            )])
+            Ok(out)
         }
         Op::Reserve { account, resource, quantity } => {
             known_resource(resources, resource)?;
@@ -463,7 +551,8 @@ pub fn apply_with_defs(
                 Value::map([("id", id.as_str().into()), ("kind", r.kind.as_str().into()), ("reason", "unrelate".into())]),
             )])
         }
-        Op::Domain { command, params } => crate::domain::apply(s, resources, command, params),
+        Op::Domain { command, params } => crate::domain::apply(s, resources, defs, command, params, reason),
+        Op::General { command, .. } => Err(NexusError::new(ErrorCode::Internal, format!("{command} reads the content's definitions: apply it with ops::apply_in"))),
         Op::Emit { event_type, payload, subjects, visibility } => Ok(vec![Pending {
             event_type: event_type.clone(),
             subjects: subjects.clone(),
@@ -471,6 +560,53 @@ pub fn apply_with_defs(
             visibility: visibility.clone(),
         }]),
     }
+}
+
+fn apply_transfer_leg(
+    s: &mut State,
+    resources: &BTreeSet<String>,
+    defs: &BTreeMap<String, crate::rules::ResourceDef>,
+    from: &str,
+    to: &str,
+    resource: &str,
+    quantity: i64,
+    tick: nexus::Tick,
+) -> Result<Pending> {
+    known_resource(resources, resource)?;
+    if from == to {
+        return Err(precondition("transfer endpoints must differ".into()));
+    }
+    let f = active_account(s, from)?;
+    let t = active_account(s, to)?;
+    let allow_debt = defs.get(resource).map_or(false, |d| d.allow_debt);
+    if !allow_debt && f.available(resource) < quantity {
+        return Err(insufficient(from, resource, quantity, f.available(resource)));
+    }
+    let tb = t.balance(resource).checked_add(quantity).ok_or_else(|| precondition("balance overflow".into()))?;
+    if let Some(cap) = defs.get(resource).and_then(|d| d.max_per_account) {
+        if tb > cap {
+            return Err(precondition(format!("{to} would exceed capacity {cap} for {resource}")));
+        }
+    }
+    let fb = f.balance(resource).checked_sub(quantity).ok_or_else(|| precondition("balance underflow".into()))?;
+    let fa = s.accounts.get_mut(from).unwrap();
+    fa.set_balance(resource, fb, tick, expiry(defs, resource));
+    touch(fa, tick);
+    let ta = s.accounts.get_mut(to).unwrap();
+    ta.set_balance(resource, tb, tick, expiry(defs, resource));
+    touch(ta, tick);
+    Ok(pending(
+        "resource.transferred",
+        &[from, to],
+        Value::map([
+            ("from", from.into()),
+            ("to", to.into()),
+            ("resource", resource.into()),
+            ("quantity", quantity.into()),
+            ("from_balance", fb.into()),
+            ("to_balance", tb.into()),
+        ]),
+    ))
 }
 
 fn ledger_payload(account: &str, resource: &str, quantity: i64, balance: i64) -> Value {
