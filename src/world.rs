@@ -87,6 +87,19 @@ pub struct AutonomousIntent {
     pub due_tick: Tick,
 }
 
+/// The phase of a content action's life its operations are built for (spec 14.2, 15.4): at the start of a
+/// scheduled action only its reservations are taken; at the completion of one its command, effects and costs
+/// apply and nothing is reserved; an immediate action does all of it in one transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionPhase {
+    Start,
+    Complete,
+    Immediate,
+}
+
+/// Cancels a running scheduled action (spec 14.2 cancellation effects, 15.4).
+pub const CANCEL_SCHEDULED_ACTION: &str = "core:cancel_scheduled_action";
+
 /// The holder of an actor's decision scope when nobody else is registered: EDICT's reference module (spec 14.3).
 pub const REFERENCE_DECISION_MODULE: &str = "edict:reference";
 
@@ -1180,6 +1193,11 @@ impl World {
         self.decision_leases.validate_scoped(scope, operation, provider_id, epoch)
     }
 
+    /// Detaches the decision hook, so the reference decision module decides alone.
+    pub fn clear_decision_hook(&mut self) {
+        self.decision_hook = None;
+    }
+
     pub fn set_decision_hook(&mut self, hook: Box<dyn DecisionHook>) {
         self.decision_hook = Some(hook);
     }
@@ -1899,6 +1917,15 @@ impl World {
         if self.decision_hook.is_some() || !self.state.deferred.is_empty() || self.modules.ordered.iter().any(|l| l.module.needs_every_tick()) {
             return true;
         }
+        // An action with target selection is a candidate per matching record, read off the state at the decision
+        // phase alone: the reference path is the only one that can tell which ticks would choose one.
+        if self.content.actions.iter().any(|a| a.targets.is_some()) {
+            return true;
+        }
+        // A deferred intent (spec 15.3) is resolved again at the next tick.
+        if self.state.recs("deferred_intents").next().is_some() {
+            return true;
+        }
         let st = &self.state;
         let int_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_int);
         let decaying = st.recs("relationship_dimensions").any(|(_, r)| {
@@ -1984,6 +2011,9 @@ impl World {
                 if self.reference_stands_down_for(ind, &act.id) {
                     continue;
                 }
+                if act.targets.is_some() {
+                    return false;
+                }
                 if !act.required_capabilities.iter().all(|rc| caps.contains(rc)) || act.score() < self.cfg.min_decision_score {
                     continue;
                 }
@@ -2026,6 +2056,14 @@ impl World {
         for (_, r) in self.state.recs("reservations") {
             if let Some(t) = r.get("expiry_tick").and_then(Value::as_int) {
                 consider(t);
+            }
+        }
+        // A running scheduled action completes at its due tick (spec 15.4).
+        for (_, r) in self.state.recs("scheduled_actions") {
+            if r.get("status").and_then(Value::as_str) == Some("running") {
+                if let Some(t) = r.get("due_tick").and_then(Value::as_int) {
+                    consider(t);
+                }
             }
         }
         if let Some(interval) = self.cfg.invariant_check_interval.filter(|i| *i > 0) {
@@ -2121,6 +2159,8 @@ impl World {
 
         // Phase 3: due scheduled actions and expirations.
         self.current_phase = Phase::Scheduled as u8;
+        // Spec 15.4: the scheduled actions that are due complete (or fail), and the interrupted ones end.
+        executed += self.resolve_scheduled_actions()?;
         let mut exp = domain::expire_contract_reservations(&mut self.state, &self.content.resources)?;
         exp.extend(domain::expire(&mut self.state, &self.content.resources));
         // Addendum 01 E7.2: a window whose deadline has come expires, and its open operations with it.
@@ -2181,7 +2221,13 @@ impl World {
             }
         }
         let mut auto_intents = self.collect_declarative_intents(tick);
-        // A replay resolves the outputs recorded for this tick and asks no decider (Addendum 01 E12.3: "Replay shall
+        // Spec 15.3: the intents an earlier tick deferred, because an earlier rival had removed their conditions
+        // and their action defers them, are resolved again now, before this tick's own intents.
+        let deferred_intents: Vec<AutonomousIntent> = self.state.recs("deferred_intents").map(|(_, v)| autonomous_from_value(v)).collect::<Result<_>>()?;
+        if !deferred_intents.is_empty() {
+            self.state.collection_mut("deferred_intents").clear();
+        }
+        auto_intents.splice(0..0, deferred_intents);        // A replay resolves the outputs recorded for this tick and asks no decider (Addendum 01 E12.3: "Replay shall
         // not contact a live external decider or executor."); a live hook's outputs are recorded as an accepted
         // input of the tick (`DECISION_OUTPUTS`), so the frontiers after it can be reconstructed.
         if let Some(recorded) = self.recorded_decisions.remove(&tick) {
@@ -2233,15 +2279,25 @@ impl World {
             } else if let Some(act) = self.content.actions.iter().find(|a| a.id == ai.action_id).cloned() {
                 // Spec 14.2-14.3: an intent may name a content action definition. Its eligibility and precondition
                 // are checked against authoritative state now, after every earlier intent this tick, so an intent
-                // whose conditions an earlier one removed is rejected.
-                self.with_streams_restored_on_failure(|w| {
-                    w.content_action_ops(&act, &ai).and_then(|ops| w.transact(&ops, causes.as_deref().unwrap(), Some(ai.intent_id.clone()), Some(ai.actor_id.clone()), domain::REASON_INTENT))
-                })
+                // whose conditions an earlier one removed is rejected; by its execution mode it executes now,
+                // starts as a scheduled action or becomes a task for the host (spec 15.4).
+                self.start_content_action(&act, &ai, causes.as_deref().unwrap(), &ai.intent_id.clone(), domain::REASON_INTENT)
+            } else if ai.action_id == CANCEL_SCHEDULED_ACTION {
+                let id = ai.parameters.get("id").and_then(Value::as_str).ok_or_else(|| bad("id names the scheduled action"))?.to_string();
+                self.cancel_scheduled_action(&id)
             } else {
                 Op::parse(&ai.action_id, &ai.parameters)
                     .and_then(|op| self.transact(&[op], causes.as_deref().unwrap(), Some(ai.intent_id.clone()), Some(ai.actor_id.clone()), domain::REASON_INTENT))
             };
-            if !matches!(&outcome, Err(e) if e.code == ErrorCode::Internal || e.code == ErrorCode::DuplicateConflict) {
+            // Spec 15.3: a later intent whose conditions an earlier one removed this tick is deferred to the next
+            // tick when its action says so; it is still queued and leaves no receipt until it resolves.
+            let deferred_now = matches!(&outcome, Err(e) if e.code == ErrorCode::PreconditionFailed)
+                && self.content.actions.iter().any(|a| a.id == ai.action_id && a.on_rival == crate::rules::RivalPolicy::Defer)
+                && self.state.rec("individuals", &ai.actor_id).and_then(|r| r.get("status")).and_then(Value::as_str) == Some("active");
+            if deferred_now {
+                self.state.collection_mut("deferred_intents").insert(ai.intent_id.clone(), std::sync::Arc::new(autonomous_to_value(&ai)));
+            }
+            if !deferred_now && !matches!(&outcome, Err(e) if e.code == ErrorCode::Internal || e.code == ErrorCode::DuplicateConflict) {
                 let mut receipt = Receipt::new(&ai.intent_id, Status::Completed);
                 match &outcome {
                     Ok(events) => receipt.event_refs = events.iter().map(|e| e.event_id.clone()).collect(),
@@ -2388,12 +2444,23 @@ impl World {
                 };
                 let mut act = act;
                 act.required_capabilities.clear();
-                auth_check.and_then(|_| {
-                    self.with_streams_restored_on_failure(|w| {
-                        w.content_action_ops(&act, &ai).and_then(|ops| w.transact(&ops, &causes, Some(intent.operation_id.clone()), Some(ai.actor_id.clone()), domain::REASON_COMMAND))
-                    })
-                })
+                // A host command that names a content action starts it by its execution mode too (spec 14.2).
+                auth_check.and_then(|_| self.start_content_action(&act, &ai, &causes, &intent.operation_id.clone(), domain::REASON_COMMAND))
             }
+            None if intent.action_type == CANCEL_SCHEDULED_ACTION => auth_check.and_then(|_| {
+                let id = intent.parameters.get("id").and_then(Value::as_str).ok_or_else(|| bad("id names the scheduled action"))?.to_string();
+                self.cancel_scheduled_action(&id)
+            }),
+            None if intent.action_type == "core:resolve_external_task" => auth_check.and_then(|_| {
+                // Spec 14.2 external mode and 19.1 step 6: a task that stands for a content action applies the
+                // outcome's effects as it completes, in the same transaction as the resolution.
+                let task = intent.parameters.get("task").and_then(Value::as_str).and_then(|id| self.state.rec("external_tasks", id)).cloned().unwrap_or(Value::Null);
+                let result = intent.parameters.get("result").cloned().unwrap_or(Value::Null);
+                let outcome_ops = self.external_action_outcome_ops(&task, &result)?;
+                let mut ops = vec![Op::parse(&intent.action_type, &intent.parameters)?];
+                ops.extend(outcome_ops);
+                self.transact(&ops, &causes, Some(intent.operation_id.clone()), intent.actor_ref.clone(), domain::REASON_COMMAND)
+            }),
             None => auth_check
                 .and_then(|_| self.refuse_if_restricted(&intent.action_type, intent.actor_ref.as_deref()))
                 .and_then(|_| Op::parse(&intent.action_type, &command_params))
@@ -2401,6 +2468,10 @@ impl World {
             })
         };
         let mut receipt = Receipt::new(&intent.operation_id, Status::Completed);
+        // What the transaction recorded for the operation (the outcome an action resolved to) stays on its receipt.
+        if let Some(st) = self.state.receipts.get(&intent.operation_id) {
+            receipt.details = st.receipt.details.clone();
+        }
         let events = match outcome {
             Ok(events) => {
                 if let Ok(Some(req)) = reservation_to_hold {
@@ -2896,15 +2967,28 @@ impl World {
     }
 
     /// The operations a content action performs for an intent, once the actor is eligible and the precondition
-    /// holds: its command, then its effects, all evaluated from the same state and committed together. The intent's parameters and `actor_id` are the event fields the precondition and parameter
-    /// expressions read. A `core:emit` action with no `event_type` emits one named after the action, and with no
-    /// `payload` carries the intent's parameters and actor, so content rules can react to it.
+    /// holds (spec 14.2, 15.2 steps 2-8): its command, then its effects, all evaluated from the same state and
+    /// committed together. Immediate execution: reservations are checked and released, costs consumed.
     fn content_action_ops(&mut self, act: &crate::ActionDef, ai: &AutonomousIntent) -> Result<Vec<Op>> {
+        Ok(self.content_action_ops_phase(act, ai, ActionPhase::Immediate)?.0)
+    }
+
+    fn content_action_ops_phase(&mut self, act: &crate::ActionDef, ai: &AutonomousIntent, phase: ActionPhase) -> Result<(Vec<Op>, String)> {
         let instance_id = self.instance_id();
-        Self::content_action_ops_in(&mut self.state, &instance_id, act, ai)
+        Self::content_action_ops_phase_in(&mut self.state, &instance_id, act, ai, phase)
     }
 
     fn content_action_ops_in(state: &mut State, instance_id: &str, act: &crate::ActionDef, ai: &AutonomousIntent) -> Result<Vec<Op>> {
+        Self::content_action_ops_phase_in(state, instance_id, act, ai, ActionPhase::Immediate).map(|(ops, _)| ops)
+    }
+
+    /// The operations of an action for an intent at a phase of its life, and the name of the outcome chosen:
+    /// the actor's capabilities (spec 14.2 "Actor eligibility and required capabilities"), its authority where the
+    /// action requires it ("permission requirements"), the parameters' types ("Parameter types"), the precondition
+    /// and the restrictions, then the command, the outcome's effects ("outcome alternatives", 15.2 step 5), the
+    /// reservations (15.4: "reserve its required resources at start"; checked and released at an immediate
+    /// execution) and the costs (consumed at an immediate execution or at the completion of a scheduled one).
+    fn content_action_ops_phase_in(state: &mut State, instance_id: &str, act: &crate::ActionDef, ai: &AutonomousIntent, phase: ActionPhase) -> Result<(Vec<Op>, String)> {
         let caps: Vec<String> = state
             .rec("individuals", &ai.actor_id)
             .and_then(|r| r.get("capabilities"))
@@ -2913,6 +2997,17 @@ impl World {
             .unwrap_or_default();
         if let Some(missing) = act.required_capabilities.iter().find(|c| !caps.contains(c)) {
             return Err(NexusError::new(ErrorCode::MissingCapability, format!("{} lacks {missing} for {}", ai.actor_id, act.id)));
+        }
+        for (name, kind) in &act.parameter_types {
+            match ai.parameters.get(name) {
+                Some(v) if kind.holds(v) => {}
+                Some(_) => return Err(bad(&format!("parameter {name} of {} is not of its declared type", act.id))),
+                None if act.parameters.contains_key(name) => {}
+                None => return Err(bad(&format!("parameter {name} of {} is required", act.id))),
+            }
+        }
+        if act.requires_authority && !domain::authorised_in(state, &ai.actor_id, &act.id, act.authority_scope.as_deref()) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} lacks authority for {}", ai.actor_id, act.id)));
         }
         domain::refuse_params_if_held(state, &act.id, &ai.parameters)?;
         domain::require_offer_slot(state, &act.id, &ai.actor_id)?;
@@ -2923,7 +3018,7 @@ impl World {
         let mut fields = ai.parameters.as_map().cloned().unwrap_or_default();
         fields.insert("actor_id".into(), ai.actor_id.as_str().into());
         // The fields the action's expressions read are those the decision procedure read when it chose the action
-        // (`collect_declarative_intents`: `actor_id` and `tick`), with the intent's parameters.
+        // (collect_declarative_intents: actor_id and tick), with the intent's parameters.
         let mut read = fields.clone();
         read.entry("tick".into()).or_insert_with(|| state.tick.into());
         let ctx = Event {
@@ -2946,7 +3041,7 @@ impl World {
                 _ => {
                     // The refusal says the same whether the precondition is false or unknown, so a receipt never
                     // tells a scoped decision provider whether a concealed condition exists (ED-A019).
-                    return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the precondition of {} does not hold", act.id)))
+                    return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the precondition of {} does not hold", act.id)));
                 }
             }
         }
@@ -2959,13 +3054,436 @@ impl World {
             params.entry("event_type".into()).or_insert_with(|| act.id.as_str().into());
             params.entry("payload".into()).or_insert_with(|| Value::Map(fields));
         }
+        // At the start of a scheduled action only its reservations are taken (spec 15.4); the command, the
+        // effects and the costs wait for its completion.
+        if phase == ActionPhase::Start {
+            let mut ops = Vec::new();
+            for held in &act.reservations {
+                let account = match held.account.eval(state, Some(&ctx))? {
+                    Value::Str(a) => a,
+                    _ => return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the account of a reservation of {} is not an entity id", act.id))),
+                };
+                let quantity = match held.quantity.eval(state, Some(&ctx))? {
+                    Value::Int(q) if q > 0 => q,
+                    _ => return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the quantity of a reservation of {} is not a positive integer", act.id))),
+                };
+                ops.push(Op::Reserve { account, resource: held.resource.clone(), quantity });
+            }
+            return Ok((ops, "default".to_string()));
+        }
         let mut ops = vec![Op::parse(&act.command, &Value::Map(params))?];
-        for e in &act.effects {
+        // Spec 15.2 step 5: the outcome with the action's configured rule. The first alternative whose condition
+        // holds names the outcome and supplies its effects; otherwise the action's own effects, "default".
+        let mut outcome = "default".to_string();
+        let chosen = act.outcomes.iter().find(|o| o.when.as_ref().map_or(true, |when| matches!(when.eval(state, Some(&ctx)), Ok(Value::Bool(true)))));
+        let effects = match chosen {
+            Some(o) => {
+                outcome = o.name.clone();
+                &o.effects
+            }
+            None => &act.effects,
+        };
+        for e in effects {
             ops.push(e.instantiate(state, &ctx)?);
         }
+        let quantity = |cost: &crate::rules::CostSpec, state: &mut State| -> Result<(String, String, i64)> {
+            let account = match cost.account.eval(state, Some(&ctx))? {
+                Value::Str(a) => a,
+                _ => return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the account of a cost of {} is not an entity id", act.id))),
+            };
+            let quantity = match cost.quantity.eval(state, Some(&ctx))? {
+                Value::Int(q) if q > 0 => q,
+                _ => return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the quantity of a cost of {} is not a positive integer", act.id))),
+            };
+            Ok((account, cost.resource.clone(), quantity))
+        };
+        if phase != ActionPhase::Start {
+            for cost in &act.costs {
+                let (account, resource, quantity) = quantity(cost, state)?;
+                ops.push(Op::Consume { account, resource, quantity });
+            }
+        }
+        if phase != ActionPhase::Complete {
+            for held in &act.reservations {
+                let (account, resource, quantity) = quantity(held, state)?;
+                ops.push(Op::Reserve { account: account.clone(), resource: resource.clone(), quantity });
+                if phase == ActionPhase::Immediate {
+                    ops.push(Op::Release { account, resource, quantity });
+                }
+            }
+        }
+        Ok((ops, outcome))
+    }
+    /// Spec 14.2 execution modes and 15.4: an intent that names a content action starts it. An immediate action
+    /// executes now (command, outcome effects, costs; reservations checked and released). A scheduled action
+    /// reserves its required resources now and stores its record (due tick, participants, remaining work,
+    /// interruption policy, reservation ids) for its completion at phase 3 of its due tick. An external action is
+    /// a task the host carries out, holding its reservations; the result names the outcome whose effects apply.
+    fn start_content_action(&mut self, act: &crate::ActionDef, ai: &AutonomousIntent, causes: &[String], intent_id: &str, reason: &str) -> Result<Vec<Event>> {
+        self.with_streams_restored_on_failure(|w| match act.execution_mode {
+            crate::rules::ExecutionMode::Immediate => {
+                let (ops, outcome) = w.content_action_ops_phase(act, ai, ActionPhase::Immediate)?;
+                let events = w.transact(&ops, causes, Some(intent_id.to_string()), Some(ai.actor_id.clone()), reason)?;
+                if let Some(st) = w.state.receipts.get_mut(intent_id) {
+                    st.receipt.details = Value::map([("outcome", outcome.as_str().into())]);
+                }
+                Ok(events)
+            }
+            crate::rules::ExecutionMode::Scheduled => {
+                let (ops, _) = w.content_action_ops_phase(act, ai, ActionPhase::Start)?;
+                let held: Vec<Value> = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        Op::Reserve { account, resource, quantity } => Some(Value::map([("account", account.as_str().into()), ("resource", resource.as_str().into()), ("quantity", (*quantity).into())])),
+                        _ => None,
+                    })
+                    .collect();
+                let id = w.state.alloc_id("scheduled");
+                let duration = act.duration_ticks.unwrap_or(1);
+                let pending = ops::Pending {
+                    event_type: "action.scheduled".into(),
+                    subjects: vec![id.clone(), ai.actor_id.clone()],
+                    payload: Value::map([("id", id.as_str().into()), ("action_id", act.id.as_str().into()), ("due_tick", (w.state.tick + duration).into())]),
+                    visibility: "public".into(),
+                };
+                let due = w.state.tick + duration;
+                let start_tick = w.state.tick;
+                w.transact_extra(ops, vec![pending], |state| {
+                    state.collection_mut("scheduled_actions").insert(id.clone(), std::sync::Arc::new(Value::map([
+                        ("id", id.as_str().into()),
+                        ("type", "scheduled_action".into()),
+                        ("action_id", act.id.as_str().into()),
+                        ("participants", Value::List(vec![ai.actor_id.as_str().into()])),
+                        ("parameters", ai.parameters.clone()),
+                        ("intent_id", intent_id.into()),
+                        ("start_tick", start_tick.into()),
+                        ("due_tick", due.into()),
+                        ("remaining_work", duration.into()),
+                        ("interruption_policy", match act.interruption_policy {
+                            crate::rules::InterruptionPolicy::Cancel => "cancel",
+                            crate::rules::InterruptionPolicy::Complete => "complete",
+                        }
+                        .into()),
+                        ("reservations", Value::List(held.clone())),
+                        ("cause_event_ids", Value::List(causes.iter().map(|c| c.as_str().into()).collect())),
+                        ("status", "running".into()),
+                        ("outcome", Value::Null),
+                    ])));
+                }, causes, Some(intent_id.to_string()), Some(ai.actor_id.clone()), reason)
+            }
+            crate::rules::ExecutionMode::External => {
+                let (ops, _) = w.content_action_ops_phase(act, ai, ActionPhase::Start)?;
+                let held: Vec<Value> = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        Op::Reserve { account, resource, quantity } => Some(Value::map([("account", account.as_str().into()), ("resource", resource.as_str().into()), ("quantity", (*quantity).into())])),
+                        _ => None,
+                    })
+                    .collect();
+                let params = Value::map([
+                    ("kind", act.id.as_str().into()),
+                    ("subject", ai.actor_id.as_str().into()),
+                    ("request", Value::map([("parameters", ai.parameters.clone()), ("intent_id", intent_id.into())])),
+                    ("action_id", act.id.as_str().into()),
+                    ("participants", Value::List(vec![ai.actor_id.as_str().into()])),
+                    ("reservations", Value::List(held)),
+                ]);
+                w.transact(&[Op::Domain { command: "core:create_external_task".into(), params }], causes, Some(intent_id.to_string()), Some(ai.actor_id.clone()), reason)
+            }
+        })
+    }
+
+    /// Self::transact with a change made to the state inside the transaction (within), after the operations
+    /// applied, and with further events committed with it (extra).
+    #[allow(clippy::too_many_arguments)]
+    fn transact_extra(&mut self, ops: Vec<Op>, extra: Vec<ops::Pending>, within: impl FnOnce(&mut State), causes: &[String], corr: Option<String>, actor: Option<String>, reason: &str) -> Result<Vec<Event>> {
+        let backup = self.state.clone();
+        let mut pend = Vec::new();
+        for op in &ops {
+            match ops::apply_in(&mut self.state, &self.content, op, reason) {
+                Ok(p) => pend.extend(p),
+                Err(e) => {
+                    self.state = backup;
+                    return Err(e);
+                }
+            }
+        }
+        within(&mut self.state);
+        pend.extend(extra);
+        if let Err(e) = self.check_content_invariants() {
+            self.state = backup;
+            return Err(e);
+        }
+        if let Err(m) = self.ledger_check(&pend) {
+            self.state = backup;
+            return Err(NexusError::new(ErrorCode::InvalidTransition, m));
+        }
+        self.state.revision += 1;
+        self.commit(pend, causes, corr, actor)
+    }
+
+    /// The intent a scheduled action's record stands for: its actor, parameters and the intent that started it.
+    fn scheduled_intent(record: &Value, phase: &str) -> AutonomousIntent {
+        AutonomousIntent {
+            intent_id: format!("{}:{phase}", record.get("intent_id").and_then(Value::as_str).unwrap_or("")),
+            actor_id: record.get("participants").and_then(Value::as_list).and_then(|l| l.first()).and_then(Value::as_str).unwrap_or("").to_string(),
+            action_id: record.get("action_id").and_then(Value::as_str).unwrap_or("").to_string(),
+            parameters: record.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+            priority: 0,
+            due_tick: record.get("due_tick").and_then(Value::as_int).unwrap_or(0),
+        }
+    }
+
+    /// The effects of an action evaluated for an intent without its validation: its failure, interruption or
+    /// cancellation effects (spec 14.2), from the state as it stands.
+    fn lifecycle_effects(&self, act: &crate::ActionDef, ai: &AutonomousIntent, effects: &[crate::rules::Effect]) -> Result<Vec<Op>> {
+        let instance_id = self.instance_id();
+        let mut fields = ai.parameters.as_map().cloned().unwrap_or_default();
+        fields.insert("actor_id".into(), ai.actor_id.as_str().into());
+        fields.entry("tick".into()).or_insert_with(|| self.state.tick.into());
+        let ctx = Event {
+            event_id: format!("intent:{}", ai.intent_id),
+            source: instance_id,
+            sequence: 0,
+            tick: self.state.tick,
+            event_type: act.id.clone(),
+            actor_id: Some(ai.actor_id.clone()),
+            subject_ids: vec![ai.actor_id.clone()],
+            payload: Value::Map(fields),
+            cause_event_ids: vec![],
+            correlation_id: Some(ai.intent_id.clone()),
+            visibility: "public".into(),
+            schema_version: 1,
+        };
+        let mut state = self.state.clone();
+        effects.iter().map(|e| e.instantiate(&mut state, &ctx)).collect()
+    }
+
+    /// The operations that release what a scheduled action held.
+    fn release_of(record: &Value) -> Vec<Op> {
+        record
+            .get("reservations")
+            .and_then(Value::as_list)
+            .map(|l| {
+                l.iter()
+                    .filter_map(|held| match (held.get("account"), held.get("resource")) {
+                        (Some(Value::Str(a)), Some(Value::Str(r))) => Some(Op::Release { account: a.clone(), resource: r.clone(), quantity: held.get("quantity").and_then(Value::as_int).unwrap_or(0) }),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Ends a scheduled action (spec 15.4): its end's effects, the release of what it held, its record updated
+    /// and the event that says which end, in one transaction.
+    fn end_scheduled_action(&mut self, act: &crate::ActionDef, record: &Value, end: &str, code: Option<ErrorCode>, effects: &[crate::rules::Effect], outcome: Option<&str>) -> Result<Vec<Event>> {
+        let id = record.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let ai = Self::scheduled_intent(record, end);
+        let mut ops = self.lifecycle_effects(act, &ai, effects)?;
+        ops.extend(Self::release_of(record));
+        let causes: Vec<String> = record.get("cause_event_ids").and_then(Value::as_list).map(|l| l.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let pending = ops::Pending {
+            event_type: format!("action.{end}").into(),
+            subjects: vec![id.clone(), ai.actor_id.clone()],
+            payload: Value::map([("id", id.as_str().into()), ("action_id", act.id.as_str().into()), ("outcome", outcome.map_or(Value::Null, |o| o.into())), ("code", code.map_or(Value::Null, |c| c.as_str().into()))]),
+            visibility: "public".into(),
+        };
+        // Spec 8.2 step 2: scheduled work is cancelled or suspended by its definition; an interruption by policy
+        // cancel ends the record as cancelled and says so with the interrupted event.
+        let status = if end == "interrupted" { "cancelled".to_string() } else { end.to_string() };
+        let outcome = outcome.map(str::to_string);
+        let code_text = code.map(|c| c.as_str().to_string());
+        let corr = record.get("intent_id").and_then(Value::as_str).map(str::to_string);
+        self.transact_extra(ops, vec![pending], |state| {
+            let mut fields = vec![("status", status.as_str().into()), ("remaining_work", 0.into()), ("end_tick", state.tick.into())];
+            if let Some(o) = &outcome {
+                fields.push(("outcome", o.as_str().into()));
+            }
+            if let Some(c) = &code_text {
+                fields.push(("code", c.as_str().into()));
+            }
+            state.update("scheduled_actions", &id, fields);
+        }, &causes, corr, Some(ai.actor_id.clone()), domain::REASON_INTENT)
+    }
+
+    /// Phase 3 (spec 15.4 "At completion, validate the action again. Apply completion effects or the defined
+    /// interruption effects. Release unused reservations."; spec 8.2 step 2): each running scheduled action whose
+    /// participant is no longer active is interrupted by its policy, and each one that is due completes, or fails
+    /// with its failure effects when the validation does not hold any more.
+    fn resolve_scheduled_actions(&mut self) -> Result<usize> {
+        let running: Vec<Value> = self.state.recs("scheduled_actions").filter(|(_, r)| r.get("status").and_then(Value::as_str) == Some("running")).map(|(_, r)| r.clone()).collect();
+        let mut count = 0;
+        for record in running {
+            let Some(act) = self.content.actions.iter().find(|a| Some(a.id.as_str()) == record.get("action_id").and_then(Value::as_str)).cloned() else { continue };
+            let ai = Self::scheduled_intent(&record, "complete");
+            let interrupted = record
+                .get("participants")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|p| p.as_str()).any(|p| self.state.rec("individuals", p).and_then(|r| r.get("status")).and_then(Value::as_str) != Some("active")))
+                .unwrap_or(false);
+            let policy = record.get("interruption_policy").and_then(Value::as_str).unwrap_or("cancel").to_string();
+            if interrupted && policy == "cancel" {
+                self.end_scheduled_action(&act, &record, "interrupted", None, &act.interruption_effects, None)?;
+                count += 1;
+                continue;
+            }
+            let due = record.get("due_tick").and_then(Value::as_int).map_or(false, |d| d <= self.state.tick);
+            if !due && !interrupted {
+                continue;
+            }
+            match self.content_action_ops_phase(&act, &ai, ActionPhase::Complete) {
+                Ok((mut ops, outcome)) => {
+                    ops.extend(Self::release_of(&record));
+                    let causes: Vec<String> = record.get("cause_event_ids").and_then(Value::as_list).map(|l| l.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                    let id = record.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let pending = ops::Pending {
+                        event_type: if interrupted { "action.interrupted".into() } else { "action.completed".into() },
+                        subjects: vec![id.clone(), ai.actor_id.clone()],
+                        payload: Value::map([("id", id.as_str().into()), ("action_id", act.id.as_str().into()), ("outcome", outcome.as_str().into()), ("policy", policy.as_str().into())]),
+                        visibility: "public".into(),
+                    };
+                    let outcome_text = outcome.clone();
+                    let corr = record.get("intent_id").and_then(Value::as_str).map(str::to_string);
+                    self.transact_extra(ops, vec![pending], |state| {
+                        state.update("scheduled_actions", &id, vec![("status", "completed".into()), ("remaining_work", 0.into()), ("outcome", outcome_text.as_str().into()), ("end_tick", state.tick.into())]);
+                    }, &causes, corr, Some(ai.actor_id.clone()), domain::REASON_INTENT)?;
+                    count += 1;
+                }
+                Err(e) if e.code == ErrorCode::Internal => return Err(e),
+                Err(e) => {
+                    self.end_scheduled_action(&act, &record, "failed", Some(e.code), &act.failure_effects, None)?;
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    /// Spec 14.2 cancellation: a running scheduled action is cancelled by command, with its cancellation effects
+    /// and the release of what it held, as one transaction.
+    fn cancel_scheduled_action_ops(&self, id: &str) -> Result<Vec<Op>> {
+        let record = self.state.rec("scheduled_actions", id).cloned().ok_or_else(|| state::unknown(id))?;
+        if record.get("status").and_then(Value::as_str) != Some("running") {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("scheduled action {id} is {}", record.get("status").and_then(Value::as_str).unwrap_or(""))));
+        }
+        let action_id = record.get("action_id").and_then(Value::as_str).unwrap_or("");
+        let act = self.content.actions.iter().find(|a| a.id == action_id).cloned().ok_or_else(|| state::unknown(action_id))?;
+        let ai = Self::scheduled_intent(&record, "cancelled");
+        let mut ops = self.lifecycle_effects(&act, &ai, &act.cancellation_effects)?;
+        ops.push(Op::Domain { command: CANCEL_SCHEDULED_ACTION.into(), params: Value::map([("id", id.into())]) });
         Ok(ops)
     }
 
+    fn cancel_scheduled_action(&mut self, id: &str) -> Result<Vec<Event>> {
+        let record = self.state.rec("scheduled_actions", id).cloned().ok_or_else(|| state::unknown(id))?;
+        let causes: Vec<String> = record.get("cause_event_ids").and_then(Value::as_list).map(|l| l.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let actor = record.get("participants").and_then(Value::as_list).and_then(|l| l.first()).and_then(Value::as_str).map(str::to_string);
+        let corr = record.get("intent_id").and_then(Value::as_str).map(str::to_string);
+        let ops = self.cancel_scheduled_action_ops(id)?;
+        self.transact(&ops, &causes, corr, actor, domain::REASON_COMMAND)
+    }
+    /// Addendum 01 E8 (ED-A019) and spec 14.3 step 3: the content actions an actor may take, as the observer may
+    /// read them. Each candidate carries its eligibility as the observer can know it: true, false, or null when
+    /// it depends on state the observer may not read. The precondition is read on the truth and on a projection
+    /// that differs from it only in what the observer may not read; equal answers are the observer's, different
+    /// ones are unknown. Two worlds that differ only in concealed state give one observer the same answer,
+    /// counts and all. An observer enumerates its own actions: another observer's actor is refused.
+    pub fn enumerate_operations(&self, actor: &str, observer: &Observer) -> Result<Vec<Value>> {
+        if !observer.unrestricted && observer.id != actor {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} may not enumerate the actions of {actor}", observer.id)));
+        }
+        if self.state.rec("individuals", actor).is_none() {
+            return Err(state::unknown(actor));
+        }
+        let flip = |v: &Value| match v {
+            Value::Bool(b) => Value::Bool(!*b),
+            Value::Int(n) => Value::Int(n.saturating_add(1)),
+            Value::Str(s) => Value::Str(format!("{s}?")),
+            _ => Value::Bool(true),
+        };
+        let mut projection = self.state.clone();
+        let mut changed = self.state.clone();
+        let concealed_facts: Vec<String> = changed.recs("facts").filter(|(_, f)| !domain::fact_readable(f, observer)).map(|(id, _)| id.clone()).collect();
+        for id in concealed_facts {
+            let value = flip(changed.rec("facts", &id).and_then(|f| f.get("value")).unwrap_or(&Value::Null));
+            changed.update("facts", &id, vec![("value", value)]);
+        }
+        let concealed_beliefs: Vec<String> = changed.recs("beliefs").filter(|(_, b)| {
+            let holder = b.get("holder").and_then(Value::as_str).unwrap_or("");
+            holder != observer.id && !observer.may_read(&domain::belief_policy(holder))
+        }).map(|(id, _)| id.clone()).collect();
+        for id in concealed_beliefs {
+            changed.collection_mut("beliefs").remove(&id);
+        }
+        if !observer.unrestricted {
+            let private: Vec<(String, BTreeMap<String, Value>)> = projection.entities.iter().filter(|(_, e)| e.attrs.keys().any(|k| k.starts_with("private."))).map(|(id, e)| (id.clone(), e.attrs.clone())).collect();
+            for (id, attrs) in private {
+                for (k, v) in attrs {
+                    if k.starts_with("private.") {
+                        changed.entities.get_mut(&id).unwrap().attrs.insert(k, flip(&v));
+                    }
+                }
+            }
+        }
+        let caps: Vec<String> = self.state.rec("individuals", actor).and_then(|r| r.get("capabilities")).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let tick = self.state.tick;
+        let ctx = Event {
+            event_id: format!("enumerate:{tick}:{actor}"),
+            source: self.instance_id(),
+            sequence: 0,
+            tick,
+            event_type: "decision".into(),
+            actor_id: Some(actor.to_string()),
+            subject_ids: vec![actor.to_string()],
+            payload: Value::map([("actor_id", actor.into()), ("tick", tick.into())]),
+            cause_event_ids: vec![],
+            correlation_id: None,
+            visibility: "public".into(),
+            schema_version: 1,
+        };
+        let mut out = Vec::new();
+        for act in &self.content.actions {
+            let capable = act.required_capabilities.iter().all(|rc| caps.contains(rc));
+            let authorised = !act.requires_authority || domain::authorised_in(&self.state, actor, &act.id, act.authority_scope.as_deref());
+            let eligible = match (&act.precondition, capable && authorised) {
+                (_, false) => Value::Bool(false),
+                (None, true) => Value::Bool(true),
+                (Some(pre), true) => match (pre.eval(&mut projection, Some(&ctx)), pre.eval(&mut changed, Some(&ctx))) {
+                    (Ok(a), Ok(b)) if a == b => a,
+                    _ => Value::Null,
+                },
+            };
+            out.push(Value::map([
+                ("action", act.id.as_str().into()),
+                ("eligible", eligible),
+                ("execution_mode", match act.execution_mode {
+                    crate::rules::ExecutionMode::Immediate => "immediate",
+                    crate::rules::ExecutionMode::Scheduled => "scheduled",
+                    crate::rules::ExecutionMode::External => "external",
+                }
+                .into()),
+            ]));
+        }
+        Ok(out)
+    }
+
+    /// Spec 14.2 external mode and 19.1 step 6: the result of a task that stands for a content action names the
+    /// outcome (or the action's rule chooses it), and that outcome's effects and the action's costs apply as the
+    /// task completes.
+    fn external_action_outcome_ops(&self, task: &Value, result: &Value) -> Result<Vec<Op>> {
+        let Some(action_id) = task.get("action_id").and_then(Value::as_str) else { return Ok(vec![]) };
+        let Some(act) = self.content.actions.iter().find(|a| a.id == action_id) else { return Ok(vec![]) };
+        let parameters = task.get("request").and_then(|r| r.get("parameters")).cloned().unwrap_or(Value::Map(BTreeMap::new()));
+        let ai = AutonomousIntent { intent_id: task.get("request").and_then(|r| r.get("intent_id")).and_then(Value::as_str).unwrap_or("").to_string(), actor_id: task.get("subject").and_then(Value::as_str).unwrap_or("").to_string(), action_id: act.id.clone(), parameters, priority: 0, due_tick: self.state.tick };
+        let (ops, outcome) = Self::content_action_ops_phase_in(&mut self.state.clone(), &self.instance_id(), &act, &ai, ActionPhase::Complete)?;
+        if let Some(named) = result.get("outcome").and_then(Value::as_str) {
+            if named != outcome {
+                return Err(bad(&format!("the result names outcome {named:?}, which the action's rule did not choose ({outcome})")));
+            }
+        }
+        Ok(ops)
+    }
     /// Evaluates declarative `Content::actions` for active individuals with active goals (spec 14.2-14.4).
     fn collect_declarative_intents(&mut self, tick: Tick) -> Vec<AutonomousIntent> {
         if self.content.actions.is_empty() {
@@ -3019,9 +3537,12 @@ impl World {
                 if !act.required_capabilities.iter().all(|rc| caps.contains(rc)) {
                     continue;
                 }
-                if let Some(pre) = &act.precondition {
-                    if !matches!(pre.eval(&mut self.state, Some(&ctx_ev)), Ok(Value::Bool(true))) {
-                        continue;
+                // An action with target selection reads its precondition per binding, below.
+                if act.targets.is_none() {
+                    if let Some(pre) = &act.precondition {
+                        if !matches!(pre.eval(&mut self.state, Some(&ctx_ev)), Ok(Value::Bool(true))) {
+                            continue;
+                        }
                     }
                 }
                 let sc = act.score();
@@ -3044,12 +3565,38 @@ impl World {
                 if !ok {
                     continue;
                 }
-                let take = match &best {
-                    None => true,
-                    Some((bsc, bid, _)) => sc > *bsc || (sc == *bsc && act.id < *bid),
-                };
-                if take {
-                    best = Some((sc, act.id.clone(), Value::Map(params)));
+                // Spec 14.2 target selection, 14.4: one candidate per matching record, in canonical order, at
+                // most a number of them; the precondition is read with the binding in place.
+                let mut bindings = vec![Value::Map(params.clone())];
+                if let Some(targets) = &act.targets {
+                    bindings = self
+                        .state
+                        .recs(&targets.collection)
+                        .filter(|(_, r)| targets.r#where.iter().all(|(f, v)| r.get(f) == Some(v)))
+                        .take(targets.limit)
+                        .map(|(id, _)| {
+                            let mut p = params.clone();
+                            p.insert(targets.parameter.clone(), id.as_str().into());
+                            Value::Map(p)
+                        })
+                        .collect();
+                    if act.precondition.is_some() {
+                        bindings.retain(|b| {
+                            let mut read = b.as_map().cloned().unwrap_or_default();
+                            read.insert("actor_id".into(), actor.as_str().into());
+                            let ctx = Event { payload: Value::Map(read), ..ctx_ev.clone() };
+                            matches!(act.precondition.as_ref().unwrap().eval(&mut self.state, Some(&ctx)), Ok(Value::Bool(true)))
+                        });
+                    }
+                }
+                for binding in bindings {
+                    let take = match &best {
+                        None => true,
+                        Some((bsc, bid, bp)) => sc > *bsc || (sc == *bsc && (act.id < *bid || (act.id == *bid && binding < *bp))),
+                    };
+                    if take {
+                        best = Some((sc, act.id.clone(), binding));
+                    }
                 }
             }
             // Spec 14.3 step 8: the intent names the chosen action, with its bindings. The resolver checks the
@@ -3057,7 +3604,8 @@ impl World {
             // its command with its own effects (spec 14.2, 15.2 steps 5-8), as it does for any intent that names it.
             if let Some((sc, act_id, params)) = best {
                 intents.push(AutonomousIntent {
-                    intent_id: format!("auto:{tick}:{actor}:{act_id}"),
+                    // A target binding is part of the identity of an intent (spec 14.4); an action without targets keeps its id.
+                    intent_id: if self.content.actions.iter().any(|a| a.id == act_id && a.targets.is_some()) { format!("auto:{tick}:{actor}:{act_id}:{}", nexus::json::hash(&params).chars().take(8).collect::<String>()) } else { format!("auto:{tick}:{actor}:{act_id}") },
                     actor_id: actor,
                     action_id: act_id,
                     parameters: params,
@@ -3179,6 +3727,9 @@ impl World {
     fn query_in(&self, query: &Value, observer: &Observer, journal: JournalView<'_>) -> Result<ProjectionPage> {
         if let Some(shared) = nexus::SharedQuery::try_from_value(query)? {
             return self.query_shared(shared, observer);
+        }
+        if query.get("kind").and_then(Value::as_str) == Some("operations") {
+            return Ok(ProjectionPage { frontier: self.frontier(), items: self.enumerate_operations(&req_str(query, "actor")?, observer)? });
         }
         if let Some(topology) = nexus::TopologyQuery::try_from_value(query)? {
             if !self.cfg.profile.supports_society() {
@@ -3584,7 +4135,12 @@ impl World {
                 }
             }
         }
-        // Schedule consistency
+        // Schedule consistency: a running scheduled action whose due tick has passed was not resolved (spec 15.4).
+        for (id, r) in self.state.recs("scheduled_actions") {
+            if r.get("status").and_then(Value::as_str) == Some("running") && r.get("due_tick").and_then(Value::as_int).map_or(false, |d| d <= self.state.tick) {
+                return Err(bad(&format!("scheduled action {id} was due at tick {} and still runs", r.get("due_tick").and_then(Value::as_int).unwrap_or(0))));
+            }
+        }
         for ((t, _), _) in &self.state.scheduled {
             if *t <= self.state.tick {
                 return Err(bad(&format!("scheduled command at tick {t} was not drained at tick {}", self.state.tick)));

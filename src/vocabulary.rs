@@ -90,6 +90,8 @@ pub const RECORD_FAMILIES: &[(&str, &str)] = &[
     ("beliefs", family::BELIEFS),
     ("goals", family::GOALS),
     ("external_tasks", family::HISTORY),
+    ("scheduled_actions", family::HISTORY),
+    ("deferred_intents", family::HISTORY),
     (crate::general::WINDOWS, family::HISTORY),
     (crate::general::PENDING, family::HISTORY),
 ];

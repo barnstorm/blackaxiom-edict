@@ -120,6 +120,7 @@ fn script() -> Vec<(&'static str, Vec<String>)> {
         ("boundary", vec![e(boundary(vec![strike]))]),
         ("windows", vec![String::new()]),
         ("pending_ops", vec![b_obs.clone()]),
+        ("enumerate", vec![e(Value::map([("actor", s("person:a")), ("observer", nexus::json::parse(&b_obs).unwrap())]))]),
         ("query", vec![e(Value::map([("kind", s("balance")), ("account", s("acct:a")), ("resource", s("abi:spark"))])), String::new()]),
         ("boundary", vec![e(boundary(vec![pass("p:1", "person:a"), pass("p:2", "person:b")]))]),
         ("boundary", vec![e(boundary(vec![cmd("x:1", "core:produce", Value::map([]))]))]),
@@ -214,6 +215,10 @@ fn run_rust(script: &[(&str, Vec<String>)]) -> Vec<String> {
                 "checkpoint" => w!().export_checkpoint(),
                 "windows" => Value::List(w!().read_windows(&abi::observer_of(&parse(&arg(0))?)?)),
                 "pending_ops" => Value::List(w!().read_pending_operations(&abi::observer_of(&parse(&arg(0))?)?)),
+                "enumerate" => {
+                    let r = parse(&arg(0))?;
+                    Value::List(w!().enumerate_operations(r.get("actor").and_then(Value::as_str).unwrap(), &abi::observer_of(r.get("observer").unwrap_or(&Value::Null))?)?)
+                }
                 "register" => {
                     let r = parse(&arg(0))?;
                     abi::lease_value(&w!().register_decision_provider(r.get("scope").and_then(Value::as_str).unwrap(), r.get("provider").and_then(Value::as_str).unwrap())?)

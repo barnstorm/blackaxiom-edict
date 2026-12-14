@@ -280,6 +280,7 @@ pub fn check(cmd: &str, p: &Value) -> Result<()> {
         "core:create_external_task" => &["kind"],
         "core:accept_external_task" | "core:cancel_external_task" => &["task"],
         "core:resolve_external_task" => &["task", "idempotency_key"],
+        "core:cancel_scheduled_action" => &["id"],
         "core:place_hold" => &["entity", "holder"],
         "core:release_hold" => &["hold", "holder"],
         "core:offer_work" => &["place", "action"],
@@ -1684,6 +1685,20 @@ pub fn apply(
                 ],
             );
             out.push(ev("task.created", vec![id.clone()], Value::map([("id", id.as_str().into())])));
+            Ok(out)
+        }
+        "core:cancel_scheduled_action" => {
+            // Spec 14.2 cancellation and 15.4: the record ends and what it held is released; the action's
+            // cancellation effects are applied with it by the world, which knows the action.
+            let id = s_of(p, "id")?;
+            let r = need(s, "scheduled_actions", &id)?.clone();
+            if r.get("status").and_then(Value::as_str) != Some("running") {
+                return Err(transition_err(format!("scheduled action {id} is {}", field_str(&r, "status"))));
+            }
+            let held = r.get("reservations").cloned().unwrap_or(Value::Null);
+            let mut out = release_stored(s, resources, &held)?;
+            s.update("scheduled_actions", &id, vec![("status", "cancelled".into()), ("remaining_work", 0.into()), ("end_tick", tick.into())]);
+            out.push(ev("action.cancelled", vec![id.clone()], Value::map([("id", id.as_str().into()), ("action_id", r.get("action_id").cloned().unwrap_or(Value::Null))])));
             Ok(out)
         }
         "core:accept_external_task" => {

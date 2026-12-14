@@ -226,7 +226,7 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
         command: "core:deactivate_individual",
         summary: "Deactivate an individual and end what depends on it",
         params: INDIVIDUAL,
-        emits: &["commitment.cancelled", "task.cancelled", "resource.released", "office.vacated", "membership.ended", "offer.left", "individual.departed", "individual.deactivated"],
+        emits: &["commitment.cancelled", "task.cancelled", "resource.released", "action.interrupted", "action.completed", "action.failed", "office.vacated", "membership.ended", "offer.left", "individual.departed", "individual.deactivated"],
         writes: &[family::ENTITIES, family::RESOURCES, family::MEMBERSHIPS, family::OFFICES, family::HISTORY],
     },
     CommandSpec {
@@ -470,6 +470,7 @@ pub const SOCIETY_COMMANDS: &[CommandSpec] = &[
         writes: &[family::RESOURCES, family::HISTORY],
     },
     CommandSpec { command: "core:accept_external_task", summary: "Acknowledge a pending task", params: TASK, emits: &["task.accepted"], writes: &[family::HISTORY] },
+    CommandSpec { command: "core:cancel_scheduled_action", summary: "Cancel a running scheduled action (spec 14.2, 15.4) with its cancellation effects and the release of what it held", params: &[req("id", "record")], emits: &["resource.released", "action.cancelled"], writes: &[family::HISTORY, family::RESOURCES] },
     CommandSpec { command: "core:cancel_external_task", summary: "Cancel a task and release what it held", params: TASK, emits: &["resource.released", "task.cancelled"], writes: &[family::RESOURCES, family::HISTORY] },
     CommandSpec {
         command: "core:resolve_external_task",
@@ -747,6 +748,11 @@ pub const SOCIETY_EVENTS: &[EventSpec] = &[
     EventSpec { event_type: "task.created", summary: "Task created", fields: &[("id", "value")] },
     EventSpec { event_type: "task.expired", summary: "Task expired", fields: &[("id", "value")] },
     EventSpec { event_type: "task.resolved", summary: "Task resolved", fields: &[("id", "value"), ("result", "value")] },
+    EventSpec { event_type: "action.scheduled", summary: "A scheduled action started: its resources are reserved until its due tick (spec 15.4)", fields: &[("id", "value"), ("action_id", "action"), ("due_tick", "integer")] },
+    EventSpec { event_type: "action.completed", summary: "A scheduled action completed at its due tick, or at its interruption by policy complete", fields: &[("id", "value"), ("action_id", "action"), ("outcome", "string"), ("policy", "string")] },
+    EventSpec { event_type: "action.failed", summary: "A scheduled action failed its validation at completion; its failure effects applied", fields: &[("id", "value"), ("action_id", "action"), ("code", "string")] },
+    EventSpec { event_type: "action.interrupted", summary: "A scheduled action was interrupted by its participant deactivating, by policy cancel; its interruption effects applied", fields: &[("id", "value"), ("action_id", "action")] },
+    EventSpec { event_type: "action.cancelled", summary: "A scheduled action was cancelled by command; its cancellation effects applied", fields: &[("id", "value"), ("action_id", "action")] },
     EventSpec { event_type: "world.condition_met", summary: "An end-of-tick content condition started holding", fields: &[("condition", "string"), ("terminal", "bool")] },
     EventSpec { event_type: "world.condition_cleared", summary: "An end-of-tick content condition stopped holding", fields: &[("condition", "string"), ("terminal", "bool")] },
 ];

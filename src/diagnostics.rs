@@ -34,6 +34,10 @@ pub fn counters(w: &World) -> Value {
         ("active_entities", (st.entities.len() as i64).into()),
         ("active_individuals", (active as i64).into()),
         ("relationships", (st.relationships.len() as i64).into()),
+        // The second relationship store (spec 11.1): the stored values of defined dimensions between two
+        // individuals, kept apart from the edges (README, "Relationship stores: the present boundary").
+        ("relationship_dimensions", (st.recs("relationship_dimensions").count() as i64).into()),
+        ("scheduled_actions", (st.recs("scheduled_actions").filter(|(_, r)| r.get("status").and_then(Value::as_str) == Some("running")).count() as i64).into()),
         ("office_vacancies", (vacancies as i64).into()),
         ("pending_tasks", (pending as i64).into()),
         ("events", (w.events().len() as i64).into()),

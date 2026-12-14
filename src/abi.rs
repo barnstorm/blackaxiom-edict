@@ -472,6 +472,16 @@ pub unsafe extern "C" fn edict_read_pending_operations(w: *mut EdictWorld, obser
     with_request(w, observer, out, |h, o| Ok(Value::List(h.world().read_pending_operations(&observer_of(&o)?))))
 }
 
+/// E12.1 enumerate_operations: {actor, observer}, the observer-scoped candidates of the actor (ED-A019).
+#[no_mangle]
+pub unsafe extern "C" fn edict_enumerate_operations(w: *mut EdictWorld, request: EdictView, out: *mut EdictBuffer) -> i32 {
+    with_request(w, request, out, |h, r| {
+        let observer = observer_of(r.get("observer").unwrap_or(&Value::Null))?;
+        let actor = r.get("actor").and_then(Value::as_str).ok_or_else(|| crate::state::bad("the request names the actor"))?.to_string();
+        Ok(Value::List(h.world().enumerate_operations(&actor, &observer)?))
+    })
+}
+
 /// E12.1 `register_decision_provider`: `{scope, provider}`, the lease granted.
 #[no_mangle]
 pub unsafe extern "C" fn edict_register_decision_provider(w: *mut EdictWorld, request: EdictView, out: *mut EdictBuffer) -> i32 {

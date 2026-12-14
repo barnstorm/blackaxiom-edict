@@ -18,6 +18,45 @@ fn s(x: &str) -> Value {
     x.into()
 }
 
+/// ED-R03.T6 (spec 11.1, 11.2; rule 2): EDICT keeps two relationship stores, and this is the boundary the
+/// owner is asked about (OWNER ED-R03.T6). State.relationships is authoritative for the existence and kind of
+/// a directed edge and its attributes; the records of collection relationship_dimensions are authoritative for
+/// the values of defined dimensions between two individuals. No write reaches both: relating two individuals
+/// writes no dimension, setting a dimension writes no edge, and each command changes only its own store.
+#[test]
+fn ed_r03_t6_two_relationship_stores_each_authoritative_for_its_own_records_and_no_write_reaches_both() {
+    let mut t = T::empty();
+    assert_eq!(t.run("core:define_dimension", Value::map([("name", s("duel:trust")), ("min", 0.into()), ("max", 10.into()), ("initial", 2.into())])), Status::Completed);
+    for who in ["person:a", "person:b"] {
+        assert_eq!(t.run("core:create_individual", Value::map([("id", s(who)), ("display_name", s(who))])), Status::Completed);
+    }
+    let stores = |t: &T| (t.w.state().relationships.len(), t.w.state().recs("relationship_dimensions").count());
+    let diagnostics = |t: &T| {
+        let d = edict::diagnostics::counters(&t.w);
+        (d.get("relationships").and_then(Value::as_int), d.get("relationship_dimensions").and_then(Value::as_int))
+    };
+    assert_eq!((stores(&t), diagnostics(&t)), ((0, 0), (Some(0), Some(0))));
+    // An edge: the edge store grows, the dimension store does not.
+    assert_eq!(t.run("core:relate", Value::map([("id", s("rel:1")), ("kind", s("duel:ally")), ("from", s("person:a")), ("to", s("person:b"))])), Status::Completed);
+    assert_eq!(stores(&t), (1, 0));
+    assert_eq!(nexus::Provider::query_at(&t.w, None, &nexus::SharedQuery::Relationship { from: "person:a".into(), to: "person:b".into(), dimension: "duel:trust".into() }.to_value(), &nexus::Observer::unrestricted("t")).unwrap().items[0].get("value"), Some(&Value::Int(2)), "an absent dimension reads as its initial value");
+    // A dimension: the dimension store grows, the edge store does not.
+    assert_eq!(t.run("core:set_dimension", Value::map([("from", s("person:a")), ("to", s("person:b")), ("dimension", s("duel:trust")), ("value", 7.into())])), Status::Completed);
+    assert_eq!((stores(&t), diagnostics(&t)), ((1, 1), (Some(1), Some(1))));
+    assert_eq!(t.w.state().relationships.len(), 1, "setting a dimension writes no edge: the one edge is the related one");
+    assert!(t.w.events().iter().any(|e| e.event_type == "relationship.dimension_changed" && e.subject_ids == vec!["person:a".to_string(), "person:b".to_string()]));
+    // Removing the edge leaves the dimension values: they are the record of the pair (spec 11.2: an absent
+    // edge reads as its initial value, so a stored value is a record in its own right).
+    assert_eq!(t.run("core:unrelate", Value::map([("id", s("rel:1"))])), Status::Completed);
+    assert_eq!(stores(&t), (0, 1));
+    assert_eq!(t.run("core:relate", Value::map([("id", s("rel:2")), ("kind", s("duel:ally")), ("from", s("person:a")), ("to", s("person:b"))])), Status::Completed);
+    // Archiving an individual removes its edges and keeps the dimension records, which are history.
+    assert_eq!(t.run("core:deactivate_individual", Value::map([("individual", s("person:b"))])), Status::Completed);
+    assert_eq!(t.run("core:archive_individual", Value::map([("individual", s("person:b"))])), Status::Completed);
+    assert_eq!(stores(&t), (0, 1), "core:archive_individual removes the edges and keeps the dimension record as history");
+    t.w.check_invariants().unwrap();
+}
+
 struct T {
     w: World,
     n: usize,

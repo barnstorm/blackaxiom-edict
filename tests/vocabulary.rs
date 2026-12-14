@@ -785,7 +785,29 @@ enum Via {
 #[test]
 fn every_command_changes_only_the_families_it_declares() {
     use nexus::ownership::family::*;
-    let mut w = WorldPackage::from_value(&json::parse(SOCIETY).unwrap()).unwrap().instantiate(false).unwrap();
+    let w0 = WorldPackage::from_value(&json::parse(SOCIETY).unwrap()).unwrap().instantiate(false).unwrap();
+    // A running scheduled action for core:cancel_scheduled_action to end (spec 15.4), carried into the world
+    // through its own checkpoint so the command is measured against the state as the script finds it.
+    let mut cp = w0.export_checkpoint();
+    {
+        let Value::Map(body) = &mut cp else { unreachable!() };
+        let Value::Map(state) = body.get_mut("state").unwrap() else { unreachable!() };
+        let Value::Map(records) = state.get_mut("records").unwrap() else { unreachable!() };
+        records.insert("scheduled_actions".into(), Value::map([("scheduled:probe", Value::map([
+            ("id", s("scheduled:probe")), ("type", s("scheduled_action")), ("action_id", s("duel:strike")), ("participants", Value::List(vec![])),
+            ("parameters", Value::map([])), ("intent_id", s("w:probe")), ("start_tick", 1.into()), ("due_tick", 100_000.into()), ("remaining_work", 2.into()),
+            ("interruption_policy", s("cancel")), ("reservations", Value::List(vec![])), ("cause_event_ids", Value::List(vec![])), ("status", s("running")), ("outcome", Value::Null),
+        ]))]));
+        let state_value = body.get("state").unwrap().clone();
+        body.insert("state_hash".into(), json::hash(&state_value).into());
+        body.remove("checksum");
+    }
+    let checksum = json::hash(&cp);
+    {
+        let Value::Map(body) = &mut cp else { unreachable!() };
+        body.insert("checksum".into(), checksum.into());
+    }
+    let mut w = edict::World::restore(w0.config().clone(), w0.content().clone(), &cp).unwrap();
     let v = builtin_vocabulary();
     let m = |pairs: &[(&str, Value)]| def(pairs);
     let l = |xs: &[&str]| Value::List(xs.iter().map(|x| s(x)).collect());
@@ -876,6 +898,7 @@ fn every_command_changes_only_the_families_it_declares() {
         ("core:set_offer", m(&[("offer", s("offer:1")), ("capacity", 3.into())]), Via::Tick),
         ("core:take_offer", m(&[("offer", s("offer:1")), ("individual", s("person:1"))]), Via::Tick),
         ("core:leave_offer", m(&[("offer", s("offer:1")), ("individual", s("person:1"))]), Via::Tick),
+        ("core:cancel_scheduled_action", m(&[("id", s("scheduled:probe"))]), Via::Tick),
     ];
     for (c, p) in tie_up("person:3", "office:deputy", "acct:p3", "errand:p3", "com:3") {
         script.push((c, p, Via::Tick));
@@ -932,6 +955,7 @@ fn every_command_changes_only_the_families_it_declares() {
         (("core:appoint", HISTORY), "an open appointment question for the office is closed"),
         (("core:register_decision_provider", DECISIONS), "the lease is the world's decision authority, not a record (checked below)"),
         (("core:revoke_decision_provider", DECISIONS), "the lease is the world's decision authority, not a record (checked below)"),
+        (("core:cancel_scheduled_action", RESOURCES), "it releases what the action held; the probe action holds nothing"),
     ]);
     let mut seen: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (n, (command, params, via)) in script.iter().enumerate() {

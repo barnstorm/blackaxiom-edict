@@ -693,11 +693,149 @@ pub struct ActionDef {
     /// The action's own effects (spec 14.2, 15.2 steps 5-8): evaluated from the same state as the precondition
     /// and committed with the action's command in one transaction when an intent names the action.
     pub effects: Vec<Effect>,
+    /// Spec 14.2 "Execution mode: immediate, scheduled, or external."
+    pub execution_mode: ExecutionMode,
+    /// Spec 15.4: a scheduled action's duration, the ticks it runs before it completes.
+    pub duration_ticks: Option<i64>,
+    /// Spec 14.2 "Reservation requirements": held from the start of a scheduled action (15.4) or checked at
+    /// the execution of an immediate one.
+    pub reservations: Vec<CostSpec>,
+    /// Spec 14.2 "Resource and time costs": consumed when the action executes (immediately, or at the completion
+    /// of a scheduled action); the time cost of a scheduled action is its duration.
+    pub costs: Vec<CostSpec>,
+    pub interruption_policy: InterruptionPolicy,
+    /// Spec 14.2 "Cancellation, interruption, and failure effects".
+    pub interruption_effects: Vec<Effect>,
+    pub cancellation_effects: Vec<Effect>,
+    pub failure_effects: Vec<Effect>,
+    /// Spec 14.2 "Parameter types": each named parameter's type, checked at execution.
+    pub parameter_types: BTreeMap<String, ParamType>,
+    /// Spec 14.2 "Target selection rules", spec 14.4: the records whose ids become the bindings of one parameter.
+    pub targets: Option<TargetSpec>,
+    /// Spec 14.2 "Preconditions and permission requirements": the actor must hold authority for the action.
+    pub requires_authority: bool,
+    pub authority_scope: Option<String>,
+    /// Spec 14.2 "Expected effects and outcome alternatives", 15.2 step 5: the first alternative whose condition
+    /// holds supplies the effects and names the outcome; otherwise the action's effects with outcome "default".
+    pub outcomes: Vec<OutcomeSpec>,
+    /// Spec 15.3: "If an earlier intent removes the conditions for a later intent, reject or defer the later intent
+    /// according to its action definition." A deferred intent is resolved again at the next tick.
+    pub on_rival: RivalPolicy,
     pub raw: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RivalPolicy {
+    Reject,
+    Defer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionMode {
+    Immediate,
+    Scheduled,
+    External,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptionPolicy {
+    Cancel,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamType {
+    Str,
+    Int,
+    Bool,
+    Value,
+}
+
+impl ParamType {
+    pub fn parse(s: &str) -> Result<ParamType> {
+        match s {
+            "string" => Ok(ParamType::Str),
+            "integer" => Ok(ParamType::Int),
+            "bool" => Ok(ParamType::Bool),
+            "value" => Ok(ParamType::Value),
+            other => Err(bad(&format!("a parameter type is string, integer, bool or value, not {other:?}"))),
+        }
+    }
+
+    pub fn holds(&self, v: &Value) -> bool {
+        match self {
+            ParamType::Str => v.as_str().is_some(),
+            ParamType::Int => v.as_int().is_some(),
+            ParamType::Bool => v.as_bool().is_some(),
+            ParamType::Value => !matches!(v, Value::Null),
+        }
+    }
+}
+
+/// A quantity of a resource of an account: the reservation or cost of an action (spec 14.2).
+#[derive(Clone, Debug)]
+pub struct CostSpec {
+    pub account: Expr,
+    pub resource: String,
+    pub quantity: Expr,
+}
+
+/// Spec 14.2 target selection: the ids of the records of a readable collection whose fields match, in canonical
+/// order, at most a number of them, bound to one parameter.
+#[derive(Clone, Debug)]
+pub struct TargetSpec {
+    pub parameter: String,
+    pub collection: String,
+    pub r#where: BTreeMap<String, Value>,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct OutcomeSpec {
+    pub name: String,
+    pub when: Option<Expr>,
+    pub effects: Vec<Effect>,
+}
+
+/// Every key an action definition may carry (spec 14.2); any other is refused.
+pub const ACTION_KEYS: &[&str] = &[
+    "id", "command", "required_capabilities", "precondition", "goal_contribution", "expected_benefit", "preference",
+    "resource_cost", "expected_risk", "time_cost", "parameters", "effects", "execution_mode", "duration_ticks",
+    "reservations", "costs", "interruption_policy", "interruption_effects", "cancellation_effects", "failure_effects",
+    "parameter_types", "targets", "requires_authority", "authority_scope", "outcomes", "on_rival",
+];
+
+fn parse_costs(v: &Value, key: &str) -> Result<Vec<CostSpec>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::List(l)) => l
+            .iter()
+            .map(|c| {
+                for k in c.as_map().ok_or_else(|| bad(&format!("{key} entries are objects of account, resource and quantity")))?.keys() {
+                    if !matches!(k.as_str(), "account" | "resource" | "quantity") {
+                        return Err(bad(&format!("{key} entries carry account, resource and quantity, not {k:?}")));
+                    }
+                }
+                Ok(CostSpec { account: Expr::parse(c.get("account").ok_or_else(|| bad(&format!("{key} entries name an account")))?)?, resource: req_str(c, "resource")?, quantity: Expr::parse(c.get("quantity").ok_or_else(|| bad(&format!("{key} entries name a quantity")))?)? })
+            })
+            .collect(),
+        Some(_) => Err(bad(&format!("{key} must be a list"))),
+    }
+}
+
+fn parse_effects_field(v: &Value, key: &str) -> Result<Vec<Effect>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(l) => parse_effects(l.as_list().ok_or_else(|| bad(&format!("action {key} must be a list")))?),
+    }
 }
 
 impl ActionDef {
     pub fn parse(v: &Value) -> Result<ActionDef> {
+        let object = v.as_map().ok_or_else(|| bad("an action definition must be an object"))?;
+        if let Some(k) = object.keys().find(|k| !ACTION_KEYS.contains(&k.as_str())) {
+            return Err(bad(&format!("unknown action definition field {k:?}")));
+        }
         let id = req_str(v, "id")?;
         QualifiedId::parse(&id)?;
         let command = req_str(v, "command")?;
@@ -713,33 +851,116 @@ impl ActionDef {
             _ => return Err(bad("required_capabilities must be a list")),
         };
         let precondition = v.get("precondition").map(Expr::parse).transpose()?;
-        let int_or = |k: &str| v.get(k).and_then(Value::as_int).unwrap_or(0);
+        // The score terms are integers (spec 14.3); a term of another type is a defect of the content.
+        let term = |k: &str| -> Result<i64> {
+            match v.get(k) {
+                None | Some(Value::Null) => Ok(0),
+                Some(Value::Int(n)) => Ok(*n),
+                Some(_) => Err(bad(&format!("action {k} must be an integer"))),
+            }
+        };
         let mut parameters = BTreeMap::new();
         if let Some(p) = v.get("parameters") {
             for (k, x) in p.as_map().ok_or_else(|| bad("action parameters must be an object"))? {
                 parameters.insert(k.clone(), Expr::parse(x)?);
             }
         }
+        let execution_mode = match v.get("execution_mode") {
+            None | Some(Value::Null) => ExecutionMode::Immediate,
+            Some(Value::Str(m)) if m == "immediate" => ExecutionMode::Immediate,
+            Some(Value::Str(m)) if m == "scheduled" => ExecutionMode::Scheduled,
+            Some(Value::Str(m)) if m == "external" => ExecutionMode::External,
+            Some(_) => return Err(bad("execution_mode is immediate, scheduled or external")),
+        };
+        let duration_ticks = match (v.get("duration_ticks"), execution_mode) {
+            (None, ExecutionMode::Scheduled) | (Some(Value::Null), ExecutionMode::Scheduled) => return Err(bad("a scheduled action names its duration_ticks")),
+            (None, _) | (Some(Value::Null), _) => None,
+            (Some(Value::Int(n)), _) if *n > 0 => Some(*n),
+            (Some(_), _) => return Err(bad("duration_ticks must be a positive integer")),
+        };
+        let interruption_policy = match v.get("interruption_policy") {
+            None | Some(Value::Null) => InterruptionPolicy::Cancel,
+            Some(Value::Str(p)) if p == "cancel" => InterruptionPolicy::Cancel,
+            Some(Value::Str(p)) if p == "complete" => InterruptionPolicy::Complete,
+            Some(_) => return Err(bad("interruption_policy is cancel or complete")),
+        };
+        let mut parameter_types = BTreeMap::new();
+        if let Some(t) = v.get("parameter_types") {
+            for (k, x) in t.as_map().ok_or_else(|| bad("parameter_types must be an object of parameter: type"))? {
+                parameter_types.insert(k.clone(), ParamType::parse(x.as_str().ok_or_else(|| bad("a parameter type is a string"))?)?);
+            }
+        }
+        let targets = match v.get("targets") {
+            None | Some(Value::Null) => None,
+            Some(t) => {
+                for k in t.as_map().ok_or_else(|| bad("targets must be an object"))?.keys() {
+                    if !matches!(k.as_str(), "parameter" | "collection" | "where" | "limit") {
+                        return Err(bad(&format!("targets carries parameter, collection, where and limit, not {k:?}")));
+                    }
+                }
+                let collection = collection_name(t, "targets")?;
+                let r#where = t.get("where").and_then(Value::as_map).cloned().unwrap_or_default();
+                let limit = match t.get("limit") {
+                    None => 1,
+                    Some(Value::Int(n)) if *n > 0 && *n <= MAX_QUERY_LIMIT => *n as usize,
+                    Some(_) => return Err(bad("targets.limit must be a positive integer")),
+                };
+                Some(TargetSpec { parameter: req_str(t, "parameter")?, collection, r#where, limit })
+            }
+        };
+        let requires_authority = v.get("requires_authority").and_then(Value::as_bool).unwrap_or(false);
+        let authority_scope = v.get("authority_scope").and_then(Value::as_str).map(str::to_string);
+        let mut outcomes = Vec::new();
+        if let Some(list) = v.get("outcomes") {
+            for o in list.as_list().ok_or_else(|| bad("outcomes must be a list"))? {
+                for k in o.as_map().ok_or_else(|| bad("an outcome alternative is an object"))?.keys() {
+                    if !matches!(k.as_str(), "name" | "when" | "effects") {
+                        return Err(bad(&format!("an outcome alternative carries name, when and effects, not {k:?}")));
+                    }
+                }
+                let name = req_str(o, "name")?;
+                if name.is_empty() {
+                    return Err(bad("an outcome alternative names itself"));
+                }
+                outcomes.push(OutcomeSpec { name, when: o.get("when").map(Expr::parse).transpose()?, effects: parse_effects_field(o, "effects")? });
+            }
+        }
+        let on_rival = match v.get("on_rival") {
+            None | Some(Value::Null) => RivalPolicy::Reject,
+            Some(Value::Str(p)) if p == "reject" => RivalPolicy::Reject,
+            Some(Value::Str(p)) if p == "defer" => RivalPolicy::Defer,
+            Some(_) => return Err(bad("on_rival is reject or defer")),
+        };
         Ok(ActionDef {
             id,
             command,
             required_capabilities,
             precondition,
-            goal_contribution: int_or("goal_contribution"),
-            expected_benefit: int_or("expected_benefit"),
-            preference: int_or("preference"),
-            resource_cost: int_or("resource_cost"),
-            expected_risk: int_or("expected_risk"),
-            time_cost: int_or("time_cost"),
+            goal_contribution: term("goal_contribution")?,
+            expected_benefit: term("expected_benefit")?,
+            preference: term("preference")?,
+            resource_cost: term("resource_cost")?,
+            expected_risk: term("expected_risk")?,
+            time_cost: term("time_cost")?,
             parameters,
-            effects: match v.get("effects") {
-                None => Vec::new(),
-                Some(l) => parse_effects(l.as_list().ok_or_else(|| bad("action effects must be a list"))?)?,
-            },
+            effects: parse_effects_field(v, "effects")?,
+            execution_mode,
+            duration_ticks,
+            reservations: parse_costs(v, "reservations")?,
+            costs: parse_costs(v, "costs")?,
+            interruption_policy,
+            interruption_effects: parse_effects_field(v, "interruption_effects")?,
+            cancellation_effects: parse_effects_field(v, "cancellation_effects")?,
+            failure_effects: parse_effects_field(v, "failure_effects")?,
+            parameter_types,
+            targets,
+            requires_authority,
+            authority_scope,
+            outcomes,
+            on_rival,
             raw: v.clone(),
         })
     }
-
     pub fn score(&self) -> i64 {
         self.goal_contribution + self.expected_benefit + self.preference - self.resource_cost - self.expected_risk - self.time_cost
     }

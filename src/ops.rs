@@ -52,6 +52,7 @@ pub const COMMAND_TYPES: &[&str] = &[
     "core:accept_external_task",
     "core:cancel_external_task",
     "core:resolve_external_task",
+    "core:cancel_scheduled_action",
     "core:place_hold",
     "core:release_hold",
     "core:offer_work",

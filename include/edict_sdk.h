@@ -99,6 +99,8 @@ int32_t edict_validate_operation(edict_world *w, edict_view intent, edict_buffer
 int32_t edict_resolve_boundary(edict_world *w, edict_view request, edict_buffer *out);
 int32_t edict_read_windows(edict_world *w, edict_view observer, edict_buffer *out);
 int32_t edict_read_pending_operations(edict_world *w, edict_view observer, edict_buffer *out);
+/* request: {"actor", "observer"}: the content actions of the actor with the eligibility the observer may read (ED-A019) */
+int32_t edict_enumerate_operations(edict_world *w, edict_view request, edict_buffer *out);
 /* request: {"scope", "provider"} */
 int32_t edict_register_decision_provider(edict_world *w, edict_view request, edict_buffer *out);
 int32_t edict_transfer_decision_authority(edict_world *w, edict_view request, edict_buffer *out);

@@ -182,6 +182,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(op, "pending_ops") == 0) {
             st = edict_read_pending_operations(current(), view_of(f[1]), &out);
             report(op, st, &out);
+        } else if (strcmp(op, "enumerate") == 0) {
+            st = edict_enumerate_operations(current(), view_of(f[1]), &out);
+            report(op, st, &out);
         } else if (strcmp(op, "register") == 0) {
             st = edict_register_decision_provider(current(), view_of(f[1]), &out);
             report(op, st, &out);

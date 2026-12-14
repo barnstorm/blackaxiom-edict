@@ -28,7 +28,7 @@ pub use general::{
 };
 pub use initial::{InitialCollection, InitialRecords, INITIAL_COLLECTIONS, INITIAL_ISSUER};
 pub use package::WorldPackage;
-pub use rules::{ActionDef, Content, ReportDef, Expr, ResourceDef, Rule, RuleTrigger};
+pub use rules::{ActionDef, Content, CostSpec, ExecutionMode, Expr, InterruptionPolicy, OutcomeSpec, ParamType, ReportDef, RivalPolicy, ResourceDef, Rule, RuleTrigger, TargetSpec};
 pub use state::Phase;
 pub use vocabulary::builtin_vocabulary;
-pub use world::{event_readable, REFERENCE_DECISION_MODULE, WITNESSED, AdvanceResult, AutonomousIntent, CollectorHook, FaultPoint, DecisionHook, EventFilter, HistoricalQueryResult, HistoryFootprint, LineageRef, PhaseView, TickResult, World, WorldConfig, BoundaryResult};
+pub use world::{event_readable, REFERENCE_DECISION_MODULE, WITNESSED, ActionPhase, AdvanceResult, AutonomousIntent, CANCEL_SCHEDULED_ACTION, CollectorHook, FaultPoint, DecisionHook, EventFilter, HistoricalQueryResult, HistoryFootprint, LineageRef, PhaseView, TickResult, World, WorldConfig, BoundaryResult};
