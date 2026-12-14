@@ -718,8 +718,12 @@ fn ed_r03_t3_reservations_have_no_phantom_record_release_only_on_success_and_exp
 #[test]
 fn ed_r03_t3_reservation_fencing_uses_the_account_owner_not_the_account_id() {
     let mut w = reservation_world();
-    w.register_decision_provider("person:a", "reservation")
+    // The actor's decisions are leased to an agency at epoch 1: a reservation under that epoch is the agency's,
+    // whoever the holder is (NEXUS 13: the reservation carries the epoch, not the holder); another epoch is refused.
+    let lease = w
+        .register_decision_provider("person:a", "agency:one")
         .unwrap();
+    assert_eq!(lease.epoch, 1);
     let rejected = w
         .acquire_reservation(reservation("res:wrong-epoch", None, 2))
         .unwrap();
@@ -732,6 +736,32 @@ fn ed_r03_t3_reservation_fencing_uses_the_account_owner_not_the_account_id() {
         .acquire_reservation(reservation("res:right-epoch", None, 1))
         .unwrap();
     assert_eq!(accepted.status, Status::Queued, "{}", accepted.message);
+    w.step().unwrap();
+    assert_eq!(
+        w.state().accounts["acct:a"].available("example:food"),
+        3,
+        "the reservation under the lease's epoch was taken"
+    );
+    assert_eq!(
+        w.release_reservation("res:right-epoch", 2).unwrap_err().code,
+        ErrorCode::NotAuthorised,
+        "a release under another epoch is refused"
+    );
+    assert_eq!(
+        w.state().accounts["acct:a"].available("example:food"),
+        3,
+        "and the hold stands"
+    );
+    assert_eq!(
+        w.release_reservation("res:right-epoch", 1).unwrap().status,
+        Status::Queued
+    );
+    w.step().unwrap();
+    assert_eq!(
+        w.state().accounts["acct:a"].available("example:food"),
+        5,
+        "released under the epoch that acquired it"
+    );
 }
 
 #[test]

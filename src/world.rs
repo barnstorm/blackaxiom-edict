@@ -100,6 +100,9 @@ pub enum ActionPhase {
 /// Cancels a running scheduled action (spec 14.2 cancellation effects, 15.4).
 pub const CANCEL_SCHEDULED_ACTION: &str = "core:cancel_scheduled_action";
 
+/// The issuer of the ledger commands a contract reservation is made with (`nexus::ReservationProvider`).
+pub const RESERVATION_ISSUER: &str = "reservation";
+
 /// The holder of an actor's decision scope when nobody else is registered: EDICT's reference module (spec 14.3).
 pub const REFERENCE_DECISION_MODULE: &str = "edict:reference";
 
@@ -1161,6 +1164,18 @@ impl World {
             &intent.action_type
         };
         let Some(lease) = self.decision_leases.effective(actor, fence_action) else { return Ok(()) };
+        // A reservation taken or given back through the contract (nexus::ReservationProvider) is made under the
+        // lease epoch the caller holds for the actor, whoever the holder is: the reservation carries the epoch and
+        // not the holder (NEXUS 13), so the fence checks the epoch of the actor's lease and that it is active.
+        if intent.issuer_id == RESERVATION_ISSUER {
+            match intent.execution_epoch {
+                Some(epoch) if lease.epoch == epoch && lease.active => return Ok(()),
+                Some(epoch) => {
+                    return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is decided by {} at epoch {}; a reservation under epoch {epoch} is refused", lease.scope, lease.holder, lease.epoch)));
+                }
+                None => return Err(NexusError::new(ErrorCode::NotAuthorised, format!("a reservation for {} carries no lease epoch", lease.scope))),
+            }
+        }
         match intent.execution_epoch {
             Some(epoch) => self.decision_leases.validate(&lease.scope, &intent.issuer_id, epoch),
             None if lease.active && lease.holder != intent.issuer_id => Err(NexusError::new(
@@ -5067,7 +5082,7 @@ impl nexus::ReservationProvider for World {
         let actor = self.state.accounts.get(&req.owner).map(|a| a.owner.clone()).ok_or_else(|| state::unknown(&req.owner))?;
         let intent = Intent {
             operation_id: req.reservation_id.clone(),
-            issuer_id: "reservation".into(),
+            issuer_id: RESERVATION_ISSUER.into(),
             actor_ref: Some(actor),
             action_type: "core:reserve".into(),
             schema_version: 1,
@@ -5093,7 +5108,7 @@ impl nexus::ReservationProvider for World {
         let actor = self.state.accounts.get(&req.owner).map(|a| a.owner.clone()).ok_or_else(|| state::unknown(&req.owner))?;
         let intent = Intent {
             operation_id: format!("{reservation_id}:release"),
-            issuer_id: "reservation".into(),
+            issuer_id: RESERVATION_ISSUER.into(),
             actor_ref: Some(actor),
             action_type: "core:release".into(),
             schema_version: 1,

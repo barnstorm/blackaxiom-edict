@@ -61,7 +61,7 @@ The world answers the six shared `topology.*` queries through `Provider::query_a
 
 - Every mutating transaction uses the copy-on-write backup: a later failed effect or invariant restores all earlier writes in that unit. Module attachment and migration are atomic too.
 - Restore validates with the content's resource definitions and the full §23.2/§29.1 invariant set before returning a world. `Checkpoint::restore_checkpoint` assigns the restored world only after those checks pass; unsupported versions and invalid state leave the live world unchanged. Golden fixtures cover v1 and v2 migration and explicit refusal of unsupported versions.
-- A NEXUS reservation is tracked only after its reserve command succeeds, is fenced against the account owner's actor and lease epoch, disappears only after a successful release, and expires at `expiry_tick` in phase 3. Sparse advancement stops for reservation expiries and configured invariant-check ticks.
+- A NEXUS reservation is tracked only after its reserve command succeeds, is fenced against the account owner's actor and the epoch of that actor's lease (whoever holds it: the reservation carries the epoch, NEXUS §13; another epoch or no epoch is `NOT_AUTHORISED`), disappears only after a successful release, and expires at `expiry_tick` in phase 3. Sparse advancement stops for reservation expiries and configured invariant-check ticks.
 - Rule expression parsing and evaluation enforce `MAX_EXPR_DEPTH = 64`: deeper content is `INVALID_SCHEMA`, and deeper programmatic evaluation is `WORK_LIMIT_REACHED`.
 
 ## General-purpose state (Addendum 01 E3.2, E4.2, E6, E7)
