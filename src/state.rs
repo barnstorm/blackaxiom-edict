@@ -459,6 +459,10 @@ pub struct State {
     /// whose beliefs are its actors' (NEXUS §7) holds many times the records, and neither a tick nor a transaction
     /// may copy them all (EDICT §17: an equivalent recoverable transaction).
     pub records: SharedMap<String, Records>,
+    /// The index over the two relationship-dimension collections (crate::dims): the values found by number,
+    /// from either end, and the rows that decay. Derived, not state: never saved, hashed, exported or compared
+    /// as state; a rollback, which puts back an earlier state whole, puts it back with the records it belongs to.
+    pub dims: crate::dims::DimTable,
     /// For each resource the content declares `conserved` or with a `conserved_total`: what its accounts held in all,
     /// and how much of it had expired, at the last commitment (EDICT 12.2; BA-CAR-001 ED-03.T1). Derived, not state:
     /// never hashed or exported; rebuilt from the accounts and the journal by a restore. It is a field of the state so
@@ -486,6 +490,7 @@ impl State {
             receipts: Receipts::default(),
             deferred: Vec::new(),
             records: SharedMap::new(),
+            dims: Default::default(),
             ledger_totals: BTreeMap::new(),
         }
     }
@@ -517,6 +522,19 @@ impl State {
     /// The collection `coll`, writable, created when it does not exist. Every write to a collection goes through here;
     /// a write copies the record written and the path to it when a backup (a [`State::clone`]) shares them.
     pub fn collection_mut(&mut self, coll: &str) -> &mut Records {
+        if coll == "dimensions" || coll == "relationship_dimensions" {
+            // Nothing in src/ writes these two collections through this door today: they are written by
+            // `put_new` and `update`, which bring the dimension table up to date themselves. A write through
+            // this door would leave the table behind, so the next use of the table rebuilds it from the records
+            // and names the difference, instead of holding on to what the records no longer say.
+            self.dims.stale = true;
+        }
+        self.collection_write(coll)
+    }
+
+    /// The collection, writable, without marking the dimension table stale: the door `put_new` and `update`
+    /// use, because they bring the table up to date from the record they wrote.
+    fn collection_write(&mut self, coll: &str) -> &mut Records {
         if !self.records.contains_key(coll) {
             self.records.insert(coll.to_string(), Records::of(coll));
         }
@@ -538,13 +556,19 @@ impl State {
         m.insert("updated_tick".into(), self.tick.into());
         m.insert("revision".into(), 1.into());
         m.entry("extensions".into()).or_insert_with(|| Value::Map(BTreeMap::new().into()));
-        self.collection_mut(coll).insert(id.to_string(), Value::Map(m.into()));
+        self.collection_write(coll).insert(id.to_string(), Value::Map(m.into()));
+        if coll == "dimensions" || coll == "relationship_dimensions" {
+            let written = self.records.get(coll).and_then(|c| c.get_shared(id));
+            if let Some(r) = written {
+                self.dims.applied(coll, id, &r);
+            }
+        }
     }
 
     /// Sets fields on an existing record and bumps its revision. A record that does not exist is not created.
     pub fn update(&mut self, coll: &str, id: &str, fields: Vec<(&str, Value)>) {
         let tick = self.tick;
-        if let Some(Value::Map(m)) = self.collection_mut(coll).get_mut_for(id, &fields) {
+        if let Some(Value::Map(m)) = self.collection_write(coll).get_mut_for(id, &fields) {
             let m = &mut **m;
             let r = m.get("revision").and_then(Value::as_int).unwrap_or(0);
             for (k, v) in fields.into_iter().chain([("updated_tick", tick.into()), ("revision", (r + 1).into())]) {
@@ -555,6 +579,35 @@ impl State {
                 }
             }
         }
+        if coll == "dimensions" || coll == "relationship_dimensions" {
+            let written = self.records.get(coll).and_then(|c| c.get_shared(id));
+            if let Some(r) = written {
+                self.dims.applied(coll, id, &r);
+            }
+        }
+    }
+
+    /// Everything held from `from` toward others in `dimension`: `(to, value)`, ordered by `to` as text.
+    /// A name never seen returns an empty list.
+    pub fn dims_from(&self, from: &str, dimension: &str) -> Vec<(String, i64)> {
+        self.dims.from_rows(from, dimension)
+    }
+
+    /// Everything held toward `to` in `dimension`: `(from, value)`, ordered by `from` as text. A name never
+    /// seen returns an empty list.
+    pub fn dims_toward(&self, to: &str, dimension: &str) -> Vec<(String, i64)> {
+        self.dims.toward_rows(to, dimension)
+    }
+
+    /// The table held and the table the records say are one and the same: the same definitions, the same values
+    /// from either end, the same moving rows, compared by text. Names the first difference, and fails while the
+    /// table is stale.
+    pub fn dims_match_records(&self) -> std::result::Result<(), String> {
+        if self.dims.stale {
+            return Err("the table is stale: the records changed outside the writes the table follows".to_string());
+        }
+        let fresh = crate::dims::table_from_records(self);
+        self.dims.matches(&fresh)
     }
 
     pub fn to_value(&self) -> Value {
@@ -696,6 +749,11 @@ impl State {
             let records = s.records.get_or_insert_with(k.to_string(), || Records::of(k));
             coll.iter().for_each(|(i, r)| records.insert(i.to_string(), r.clone()));
         }
+        // A restore fills the records without `put_new`: the table is marked stale and rebuilt before the
+        // state is handed out, so no reader of `&self` meets it stale.
+        s.dims.stale = true;
+        s.dims = crate::dims::table_from_records(&s);
+        s.dims.stale = false;
         s.validate_references_with_defs(defs)?;
         Ok(s)
     }
