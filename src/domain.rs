@@ -1597,7 +1597,9 @@ pub fn apply(
             active_individual(s, &to)?;
             // Spec 11.2 steps 5-6: clamp, then record the cause and the change actually applied. An absent edge
             // reads as the dimension's initial value; the edge is created only now that an input requires one.
-            let previous = s.rec("relationship_dimensions", &id_of(&from, &to, &dim)).and_then(|r| r.get("value")).and_then(Value::as_int).unwrap_or_else(|| d.get("initial").and_then(Value::as_int).unwrap_or(0));
+            // The previous value comes from the dimension table (crate::dims): the row held, else the
+            // definition's initial. The record id text is built once, for the record write below.
+            let previous = s.dims.held(&from, &to, &dim).unwrap_or_else(|| d.get("initial").and_then(Value::as_int).unwrap_or(0));
             let value = clamp(i_req(p, "value")?, lo, hi);
             let id = id_of(&from, &to, &dim);
             if s.rec("relationship_dimensions", &id).is_some() {
@@ -2201,20 +2203,23 @@ fn dimension_changed(from: &str, to: &str, dim: &str, previous: i64, value: i64,
 /// Applies relationship-dimension decay toward the initial value, each change with its event; run in the
 /// maintenance phase (spec 11.2: "Apply decay at configured intervals", step 6).
 pub fn decay(s: &mut State) -> Vec<Pending> {
-    let mut changes: Vec<(String, String, String, String, i64, i64)> = Vec::new();
-    for (id, r) in s.recs("relationship_dimensions") {
-        let dim = field_str(r, "dimension").to_string();
-        let Some(d) = s.rec("dimensions", &format!("dimension:{dim}")) else { continue };
-        let rate = d.get("decay").and_then(Value::as_int).unwrap_or(0);
-        let initial = d.get("initial").and_then(Value::as_int).unwrap_or(0);
-        let v = r.get("value").and_then(Value::as_int).unwrap_or(initial);
-        if rate > 0 && v != initial {
-            let step = rate.min((v - initial).abs());
-            changes.push((id.clone(), field_str(r, "from").to_string(), field_str(r, "to").to_string(), dim, v, if v > initial { v - step } else { v + step }));
-        }
-    }
+    // The rows that decay, walked in the table's key order -- the order of the records themselves (crate::dims).
+    // Each moves one step toward its initial value, written with its id text, and commits its event; no record
+    // is read.
+    let moving: Vec<(String, (u32, u32, u32))> = s.dims.moving.iter().map(|(k, v)| (k.clone(), *v)).collect();
     let mut out = Vec::new();
-    for (id, from, to, dim, previous, v) in changes {
+    for (id, key) in moving {
+        let (Some(d), Some(previous)) = (s.dims.defs.get(&key.0), s.dims.rows.get(&key).copied()) else { continue };
+        let (Some(from), Some(to), Some(dim)) = (
+            s.dims.names.text(key.1).cloned(),
+            s.dims.names.text(key.2).cloned(),
+            s.dims.names.text(key.0).cloned(),
+        ) else {
+            continue;
+        };
+        let (rate, initial) = (d.decay, d.initial);
+        let step = rate.min((previous - initial).abs());
+        let v = if previous > initial { previous - step } else { previous + step };
         s.update("relationship_dimensions", &id, vec![("value", v.into())]);
         out.push(dimension_changed(&from, &to, &dim, previous, v, REASON_DECAY));
     }

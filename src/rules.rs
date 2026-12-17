@@ -287,9 +287,9 @@ impl Expr {
             }
             Expr::Dimension { from, to, name } => {
                 let (from, to) = (string(from.eval_at(st, ev, depth + 1)?)?, string(to.eval_at(st, ev, depth + 1)?)?);
-                let Some(def) = st.rec("dimensions", &format!("dimension:{name}")) else { return Ok(Value::Unknown) };
-                let initial = def.get("initial").cloned().unwrap_or(Value::Int(0));
-                Ok(st.rec("relationship_dimensions", &format!("dim:{name}:{from}>{to}")).and_then(|r| r.get("value")).cloned().unwrap_or(initial))
+                // The value comes from the dimension table (crate::dims): the row held, else the definition's
+                // initial; a dimension never defined stays unknown.
+                Ok(st.dims.read(&from, &to, name))
             }
             Expr::Belief { holder, fact } => {
                 let (holder, fact) = (string(holder.eval_at(st, ev, depth + 1)?)?, string(fact.eval_at(st, ev, depth + 1)?)?);
