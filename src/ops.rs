@@ -264,7 +264,10 @@ pub(crate) fn expiry(defs: &BTreeMap<String, crate::rules::ResourceDef>, resourc
 pub fn expire_resources(s: &mut State) -> Vec<Pending> {
     let tick = s.tick;
     let mut out = Vec::new();
-    for a in s.accounts.values_mut() {
+    // Only the accounts that hold a credit with an expiry are written (and so copied from the tick's backup).
+    let holders: Vec<String> = s.accounts.iter().filter(|(_, a)| !a.expiring.is_empty()).map(|(id, _)| id.clone()).collect();
+    for id in holders {
+        let Some(a) = s.accounts.get_mut(&id) else { continue };
         let types: Vec<String> = a.expiring.keys().cloned().collect();
         for r in types {
             let quantity = a.expire_due(&r, tick);

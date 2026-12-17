@@ -322,29 +322,56 @@ fn content_validation_rejects_bad_rules() {
 }
 
 #[test]
-fn a_tick_backup_shares_what_the_tick_does_not_write_and_a_write_copies_only_its_collection() {
+fn a_tick_copies_the_records_its_transactions_write_and_no_others() {
+    // EDICT 15.2 ("On failure before commitment, roll back the transaction"), 17 and 26: every tick and every
+    // transaction keeps the state it would go back to, so a copy of the world per transaction makes a tick cost the
+    // world's size times the transactions in it. Here a thousand entities and their accounts, and a tick of two
+    // commands, one of them refused after it began: what the tick did not write is still the same memory as before it.
+    let mut w = World::create(WorldConfig::new("cow", 1), content()).unwrap();
+    for n in 0..1_000 {
+        w.submit_command(&agent(n)).unwrap();
+    }
+    w.step().unwrap();
+    w.step().unwrap();
+    let before = w.state().clone();
+    assert_eq!((before.entities.len(), before.accounts.len()), (1_000, 1_000));
+    let (from, to) = (account_of(&w, "agent:7"), account_of(&w, "agent:8"));
+    let leg = |quantity: i64| Value::map([("from", from.as_str().into()), ("to", to.as_str().into()), ("resource", "example:food".into()), ("quantity", quantity.into())]);
+    w.submit_command(&cmd("host:pay", "core:transfer", leg(2))).unwrap();
+    w.submit_command(&cmd("host:overpay", "core:transfer", leg(2_000))).unwrap();
+    w.step().unwrap();
+    assert_eq!((w.status("host:pay").unwrap().status, w.status("host:overpay").unwrap().status), (Status::Completed, Status::Failed));
+    let now = w.state();
+    assert!(now.entities.shares_with(&before.entities) && now.relationships.shares_with(&before.relationships), "neither was written");
+    let copied: Vec<&str> = now.accounts.values().filter(|a| !std::ptr::eq(*a, &before.accounts[a.id.as_str()])).map(|a| a.id.as_str()).collect();
+    let mut written = vec![from.as_str(), to.as_str()];
+    written.sort();
+    assert_eq!(copied, written, "only the two accounts the transfer wrote were copied");
+}
+
+#[test]
+fn a_tick_backup_shares_what_the_tick_does_not_write_and_a_write_copies_only_what_it_writes() {
     // EDICT 17 ("atomic tick transaction or an equivalent recoverable transaction protocol"): the backup every tick
-    // takes is a State clone; with the domain records held copy-on-write per collection, the clone shares each
-    // collection until the tick first writes it, and copies only that one. A world whose beliefs are the actors'
-    // (NEXUS 7) grows its records many times over, and the tick must not copy all of them every time.
+    // takes is a State clone; with the domain records held copy-on-write, the clone shares each collection, and a
+    // write copies the record written and the path to it. A world whose beliefs are the actors' (NEXUS 7) grows its
+    // records many times over, and neither a tick nor a transaction may copy all of them every time.
     use edict::state::State;
-    use std::sync::Arc;
     let s = |x: &str| nexus::Value::from(x);
     let mut state = State::new("cow", 1);
     state.put_new("things", "b1", "belief", vec![("holder", s("individual:1"))]);
     state.put_new("notes", "f1", "fact", vec![]);
     let backup = state.clone();
-    assert!(Arc::ptr_eq(state.records.get("things").unwrap(), backup.records.get("things").unwrap()), "shared until written");
-    assert!(Arc::ptr_eq(state.records.get("notes").unwrap(), backup.records.get("notes").unwrap()));
+    assert!(state.records["things"].shares_with(&backup.records["things"]), "shared until written");
+    assert!(state.records["notes"].shares_with(&backup.records["notes"]));
     state.collection_mut("things").insert("b2".into(), std::sync::Arc::new(nexus::Value::Null));
-    assert!(!Arc::ptr_eq(state.records.get("things").unwrap(), backup.records.get("things").unwrap()), "the written collection is copied");
-    // Per record: the collection's copy is shallow, and only the record written is copied.
+    assert!(!state.records["things"].shares_with(&backup.records["things"]), "the written collection is its own");
+    // Per record: only the record written is copied.
     let at = |s: &State, id: &str| s.rec("things", id).map(|r| r as *const nexus::Value).unwrap();
     let backup2 = state.clone();
     state.update("things", "b1", vec![("note", 1.into())]);
     assert_ne!(at(&state, "b1"), at(&backup2, "b1"), "the record written is a new allocation");
     assert_eq!(at(&state, "b2"), at(&backup2, "b2"), "a record not written is shared");
-    assert!(Arc::ptr_eq(state.records.get("notes").unwrap(), backup.records.get("notes").unwrap()), "an untouched one is still shared");
+    assert!(state.records["notes"].shares_with(&backup.records["notes"]), "an untouched one is still shared");
     assert!(backup.rec("things", "b2").is_none() && state.rec("things", "b2").is_some(), "the clone keeps what it saw");
     assert_eq!(backup.recs("things").count(), 1);
     // Every State write goes through the copy: put_new and update on a shared collection leave the clone alone.

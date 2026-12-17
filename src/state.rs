@@ -1,7 +1,7 @@
 //! Authoritative world state records and their canonical value forms.
 
 use nexus::message::{req, req_int, req_str};
-use nexus::{ErrorCode, Intent, NexusError, Receipt, Result, Tick, Value};
+use nexus::{ErrorCode, Intent, NexusError, Receipt, Result, SharedMap, Tick, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -246,7 +246,8 @@ const RECEIPT_SEGMENT_MAX: usize = 65_536;
 /// receipt"): every operation id the world has answered, with its payload hash and its receipt. It behaves as a map
 /// from id to [`StoredReceipt`] in id order, and is stored so that a copy costs what the last few writes cost, not
 /// what the world's age does (BA-CAR-001 ED-01, ED-04.T3): sealed segments, immutable and shared by every copy (the
-/// backup a tick takes, a checkpoint the world records), and a small head of recent writes, which each copy owns.
+/// backup a tick or a transaction takes, a checkpoint the world records), and a small head of recent writes, a
+/// [`SharedMap`], of which a write copies only the path to what it writes.
 /// A write goes to the head. A full head is sealed into a segment, and a segment no larger than the one sealed after
 /// it is merged with it into a new segment (the old ones stay with whatever copy shares them) up to a largest size,
 /// so a world with n receipts has O(n / 65,536 + log n) segments and each receipt is copied a bounded number of times
@@ -257,7 +258,7 @@ const RECEIPT_SEGMENT_MAX: usize = 65_536;
 #[derive(Clone, Debug, Default)]
 pub struct Receipts {
     sealed: Vec<std::sync::Arc<ReceiptSegment>>,
-    head: ReceiptSegment,
+    head: SharedMap<String, Option<std::sync::Arc<ReceiptEntry>>>,
     len: usize,
 }
 
@@ -318,7 +319,8 @@ impl Receipts {
         if self.head.len() < RECEIPT_HEAD {
             return;
         }
-        self.sealed.push(std::sync::Arc::new(std::mem::take(&mut self.head)));
+        self.sealed.push(std::sync::Arc::new(self.head.iter().map(|(k, v)| (k.clone(), v.clone())).collect()));
+        self.head.clear();
         while self.sealed.len() >= 2 && {
             let (older, newer) = (self.sealed[self.sealed.len() - 2].len(), self.sealed[self.sealed.len() - 1].len());
             older <= newer && older + newer <= RECEIPT_SEGMENT_MAX
@@ -337,8 +339,14 @@ impl Receipts {
     /// Calls `f` for every receipt in id order: a merge of the segments and the head, the newest holder of an id
     /// winning, a withdrawn id skipped.
     fn walk<'a>(&'a self, mut f: impl FnMut(&'a String, &'a ReceiptEntry)) {
-        let mut sources: Vec<std::iter::Peekable<std::collections::btree_map::Iter<'a, String, Option<std::sync::Arc<ReceiptEntry>>>>> =
-            self.sealed.iter().map(|s| s.iter().peekable()).chain(std::iter::once(self.head.iter().peekable())).collect();
+        type Source<'a> = Box<dyn Iterator<Item = (&'a String, &'a Option<std::sync::Arc<ReceiptEntry>>)> + 'a>;
+        let mut sources: Vec<std::iter::Peekable<Source<'a>>> = self
+            .sealed
+            .iter()
+            .map(|s| Box::new(s.iter()) as Source<'a>)
+            .chain(std::iter::once(Box::new(self.head.iter()) as Source<'a>))
+            .map(Iterator::peekable)
+            .collect();
         loop {
             let mut least: Option<&'a String> = None;
             for src in sources.iter_mut() {
@@ -400,11 +408,15 @@ impl Receipts {
 
     /// The canonical JSON bytes of a segment's entries (a withdrawn entry counts as its id).
     pub fn segment_bytes(seg: &ReceiptSegment) -> usize {
-        seg.iter().map(|(k, v)| v.as_ref().map_or(k.len(), |e| e.json(k).len())).sum()
+        Self::entry_bytes(seg)
+    }
+
+    fn entry_bytes<'a>(entries: impl IntoIterator<Item = (&'a String, &'a Option<std::sync::Arc<ReceiptEntry>>)>) -> usize {
+        entries.into_iter().map(|(k, v)| v.as_ref().map_or(k.len(), |e| e.json(k).len())).sum()
     }
 
     pub fn head_bytes(&self) -> usize {
-        Self::segment_bytes(&self.head)
+        Self::entry_bytes(&self.head)
     }
 }
 
@@ -429,23 +441,23 @@ pub struct State {
     pub next_id: u64,
     pub next_event_seq: u64,
     pub next_sched: u64,
-    pub entities: BTreeMap<String, Entity>,
-    pub accounts: BTreeMap<String, Account>,
-    pub relationships: BTreeMap<String, Relationship>,
+    /// The maps that grow with the world are [`SharedMap`]s: a copy of the state shares them whole, and a write copies
+    /// the entry written and the path to it. Every tick and every transaction keeps a copy to roll back to, so what a
+    /// transaction costs is what it writes, not what the world holds (EDICT 17, 26).
+    pub entities: SharedMap<String, Entity>,
+    pub accounts: SharedMap<String, Account>,
+    pub relationships: SharedMap<String, Relationship>,
     pub rng: BTreeMap<String, RngStream>,
-    pub scheduled: BTreeMap<(Tick, u64), Intent>,
+    pub scheduled: SharedMap<(Tick, u64), Intent>,
     /// Phase-aware scheduled work ordered by (due_tick, phase, priority, sequence) (spec 17, AT-20).
-    pub phase_work: BTreeMap<(Tick, u8, i64, u64), Intent>,
+    pub phase_work: SharedMap<(Tick, u8, i64, u64), Intent>,
     pub receipts: Receipts,
     /// Committed events whose reactions were deferred by a limit.
     pub deferred: Vec<String>,
-    /// Domain records by collection (individuals, places, institutions, ...), each behind an `Arc` so that the
-    /// backup a tick takes (
-    /// [`State::clone`]) shares every collection until the tick first writes it: the first write to a collection
-    /// copies that one and no other ([`State::collection_mut`]). A world whose beliefs are its actors' (NEXUS
-    /// §7) holds many times the records, and a tick must not copy them all (EDICT §17: an equivalent recoverable
-    /// transaction).
-    pub records: BTreeMap<String, std::sync::Arc<BTreeMap<String, std::sync::Arc<Value>>>>,
+    /// Domain records by collection (individuals, places, institutions, ...), shared like the maps above: a world
+    /// whose beliefs are its actors' (NEXUS §7) holds many times the records, and neither a tick nor a transaction
+    /// may copy them all (EDICT §17: an equivalent recoverable transaction).
+    pub records: BTreeMap<String, SharedMap<String, Value>>,
     /// For each resource the content declares `conserved` or with a `conserved_total`: what its accounts held in all,
     /// and how much of it had expired, at the last commitment (EDICT 12.2; BA-CAR-001 ED-03.T1). Derived, not state:
     /// never hashed or exported; rebuilt from the accounts and the journal by a restore. It is a field of the state so
@@ -464,12 +476,12 @@ impl State {
             next_id: 1,
             next_event_seq: 1,
             next_sched: 1,
-            entities: BTreeMap::new(),
-            accounts: BTreeMap::new(),
-            relationships: BTreeMap::new(),
+            entities: SharedMap::new(),
+            accounts: SharedMap::new(),
+            relationships: SharedMap::new(),
             rng: BTreeMap::new(),
-            scheduled: BTreeMap::new(),
-            phase_work: BTreeMap::new(),
+            scheduled: SharedMap::new(),
+            phase_work: SharedMap::new(),
             receipts: Receipts::default(),
             deferred: Vec::new(),
             records: BTreeMap::new(),
@@ -489,25 +501,26 @@ impl State {
     }
 
     pub fn rec(&self, coll: &str, id: &str) -> Option<&Value> {
-        self.records.get(coll).and_then(|c| c.get(id)).map(std::sync::Arc::as_ref)
+        self.records.get(coll).and_then(|c| c.get(id))
     }
 
     pub fn recs(&self, coll: &str) -> impl Iterator<Item = (&String, &Value)> {
-        self.records.get(coll).into_iter().flat_map(|c| c.iter().map(|(k, v)| (k, v.as_ref())))
+        self.records.get(coll).into_iter().flat_map(SharedMap::iter)
     }
 
-    /// The collection `coll`, writable, created when it does not exist. Copy-on-write: the first write in a tick
-    /// makes a shallow copy of the collection if the tick's backup (a [`State::clone`]) shares it (a copy of
-    /// pointers), and a write to one record copies that record only ([`Self::record_mut`]). A collection the tick
-    /// does not write is never copied. Every write to a collection goes through here.
-    pub fn collection_mut(&mut self, coll: &str) -> &mut BTreeMap<String, std::sync::Arc<Value>> {
-        std::sync::Arc::make_mut(self.records.entry(coll.to_string()).or_default())
+    /// The collection `coll`, writable, created when it does not exist. Every write to a collection goes through here;
+    /// a write copies the record written and the path to it when a backup (a [`State::clone`]) shares them.
+    pub fn collection_mut(&mut self, coll: &str) -> &mut SharedMap<String, Value> {
+        if !self.records.contains_key(coll) {
+            self.records.insert(coll.to_string(), SharedMap::new());
+        }
+        self.records.get_mut(coll).expect("held, or created above")
     }
 
     /// The record `id` of collection `coll`, writable: a copy of the record alone when the tick's backup shares it.
     /// `None` when the record does not exist; nothing is created.
     pub fn record_mut(&mut self, coll: &str, id: &str) -> Option<&mut Value> {
-        self.collection_mut(coll).get_mut(id).map(std::sync::Arc::make_mut)
+        self.collection_mut(coll).get_mut(id)
     }
 
     /// Inserts a new record carrying the standard metadata (id, type, ticks, revision, extensions).
@@ -519,7 +532,7 @@ impl State {
         m.insert("updated_tick".into(), self.tick.into());
         m.insert("revision".into(), 1.into());
         m.entry("extensions".to_string()).or_insert_with(|| Value::Map(BTreeMap::new()));
-        self.collection_mut(coll).insert(id.to_string(), std::sync::Arc::new(Value::Map(m)));
+        self.collection_mut(coll).insert(id.to_string(), Value::Map(m));
     }
 
     /// Sets fields on an existing record and bumps its revision. A record that does not exist is not created.
@@ -593,7 +606,7 @@ impl State {
             m.insert("receipts".into(), Value::Map(self.receipts.iter().map(|(k, r)| (k.clone(), receipt_value(r))).collect()));
         }
         m.insert("deferred".into(), Value::List(self.deferred.iter().map(|s| s.as_str().into()).collect()));
-        m.insert("records".into(), Value::Map(self.records.iter().map(|(k, v)| (k.clone(), Value::Map(v.iter().map(|(i, r)| (i.clone(), r.as_ref().clone())).collect()))).collect()));
+        m.insert("records".into(), Value::Map(self.records.iter().map(|(k, v)| (k.clone(), Value::Map(v.iter().map(|(i, r)| (i.clone(), r.clone())).collect()))).collect()));
         Value::Map(m)
     }
 
@@ -671,7 +684,7 @@ impl State {
         }
         for (k, x) in map_of(v, "records")? {
             let coll = x.as_map().ok_or_else(|| bad("collection must be an object"))?;
-            s.records.insert(k.clone(), std::sync::Arc::new(coll.iter().map(|(i, r)| (i.clone(), std::sync::Arc::new(r.clone()))).collect()));
+            s.records.insert(k.clone(), coll.iter().map(|(i, r)| (i.clone(), r.clone())).collect());
         }
         s.validate_references_with_defs(defs)?;
         Ok(s)
@@ -766,8 +779,8 @@ pub fn unknown(id: &str) -> NexusError {
     NexusError::new(ErrorCode::UnknownReference, format!("unknown reference {id}"))
 }
 
-fn map_values<T>(m: &BTreeMap<String, T>, f: impl Fn(&T) -> Value) -> Value {
-    Value::Map(m.iter().map(|(k, v)| (k.clone(), f(v))).collect())
+fn map_values<'a, T: 'a>(m: impl IntoIterator<Item = (&'a String, &'a T)>, f: impl Fn(&T) -> Value) -> Value {
+    Value::Map(m.into_iter().map(|(k, v)| (k.clone(), f(v))).collect())
 }
 
 fn map_of<'a>(v: &'a Value, k: &str) -> Result<&'a BTreeMap<String, Value>> {

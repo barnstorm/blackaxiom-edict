@@ -316,8 +316,8 @@ fn the_same_world_declared_as_data_and_as_commands_has_the_same_hash_and_events(
     // issuer of the grant command when none is named, so the two hosts' grants name each of them. Before
     // BA-CAR-002 ED-R02.T1 the issuer left no trace in the state; the meaning after is that a grant says who
     // gave it.
-    let without_grantor = |records: &std::collections::BTreeMap<String, std::sync::Arc<std::collections::BTreeMap<String, std::sync::Arc<Value>>>>| {
-        records.iter().filter(|(k, _)| k.as_str() != "authority_grants").map(|(k, v)| (k.clone(), (**v).clone())).collect::<Vec<_>>()
+    let without_grantor = |records: &std::collections::BTreeMap<String, nexus::SharedMap<String, Value>>| {
+        records.iter().filter(|(k, _)| k.as_str() != "authority_grants").map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()
     };
     assert_eq!(without_grantor(&c.state().records), without_grantor(&a.state().records));
     let grantors = |w: &edict::World| w.state().recs("authority_grants").map(|(_, g)| g.get("grantor").cloned()).collect::<Vec<_>>();
