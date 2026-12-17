@@ -180,7 +180,7 @@ fn opportunities(state: &State, location: Option<String>, action: Option<String>
             continue;
         }
         let capacity = offer.get("capacity").and_then(Value::as_int);
-        let taken = state.recs("offer_slots").filter(|(_, slot)| text(slot, "offer") == *id).count() as i64;
+        let taken = state.recs_saying("offer_slots", "offer", id).len() as i64;
         out.push(TopologyOpportunity {
             id: id.clone(),
             location: place_id,

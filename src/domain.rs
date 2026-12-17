@@ -532,12 +532,12 @@ fn active_individual(s: &State, id: &str) -> Result<()> {
 }
 
 fn place_load(s: &State, place: &str) -> i64 {
-    s.recs("individuals").filter(|(_, v)| field_str(v, "place_id") == place && field_str(v, "status") != "archived").count() as i64
+    s.recs_saying("individuals", "place_id", place).into_iter().filter(|(_, v)| field_str(v, "status") != "archived").count() as i64
 }
 
 /// Slots taken in an offer.
 fn offer_taken(s: &State, offer: &str) -> i64 {
-    s.recs("offer_slots").filter(|(_, r)| field_str(r, "offer") == offer).count() as i64
+    s.recs_saying("offer_slots", "offer", offer).len() as i64
 }
 
 fn offer_event(s: &State, t: &str, offer: &str, extra: Vec<(&'static str, Value)>) -> Pending {
@@ -561,8 +561,8 @@ fn offer_event(s: &State, t: &str, offer: &str, extra: Vec<(&'static str, Value)
 /// Frees every slot `individual` holds, or only those at places other than `keep_place`.
 fn release_slots(s: &mut State, individual: &str, keep_place: Option<&str>, reason: &str) -> Vec<Pending> {
     let held: Vec<(String, String)> = s
-        .recs("offer_slots")
-        .filter(|(_, r)| field_str(r, "individual") == individual)
+        .recs_saying("offer_slots", "individual", individual)
+        .into_iter()
         .map(|(k, r)| (k.clone(), field_str(r, "offer").to_string()))
         .filter(|(_, offer)| keep_place.map_or(true, |p| s.rec("offers", offer).map_or(true, |o| field_str(o, "place") != p)))
         .collect();
@@ -579,16 +579,8 @@ fn release_slots(s: &mut State, individual: &str, keep_place: Option<&str>, reas
 /// Work a place offers must be taken before it is done: if any offer exists for `action`, the actor must hold a
 /// slot in one of them (ANIMUS 14.3: reserve a limited-capacity opportunity before execution).
 pub fn require_offer_slot(s: &State, action: &str, actor: &str) -> Result<()> {
-    let mut offered = false;
-    for (id, o) in s.recs("offers") {
-        if field_str(o, "action") == action {
-            offered = true;
-            if s.rec("offer_slots", &format!("slot:{id}:{actor}")).is_some() {
-                return Ok(());
-            }
-        }
-    }
-    if offered {
+    let holds_one = s.recs_saying("offer_slots", "individual", actor).into_iter().any(|(_, slot)| s.rec("offers", field_str(slot, "offer")).is_some_and(|o| field_str(o, "action") == action));
+    if !holds_one && !s.recs_saying("offers", "action", action).is_empty() {
         return Err(precondition(format!("{actor} has not taken a place that offers {action}")));
     }
     Ok(())
@@ -662,7 +654,7 @@ pub fn witnesses(s: &State, actor: Option<&str>, subjects: &[String], payload: &
         });
     let mut out: BTreeSet<String> = involved.iter().map(|i| i.to_string()).collect();
     if let Some(pl) = &place {
-        out.extend(s.recs("individuals").filter(|(_, r)| field_str(r, "status") == "active" && field_str(r, "place_id") == pl).map(|(k, _)| k.clone()));
+        out.extend(s.recs_saying("individuals", "place_id", pl).into_iter().filter(|(_, r)| field_str(r, "status") == "active").map(|(k, _)| k.clone()));
     }
     (place, out)
 }

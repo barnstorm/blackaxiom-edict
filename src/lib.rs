@@ -13,6 +13,7 @@ pub mod schema;
 pub mod module;
 pub mod ops;
 pub mod package;
+pub mod records;
 pub mod rules;
 pub mod state;
 pub mod topology;

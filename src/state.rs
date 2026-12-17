@@ -1,5 +1,6 @@
 //! Authoritative world state records and their canonical value forms.
 
+use crate::records::Records;
 use nexus::message::{req, req_int, req_str};
 use nexus::{ErrorCode, Intent, NexusError, Receipt, Result, SharedMap, Tick, Value};
 use sha2::{Digest, Sha256};
@@ -457,7 +458,7 @@ pub struct State {
     /// Domain records by collection (individuals, places, institutions, ...), shared like the maps above: a world
     /// whose beliefs are its actors' (NEXUS §7) holds many times the records, and neither a tick nor a transaction
     /// may copy them all (EDICT §17: an equivalent recoverable transaction).
-    pub records: BTreeMap<String, SharedMap<String, Value>>,
+    pub records: BTreeMap<String, Records>,
     /// For each resource the content declares `conserved` or with a `conserved_total`: what its accounts held in all,
     /// and how much of it had expired, at the last commitment (EDICT 12.2; BA-CAR-001 ED-03.T1). Derived, not state:
     /// never hashed or exported; rebuilt from the accounts and the journal by a restore. It is a field of the state so
@@ -505,14 +506,19 @@ impl State {
     }
 
     pub fn recs(&self, coll: &str) -> impl Iterator<Item = (&String, &Value)> {
-        self.records.get(coll).into_iter().flat_map(SharedMap::iter)
+        self.records.get(coll).into_iter().flat_map(|c| c.iter())
+    }
+
+    /// The records of `coll` whose `field` is the text `said`, in id order.
+    pub fn recs_saying(&self, coll: &str, field: &str, said: &str) -> Vec<(&String, &Value)> {
+        self.records.get(coll).map(|c| c.saying(field, said)).unwrap_or_default()
     }
 
     /// The collection `coll`, writable, created when it does not exist. Every write to a collection goes through here;
     /// a write copies the record written and the path to it when a backup (a [`State::clone`]) shares them.
-    pub fn collection_mut(&mut self, coll: &str) -> &mut SharedMap<String, Value> {
+    pub fn collection_mut(&mut self, coll: &str) -> &mut Records {
         if !self.records.contains_key(coll) {
-            self.records.insert(coll.to_string(), SharedMap::new());
+            self.records.insert(coll.to_string(), Records::of(coll));
         }
         self.records.get_mut(coll).expect("held, or created above")
     }
@@ -684,7 +690,8 @@ impl State {
         }
         for (k, x) in map_of(v, "records")? {
             let coll = x.as_map().ok_or_else(|| bad("collection must be an object"))?;
-            s.records.insert(k.clone(), coll.iter().map(|(i, r)| (i.clone(), r.clone())).collect());
+            let records = s.records.entry(k.clone()).or_insert_with(|| Records::of(k));
+            coll.iter().for_each(|(i, r)| records.insert(i.clone(), r.clone()));
         }
         s.validate_references_with_defs(defs)?;
         Ok(s)
