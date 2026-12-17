@@ -4068,6 +4068,11 @@ impl World {
     /// and schedule consistency.
     pub fn check_invariants(&self) -> Result<()> {
         self.state.validate_references_with_defs(&self.content.resource_defs)?;
+        // The dimension table and the records are one and the same (EDICT-WP1): every reader of the table must
+        // find what the records hold, so the invariants name the first difference rather than trust the table.
+        self.state
+            .dims_match_records()
+            .map_err(|e| bad(&format!("the relationship-dimension table differs from the records: {e}")))?;
         // Addendum 01: collections, windows and pending operations are well formed, and the content invariants hold.
         crate::general::check_storage(&self.state, &self.content)?;
         self.check_content_invariants()?;
