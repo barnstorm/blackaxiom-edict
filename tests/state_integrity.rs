@@ -317,7 +317,7 @@ fn module_checkpoint() -> (World, Value) {
                 ]),
             );
         }
-        records.insert("module_state".into(), Value::Map(module_state));
+        records.insert("module_state".into(), Value::Map(module_state.into()));
     }
     let cp = reseal(&cp);
     (w, cp)

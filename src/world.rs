@@ -10,6 +10,7 @@ use nexus::message::{req, req_int, req_str};
 use nexus::{
     cap, json, ErrorCode, Event, Frontier, Intent, NexusError, Observer, Provider, Receipt, Result, ServiceDescriptor, Status, Tick, Value,
 };
+use nexus::shared::Shared;
 use nexus::provider::{EventPage, ProjectionPage, ValidationResult};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -393,13 +394,13 @@ pub struct LineageRef {
 /// A run of a world's committed events: `events[i]` is the event of sequence `base + i + 1`.
 #[derive(Clone, Copy)]
 struct JournalView<'a> {
-    events: &'a [Event],
+    events: &'a [Shared<Event>],
     base: usize,
 }
 
 impl<'a> JournalView<'a> {
     /// The events after cursor `after` through cursor `end`, if this run holds them all.
-    fn range(&self, after: u64, end: u64) -> Option<&'a [Event]> {
+    fn range(&self, after: u64, end: u64) -> Option<&'a [Shared<Event>]> {
         let lo = (after as usize).checked_sub(self.base)?;
         let hi = (end as usize).checked_sub(self.base)?;
         self.events.get(lo..hi)
@@ -417,7 +418,7 @@ struct LedgerSums {
 
 /// `sums` (what the journal before `journal` recorded, per resource) with the ledger events of `journal` added, for
 /// each resource `content` declares `conserved` or with a `conserved_total`. `Err` names an overflow.
-fn ledger_sums(content: &Content, journal: &[Event], mut sums: BTreeMap<String, LedgerSums>) -> std::result::Result<BTreeMap<String, LedgerSums>, String> {
+fn ledger_sums(content: &Content, journal: &[Shared<Event>], mut sums: BTreeMap<String, LedgerSums>) -> std::result::Result<BTreeMap<String, LedgerSums>, String> {
     for (res, def) in &content.resource_defs {
         if !def.conserved && def.conserved_total.is_none() {
             continue;
@@ -519,14 +520,14 @@ impl LineageIndex {
         self.len += 1;
     }
 
-    fn extend(&mut self, journal: &[Event]) {
+    fn extend(&mut self, journal: &[Shared<Event>]) {
         for e in &journal[self.len.min(journal.len())..] {
             self.push(e);
         }
     }
 
     /// Takes back the entries of `journal[len..]`, the newest first: each is the last of its lists.
-    fn pop_to(&mut self, journal: &[Event], len: usize) {
+    fn pop_to(&mut self, journal: &[Shared<Event>], len: usize) {
         if self.len <= len {
             return;
         }
@@ -562,7 +563,7 @@ pub struct World {
     cfg: WorldConfig,
     content: Content,
     state: State,
-    journal: Vec<Event>,
+    journal: Vec<Shared<Event>>,
     log: Vec<Intent>,
     /// The tick the world was at when it accepted each entry of `log`, in the same order: what a reconstruction of
     /// a past frontier needs to know which commands the world already held there (`query_at_frontier`).
@@ -599,7 +600,7 @@ pub struct World {
     /// deferred reactions, the acceptance of each pending operation, the creation or vacancy of each office). Zero and
     /// empty in every other world (`World::restore_point`; BA-CAR-001 ED-04.T3).
     journal_base: usize,
-    prior_events: BTreeMap<u64, Event>,
+    prior_events: BTreeMap<u64, Shared<Event>>,
     /// In such a reconstruction, what the ledger events of the first `journal_base` events recorded
     /// ([`HistoryPoint::ledger`]); empty in every other world.
     ledger_base: std::result::Result<BTreeMap<String, LedgerSums>, String>,
@@ -867,7 +868,7 @@ impl World {
                     match outcome {
                         Ok(events) => {
                             receipt.event_refs = events.iter().map(|e| e.event_id.clone()).collect();
-                            queue.extend(events.into_iter().map(|e| (e.event_id, 0)));
+                            queue.extend(events.into_iter().map(|e| (e.event_id.clone(), 0)));
                         }
                         Err(e) if e.code == ErrorCode::Internal => return Err(e),
                         Err(e) => {
@@ -954,7 +955,7 @@ impl World {
             Settlement::Resolve(id) => return self.resolve_pending(wid, &id),
         };
         self.state.revision += 1;
-        Ok(self.commit(pend, &[], corr, None)?.into_iter().map(|e| e.event_id).collect())
+        Ok(self.commit(pend, &[], corr, None)?.into_iter().map(|e| e.event_id.clone()).collect())
     }
 
     /// Resolves one pending operation (E7.1): revalidated, then its operation (a content action or a command) runs
@@ -965,7 +966,7 @@ impl World {
         let op = self.state.rec(crate::general::PENDING, id).cloned().ok_or_else(|| state::unknown(id))?;
         let actor = s_of(&op, "actor").to_string();
         let action = s_of(&op, "definition").to_string();
-        let params = op.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new()));
+        let params = op.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new().into()));
         let cause: Vec<String> = Self::latest_event(&self.journal, &self.prior_events, |e| {
             matches!(e.event_type.as_str(), "operation.accepted" | "operation.revealed") && e.subject_ids.first().map(String::as_str) == Some(id)
         })
@@ -985,10 +986,10 @@ impl World {
             }
         }
         let mut committed: Vec<String> = outcome.as_ref().map(|evs| evs.iter().map(|e| e.event_id.clone()).collect()).unwrap_or_default();
-        let mut pend = crate::general::finish(&mut self.state, &self.content, id, outcome.map(|evs| evs.into_iter().map(|e| e.event_id).collect()))?;
+        let mut pend = crate::general::finish(&mut self.state, &self.content, id, outcome.map(|evs| evs.into_iter().map(|e| e.event_id.clone()).collect()))?;
         pend.extend(crate::general::after_resolution(&mut self.state, &self.content, wid)?);
         self.state.revision += 1;
-        committed.extend(self.commit(pend, &cause, Some(id.to_string()), Some(actor))?.into_iter().map(|e| e.event_id));
+        committed.extend(self.commit(pend, &cause, Some(id.to_string()), Some(actor))?.into_iter().map(|e| e.event_id.clone()));
         Ok(committed)
     }
 
@@ -1063,7 +1064,7 @@ impl World {
             }
             // A failed mandatory effect fails the unit.
             let evs = self.transact(&ops, &[], None, None, domain::REASON_RULE)?;
-            committed.extend(evs.into_iter().map(|e| e.event_id));
+            committed.extend(evs.into_iter().map(|e| e.event_id.clone()));
         }
     }
 
@@ -1347,7 +1348,7 @@ impl World {
                         Some(l) if l.active && l.holder == provider => l.epoch,
                         _ => self.decision_leases.grant_scoped(&scope, op, &provider)?.epoch,
                     };
-                    epochs.insert(op.clone(), Value::Int(epoch as i64));
+                    epochs.insert(op.into(), Value::Int(epoch as i64));
                 }
                 let mut r = Receipt::new(&intent.operation_id, Status::Completed);
                 let mut distinct = epochs.values().filter_map(Value::as_int);
@@ -1356,7 +1357,7 @@ impl World {
                         r.authority_revision = Some(format!("epoch:{first}"));
                     }
                 }
-                r.details = Value::map([("epochs", Value::Map(epochs))]);
+                r.details = Value::map([("epochs", Value::Map(epochs.into()))]);
                 Ok(r)
             }
         }
@@ -1400,7 +1401,7 @@ impl World {
         &self.rule_traces
     }
 
-    fn trace_rule(&mut self, rule_id: &str, ev: &Event, outcome: &str, message: &str, events: &[Event]) {
+    fn trace_rule(&mut self, rule_id: &str, ev: &Event, outcome: &str, message: &str, events: &[Shared<Event>]) {
         if self.cfg.diagnostics_enabled {
             self.rule_traces.push(RuleTrace {
                 tick: self.state.tick,
@@ -1497,10 +1498,10 @@ impl World {
     }
 
     pub fn journal_hash(&self) -> String {
-        json::hash(&Value::List(self.journal.iter().map(Event::to_value).collect()))
+        json::hash(&Value::List(self.journal.iter().map(|e| e.to_value()).collect()))
     }
 
-    pub fn events(&self) -> &[Event] {
+    pub fn events(&self) -> &[Shared<Event>] {
         &self.journal
     }
 
@@ -2144,7 +2145,7 @@ impl World {
         for k in keys {
             let intent = self.state.phase_work.remove(&k).unwrap();
             for e in self.execute(&intent)? {
-                queue.push_back((e.event_id, 0));
+                queue.push_back((e.event_id.clone(), 0));
             }
             count += 1;
         }
@@ -2166,7 +2167,7 @@ impl World {
         for key in due {
             let intent = self.state.scheduled.remove(&key).unwrap();
             for e in self.execute(&intent)? {
-                queue.push_back((e.event_id, 0));
+                queue.push_back((e.event_id.clone(), 0));
             }
             executed += 1;
         }
@@ -2185,7 +2186,7 @@ impl World {
         if !exp.is_empty() {
             self.state.revision += 1;
             for e in self.commit(exp, &[], None, None)? {
-                queue.push_back((e.event_id, 0));
+                queue.push_back((e.event_id.clone(), 0));
             }
         }
         executed += self.run_phase_work(tick, Phase::Scheduled, &mut queue)?;
@@ -2196,11 +2197,11 @@ impl World {
         if !dec.is_empty() {
             self.state.revision += 1;
             for e in self.commit(dec, &[], None, None)? {
-                queue.push_back((e.event_id, 0));
+                queue.push_back((e.event_id.clone(), 0));
             }
         }
         for e in self.run_scheduled_rules(tick)? {
-            queue.push_back((e.event_id, 0));
+            queue.push_back((e.event_id.clone(), 0));
         }
         executed += self.run_phase_work(tick, Phase::Periodic, &mut queue)?;
 
@@ -2210,7 +2211,7 @@ impl World {
         if !deliv.is_empty() {
             self.state.revision += 1;
             for e in self.commit(deliv, &[], None, None)? {
-                queue.push_back((e.event_id, 0));
+                queue.push_back((e.event_id.clone(), 0));
             }
         }
         executed += self.run_phase_work(tick, Phase::Information, &mut queue)?;
@@ -2221,7 +2222,7 @@ impl World {
         if !goal_evs.is_empty() {
             self.state.revision += 1;
             for e in self.commit(goal_evs, &[], None, None)? {
-                queue.push_back((e.event_id, 0));
+                queue.push_back((e.event_id.clone(), 0));
             }
         }
         // Spec 10.3: each vacant office's appointment procedure, caused by the event that made it vacant.
@@ -2231,7 +2232,7 @@ impl World {
             self.state.revision += 1;
             for work in appts {
                 for e in self.commit(work.pend, &work.causes, None, None)? {
-                    queue.push_back((e.event_id, 0));
+                    queue.push_back((e.event_id.clone(), 0));
                 }
             }
         }
@@ -2258,7 +2259,7 @@ impl World {
             auto_intents.extend(outputs);
         }
         for e in self.run_modules(&[], None, &mut |m, ctx| m.handle_phase(ctx, "decision"))? {
-            queue.push_back((e.event_id, 0));
+            queue.push_back((e.event_id.clone(), 0));
         }
         executed += self.run_phase_work(tick, Phase::Decision, &mut queue)?;
 
@@ -2328,7 +2329,7 @@ impl World {
             match outcome {
                 Ok(events) => {
                     for e in events {
-                        queue.push_back((e.event_id, 0));
+                        queue.push_back((e.event_id.clone(), 0));
                     }
                     if self.cfg.diagnostics_enabled {
                         self.traces.push(DecisionTrace {
@@ -2382,11 +2383,11 @@ impl World {
 
     /// The event that made `office` vacant: its last `office.vacated`, else its `office.created`. It
     /// authorises what the appointment procedure does with the vacancy (spec 10.3: the event that authorised it).
-    fn vacancy_cause(journal: &[Event], prior: &BTreeMap<u64, Event>, office: &str) -> Option<String> {
+    fn vacancy_cause(journal: &[Shared<Event>], prior: &BTreeMap<u64, Shared<Event>>, office: &str) -> Option<String> {
         Self::latest_event(journal, prior, |e| matches!(e.event_type.as_str(), "office.created" | "office.vacated") && e.subject_ids.first().map(String::as_str) == Some(office))
     }
 
-    fn execute(&mut self, intent: &Intent) -> Result<Vec<Event>> {
+    fn execute(&mut self, intent: &Intent) -> Result<Vec<Shared<Event>>> {
         let reservation_to_hold = if intent.action_type == "core:reserve" {
             match intent.parameters.get("reservation") {
                 None => Ok(None),
@@ -2398,7 +2399,7 @@ impl World {
         let reservation_to_release = if intent.action_type == "core:release" {
             match intent.parameters.get("reservation_id") {
                 None => Ok(None),
-                Some(Value::Str(id)) if !id.is_empty() => Ok(Some(id.clone())),
+                Some(Value::Str(id)) if !id.is_empty() => Ok(Some(id.to_string())),
                 Some(_) => Err(bad("reservation_id must be a non-empty string")),
             }
         } else {
@@ -2551,7 +2552,7 @@ impl World {
     /// Runs `f`, an effect group whose arguments may draw before its transaction begins; if it fails (other than
     /// internally, which fails the whole unit), the random counters are those before it (Addendum 01 ED-A014:
     /// "restore transaction-local state, reservations, random counters, and provisional event IDs").
-    fn with_streams_restored_on_failure(&mut self, f: impl FnOnce(&mut World) -> Result<Vec<Event>>) -> Result<Vec<Event>> {
+    fn with_streams_restored_on_failure(&mut self, f: impl FnOnce(&mut World) -> Result<Vec<Shared<Event>>>) -> Result<Vec<Shared<Event>>> {
         let streams = self.state.rng.clone();
         let out = f(self);
         if out.as_ref().is_err_and(|e| e.code != ErrorCode::Internal) {
@@ -2570,7 +2571,7 @@ impl World {
             Some(Value::Str(c)) => {
                 let n = c.strip_prefix("event:").and_then(|x| x.parse::<u64>().ok());
                 match n {
-                    Some(n) if n >= 1 && n < self.state.next_event_seq => Ok(vec![c.clone()]),
+                    Some(n) if n >= 1 && n < self.state.next_event_seq => Ok(vec![c.to_string()]),
                     Some(_) => Err(NexusError::new(
                         ErrorCode::UnknownReference,
                         format!("cause {c} is not committed yet; the world is at event:{}", self.state.next_event_seq - 1),
@@ -2584,7 +2585,7 @@ impl World {
 
     /// Applies `ops` as one transaction on behalf of `reason` (who makes the change; see
     /// `domain::REASON_*`), every event they commit caused by `causes`, grouped by `corr` and made by `actor`.
-    fn transact(&mut self, ops: &[Op], causes: &[String], corr: Option<String>, actor: Option<String>, reason: &str) -> Result<Vec<Event>> {
+    fn transact(&mut self, ops: &[Op], causes: &[String], corr: Option<String>, actor: Option<String>, reason: &str) -> Result<Vec<Shared<Event>>> {
         // Every command can have several effects before a later effect or invariant fails. The copy-on-write
         // backup covers all of them: no mutating path can commit its earlier writes when the unit is refused.
         let backup = Some(self.state.clone());
@@ -2678,7 +2679,7 @@ impl World {
     }
 
     /// The totals `State::ledger_totals` holds for a state restored with `journal` (expired quantities are read off it).
-    fn rebuild_ledger_totals(content: &Content, st: &mut State, journal: &[Event]) {
+    fn rebuild_ledger_totals(content: &Content, st: &mut State, journal: &[Shared<Event>]) {
         st.ledger_totals.clear();
         for (res, def) in &content.resource_defs {
             if !def.conserved && def.conserved_total.is_none() {
@@ -2693,7 +2694,7 @@ impl World {
         }
     }
 
-    fn commit(&mut self, pend: Vec<ops::Pending>, causes: &[String], corr: Option<String>, actor: Option<String>) -> Result<Vec<Event>> {
+    fn commit(&mut self, pend: Vec<ops::Pending>, causes: &[String], corr: Option<String>, actor: Option<String>) -> Result<Vec<Shared<Event>>> {
         // ED-03.T1 at every commitment point: an operation was refused before this (`Self::transact`); anything else
         // that would break a declared resource's conservation aborts its unit, which rolls back whole.
         let totals = self.ledger_check(&pend).map_err(|m| NexusError::new(ErrorCode::Internal, format!("a commitment would break {m}")))?;
@@ -2716,7 +2717,7 @@ impl World {
             if p.visibility == WITNESSED || (p.visibility == "public" && self.content.witnessed_events.contains(&p.event_type)) {
                 let (place, seen_by) = domain::witnesses(&self.state, actor.as_deref(), &p.subjects, &p.payload, &departed);
                 if p.payload == Value::Null {
-                    p.payload = Value::Map(BTreeMap::new());
+                    p.payload = Value::Map(BTreeMap::new().into());
                 }
                 if let Value::Map(m) = &mut p.payload {
                     m.insert("witnesses".into(), Value::List(seen_by.into_iter().map(Value::from).collect()));
@@ -2726,7 +2727,7 @@ impl World {
             }
             let seq = self.state.next_event_seq;
             self.state.next_event_seq += 1;
-            let ev = Event {
+            let ev = Shared::new(Event {
                 event_id: format!("event:{seq}"),
                 source: source.clone(),
                 sequence: seq,
@@ -2739,7 +2740,7 @@ impl World {
                 correlation_id: corr.clone(),
                 visibility: p.visibility,
                 schema_version: 1,
-            };
+            });
             let index = self.lineage_index.get_mut();
             if index.len == self.journal.len() {
                 index.push(&ev);
@@ -2761,7 +2762,7 @@ impl World {
 
     /// The committed event of sequence `seq`, in this world's journal or, in a reconstruction made for a query, among
     /// the earlier events it kept ([`Self::journal_base`]).
-    fn event_at(&self, seq: u64) -> Option<&Event> {
+    fn event_at(&self, seq: u64) -> Option<&Shared<Event>> {
         match (seq as usize).checked_sub(self.journal_base + 1) {
             Some(i) => self.journal.get(i),
             None => self.prior_events.get(&seq),
@@ -2769,7 +2770,7 @@ impl World {
     }
 
     /// The latest committed event that `pred` accepts, from the journal and then the earlier events kept.
-    fn latest_event(journal: &[Event], prior: &BTreeMap<u64, Event>, pred: impl Fn(&Event) -> bool) -> Option<String> {
+    fn latest_event(journal: &[Shared<Event>], prior: &BTreeMap<u64, Shared<Event>>, pred: impl Fn(&Event) -> bool) -> Option<String> {
         journal.iter().rev().find(|e| pred(e)).or_else(|| prior.values().rev().find(|e| pred(e))).map(|e| e.event_id.clone())
     }
 
@@ -2777,7 +2778,7 @@ impl World {
     /// reactions it deferred, the latest acceptance or reveal of each pending operation (the cause of its resolution),
     /// and the latest creation or vacancy of each office (the cause of an appointment). Found through the lineage
     /// index, so the cost follows those records and not the journal's length.
-    fn prior_events_for(&self, point: &HistoryPoint) -> BTreeMap<u64, Event> {
+    fn prior_events_for(&self, point: &HistoryPoint) -> BTreeMap<u64, Shared<Event>> {
         let len = point.journal_len as u64;
         let mut index = self.lineage_index.borrow_mut();
         index.extend(&self.journal);
@@ -2853,7 +2854,7 @@ impl World {
         }
     }
 
-    fn fire_rule(&mut self, rule: &crate::rules::Rule, ev: &Event, causes: &[String]) -> Result<Vec<Event>> {
+    fn fire_rule(&mut self, rule: &crate::rules::Rule, ev: &Event, causes: &[String]) -> Result<Vec<Shared<Event>>> {
         let verdict = match &rule.condition {
             None => Ok(true),
             Some(c) => c
@@ -2900,7 +2901,7 @@ impl World {
         }
     }
 
-    fn run_scheduled_rules(&mut self, tick: Tick) -> Result<Vec<Event>> {
+    fn run_scheduled_rules(&mut self, tick: Tick) -> Result<Vec<Shared<Event>>> {
         let mut out = Vec::new();
         let synthetic = Event {
             event_id: format!("scheduled:{tick}"),
@@ -2932,7 +2933,7 @@ impl World {
     ///
     /// The trigger is one unit: if it fails, what its rules committed before the failure is put back and nothing is
     /// logged, as for a tick (spec 17).
-    pub fn trigger_host_rules(&mut self, trigger_name: &str, payload: Value) -> Result<Vec<Event>> {
+    pub fn trigger_host_rules(&mut self, trigger_name: &str, payload: Value) -> Result<Vec<Shared<Event>>> {
         let (tick, revision_before) = (self.state.tick, self.state.revision);
         self.commit_points = 0;
         let backup = (self.state.clone(), self.journal.len(), self.modules.clone(), self.rule_traces.len(), self.tick_events);
@@ -2954,7 +2955,7 @@ impl World {
         }
     }
 
-    fn fire_host_rules(&mut self, trigger_name: &str, payload: Value) -> Result<Vec<Event>> {
+    fn fire_host_rules(&mut self, trigger_name: &str, payload: Value) -> Result<Vec<Shared<Event>>> {
         let synthetic = Event {
             event_id: format!("host_trigger:{trigger_name}:{}", self.state.tick),
             source: self.instance_id(),
@@ -3044,7 +3045,7 @@ impl World {
             event_type: act.id.clone(),
             actor_id: Some(ai.actor_id.clone()),
             subject_ids: vec![ai.actor_id.clone()],
-            payload: Value::Map(read),
+            payload: Value::Map(read.into()),
             cause_event_ids: vec![],
             correlation_id: Some(ai.intent_id.clone()),
             visibility: "public".into(),
@@ -3063,11 +3064,11 @@ impl World {
         let mut params = fields.clone();
         params.remove("actor_id");
         for (k, e) in &act.parameters {
-            params.insert(k.clone(), e.eval(state, Some(&ctx))?);
+            params.insert(k.into(), e.eval(state, Some(&ctx))?);
         }
         if act.command == crate::ops::EMIT {
             params.entry("event_type".into()).or_insert_with(|| act.id.as_str().into());
-            params.entry("payload".into()).or_insert_with(|| Value::Map(fields));
+            params.entry("payload".into()).or_insert_with(|| Value::Map(fields.into()));
         }
         // At the start of a scheduled action only its reservations are taken (spec 15.4); the command, the
         // effects and the costs wait for its completion.
@@ -3082,11 +3083,11 @@ impl World {
                     Value::Int(q) if q > 0 => q,
                     _ => return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the quantity of a reservation of {} is not a positive integer", act.id))),
                 };
-                ops.push(Op::Reserve { account, resource: held.resource.clone(), quantity });
+                ops.push(Op::Reserve { account: account.to_string(), resource: held.resource.clone(), quantity });
             }
             return Ok((ops, "default".to_string()));
         }
-        let mut ops = vec![Op::parse(&act.command, &Value::Map(params))?];
+        let mut ops = vec![Op::parse(&act.command, &Value::Map(params.into()))?];
         // Spec 15.2 step 5: the outcome with the action's configured rule. The first alternative whose condition
         // holds names the outcome and supplies its effects; otherwise the action's own effects, "default".
         let mut outcome = "default".to_string();
@@ -3110,7 +3111,7 @@ impl World {
                 Value::Int(q) if q > 0 => q,
                 _ => return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the quantity of a cost of {} is not a positive integer", act.id))),
             };
-            Ok((account, cost.resource.clone(), quantity))
+            Ok((account.to_string(), cost.resource.clone(), quantity))
         };
         if phase != ActionPhase::Start {
             for cost in &act.costs {
@@ -3134,7 +3135,7 @@ impl World {
     /// reserves its required resources now and stores its record (due tick, participants, remaining work,
     /// interruption policy, reservation ids) for its completion at phase 3 of its due tick. An external action is
     /// a task the host carries out, holding its reservations; the result names the outcome whose effects apply.
-    fn start_content_action(&mut self, act: &crate::ActionDef, ai: &AutonomousIntent, causes: &[String], intent_id: &str, reason: &str) -> Result<Vec<Event>> {
+    fn start_content_action(&mut self, act: &crate::ActionDef, ai: &AutonomousIntent, causes: &[String], intent_id: &str, reason: &str) -> Result<Vec<Shared<Event>>> {
         self.with_streams_restored_on_failure(|w| match act.execution_mode {
             crate::rules::ExecutionMode::Immediate => {
                 let (ops, outcome) = w.content_action_ops_phase(act, ai, ActionPhase::Immediate)?;
@@ -3211,7 +3212,7 @@ impl World {
     /// Self::transact with a change made to the state inside the transaction (within), after the operations
     /// applied, and with further events committed with it (extra).
     #[allow(clippy::too_many_arguments)]
-    fn transact_extra(&mut self, ops: Vec<Op>, extra: Vec<ops::Pending>, within: impl FnOnce(&mut State), causes: &[String], corr: Option<String>, actor: Option<String>, reason: &str) -> Result<Vec<Event>> {
+    fn transact_extra(&mut self, ops: Vec<Op>, extra: Vec<ops::Pending>, within: impl FnOnce(&mut State), causes: &[String], corr: Option<String>, actor: Option<String>, reason: &str) -> Result<Vec<Shared<Event>>> {
         let backup = self.state.clone();
         let mut pend = Vec::new();
         for op in &ops {
@@ -3243,7 +3244,7 @@ impl World {
             intent_id: format!("{}:{phase}", record.get("intent_id").and_then(Value::as_str).unwrap_or("")),
             actor_id: record.get("participants").and_then(Value::as_list).and_then(|l| l.first()).and_then(Value::as_str).unwrap_or("").to_string(),
             action_id: record.get("action_id").and_then(Value::as_str).unwrap_or("").to_string(),
-            parameters: record.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+            parameters: record.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new().into())),
             priority: 0,
             due_tick: record.get("due_tick").and_then(Value::as_int).unwrap_or(0),
         }
@@ -3264,7 +3265,7 @@ impl World {
             event_type: act.id.clone(),
             actor_id: Some(ai.actor_id.clone()),
             subject_ids: vec![ai.actor_id.clone()],
-            payload: Value::Map(fields),
+            payload: Value::Map(fields.into()),
             cause_event_ids: vec![],
             correlation_id: Some(ai.intent_id.clone()),
             visibility: "public".into(),
@@ -3282,7 +3283,7 @@ impl World {
             .map(|l| {
                 l.iter()
                     .filter_map(|held| match (held.get("account"), held.get("resource")) {
-                        (Some(Value::Str(a)), Some(Value::Str(r))) => Some(Op::Release { account: a.clone(), resource: r.clone(), quantity: held.get("quantity").and_then(Value::as_int).unwrap_or(0) }),
+                        (Some(Value::Str(a)), Some(Value::Str(r))) => Some(Op::Release { account: a.to_string(), resource: r.to_string(), quantity: held.get("quantity").and_then(Value::as_int).unwrap_or(0) }),
                         _ => None,
                     })
                     .collect()
@@ -3292,7 +3293,7 @@ impl World {
 
     /// Ends a scheduled action (spec 15.4): its end's effects, the release of what it held, its record updated
     /// and the event that says which end, in one transaction.
-    fn end_scheduled_action(&mut self, act: &crate::ActionDef, record: &Value, end: &str, code: Option<ErrorCode>, effects: &[crate::rules::Effect], outcome: Option<&str>) -> Result<Vec<Event>> {
+    fn end_scheduled_action(&mut self, act: &crate::ActionDef, record: &Value, end: &str, code: Option<ErrorCode>, effects: &[crate::rules::Effect], outcome: Option<&str>) -> Result<Vec<Shared<Event>>> {
         let id = record.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let ai = Self::scheduled_intent(record, end);
         let mut ops = self.lifecycle_effects(act, &ai, effects)?;
@@ -3390,7 +3391,7 @@ impl World {
         Ok(ops)
     }
 
-    fn cancel_scheduled_action(&mut self, id: &str) -> Result<Vec<Event>> {
+    fn cancel_scheduled_action(&mut self, id: &str) -> Result<Vec<Shared<Event>>> {
         let record = self.state.rec("scheduled_actions", id).cloned().ok_or_else(|| state::unknown(id))?;
         let causes: Vec<String> = record.get("cause_event_ids").and_then(Value::as_list).map(|l| l.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let actor = record.get("participants").and_then(Value::as_list).and_then(|l| l.first()).and_then(Value::as_str).map(str::to_string);
@@ -3414,7 +3415,7 @@ impl World {
         let flip = |v: &Value| match v {
             Value::Bool(b) => Value::Bool(!*b),
             Value::Int(n) => Value::Int(n.saturating_add(1)),
-            Value::Str(s) => Value::Str(format!("{s}?")),
+            Value::Str(s) => format!("{s}?").into(),
             _ => Value::Bool(true),
         };
         let mut projection = self.state.clone();
@@ -3432,7 +3433,7 @@ impl World {
             changed.collection_mut("beliefs").remove(&id);
         }
         if !observer.unrestricted {
-            let private: Vec<(String, BTreeMap<String, Value>)> = projection.entities.iter().filter(|(_, e)| e.attrs.keys().any(|k| k.starts_with("private."))).map(|(id, e)| (id.clone(), e.attrs.clone())).collect();
+            let private: Vec<(String, BTreeMap<nexus::Text, Value>)> = projection.entities.iter().filter(|(_, e)| e.attrs.keys().any(|k| k.starts_with("private."))).map(|(id, e)| (id.clone(), e.attrs.clone())).collect();
             for (id, attrs) in private {
                 for (k, v) in attrs {
                     if k.starts_with("private.") {
@@ -3489,7 +3490,7 @@ impl World {
     fn external_action_outcome_ops(&self, task: &Value, result: &Value) -> Result<Vec<Op>> {
         let Some(action_id) = task.get("action_id").and_then(Value::as_str) else { return Ok(vec![]) };
         let Some(act) = self.content.actions.iter().find(|a| a.id == action_id) else { return Ok(vec![]) };
-        let parameters = task.get("request").and_then(|r| r.get("parameters")).cloned().unwrap_or(Value::Map(BTreeMap::new()));
+        let parameters = task.get("request").and_then(|r| r.get("parameters")).cloned().unwrap_or(Value::Map(BTreeMap::new().into()));
         let ai = AutonomousIntent { intent_id: task.get("request").and_then(|r| r.get("intent_id")).and_then(Value::as_str).unwrap_or("").to_string(), actor_id: task.get("subject").and_then(Value::as_str).unwrap_or("").to_string(), action_id: act.id.clone(), parameters, priority: 0, due_tick: self.state.tick };
         let (ops, outcome) = Self::content_action_ops_phase_in(&mut self.state.clone(), &self.instance_id(), &act, &ai, ActionPhase::Complete)?;
         if let Some(named) = result.get("outcome").and_then(Value::as_str) {
@@ -3569,7 +3570,7 @@ impl World {
                 for (k, e) in &act.parameters {
                     match e.eval(&mut self.state, Some(&ctx_ev)) {
                         Ok(v) => {
-                            params.insert(k.clone(), v);
+                            params.insert(k.into(), v);
                         }
                         Err(_) => {
                             ok = false;
@@ -3582,7 +3583,7 @@ impl World {
                 }
                 // Spec 14.2 target selection, 14.4: one candidate per matching record, in canonical order, at
                 // most a number of them; the precondition is read with the binding in place.
-                let mut bindings = vec![Value::Map(params.clone())];
+                let mut bindings = vec![Value::Map(params.clone().into())];
                 if let Some(targets) = &act.targets {
                     bindings = self
                         .state
@@ -3591,15 +3592,15 @@ impl World {
                         .take(targets.limit)
                         .map(|(id, _)| {
                             let mut p = params.clone();
-                            p.insert(targets.parameter.clone(), id.as_str().into());
-                            Value::Map(p)
+                            p.insert(targets.parameter.as_str().into(), id.as_str().into());
+                            Value::Map(p.into())
                         })
                         .collect();
                     if act.precondition.is_some() {
                         bindings.retain(|b| {
                             let mut read = b.as_map().cloned().unwrap_or_default();
                             read.insert("actor_id".into(), actor.as_str().into());
-                            let ctx = Event { payload: Value::Map(read), ..ctx_ev.clone() };
+                            let ctx = Event { payload: Value::Map(read.into()), ..ctx_ev.clone() };
                             matches!(act.precondition.as_ref().unwrap().eval(&mut self.state, Some(&ctx)), Ok(Value::Bool(true)))
                         });
                     }
@@ -3643,7 +3644,7 @@ impl World {
                 break;
             }
             let seq: usize = eid.strip_prefix("event:").and_then(|n| n.parse().ok()).ok_or_else(|| internal("bad event id"))?;
-            let ev = self.event_at(seq as u64).cloned().ok_or_else(|| internal("missing event"))?;
+            let ev = self.event_at(seq as u64).ok_or_else(|| internal("missing event"))?;
             // Only the rules this event type triggers, in content order: the index built from the content, or the
             // reference evaluator's scan of every rule (`WorldConfig::reference_rule_evaluator`; E15).
             let triggered: Vec<usize> = if self.cfg.reference_rule_evaluator {
@@ -3651,6 +3652,11 @@ impl World {
             } else {
                 self.rules_by_event.get(&ev.event_type).cloned().unwrap_or_default()
             };
+            let for_modules = !self.modules.ordered.is_empty() && !ev.event_type.starts_with("module.");
+            if triggered.is_empty() && !for_modules {
+                continue;
+            }
+            let ev = ev.clone();
             for ri in triggered {
                 let rule = &self.content.rules[ri];
                 if seen.contains(&(rule.id.clone(), ev.event_id.clone())) {
@@ -3672,20 +3678,20 @@ impl World {
                 let events = self.fire_rule(&rule, &ev, &[ev.event_id.clone()])?;
                 for e in events {
                     if depth + 1 > self.cfg.max_reaction_depth {
-                        deferred.push(e.event_id);
+                        deferred.push(e.event_id.clone());
                     } else {
-                        queue.push_back((e.event_id, depth + 1));
+                        queue.push_back((e.event_id.clone(), depth + 1));
                     }
                 }
             }
-            if !self.modules.ordered.is_empty() && !ev.event_type.starts_with("module.") {
+            if for_modules {
                 let evc = ev.clone();
                 let new = self.run_modules(&[ev.event_id.clone()], ev.correlation_id.clone(), &mut |m, ctx| m.handle_event(ctx, &evc))?;
                 for e in new {
                     if depth + 1 > self.cfg.max_reaction_depth {
-                        deferred.push(e.event_id);
+                        deferred.push(e.event_id.clone());
                     } else {
-                        queue.push_back((e.event_id, depth + 1));
+                        queue.push_back((e.event_id.clone(), depth + 1));
                     }
                 }
             }
@@ -3903,7 +3909,7 @@ impl World {
                     }
                     items.push(Value::map([
                         ("place", pl.clone()),
-                        ("totals", Value::Map(totals.into_iter().map(|(k, v)| (k, Value::Int(v))).collect())),
+                        ("totals", Value::Map(totals.into_iter().map(|(k, v)| (k.into(), Value::Int(v))).collect())),
                     ]));
                 }
             }
@@ -4173,7 +4179,7 @@ impl World {
 
     pub fn export_checkpoint(&self) -> Value {
         let mut body = BTreeMap::new();
-        body.insert("format_version".to_string(), Value::Int(state::FORMAT_VERSION));
+        body.insert("format_version".into(), Value::Int(state::FORMAT_VERSION));
         body.insert("engine_version".into(), state::ENGINE_VERSION.into());
         body.insert("world_id".into(), self.cfg.world_id.as_str().into());
         body.insert("tick".into(), self.state.tick.into());
@@ -4182,7 +4188,7 @@ impl World {
         body.insert("content_hash".into(), self.content.manifest_hash().into());
         body.insert("state".into(), self.state.to_value());
         body.insert("state_hash".into(), self.state.hash().into());
-        body.insert("journal".into(), Value::List(self.journal.iter().map(Event::to_value).collect()));
+        body.insert("journal".into(), Value::List(self.journal.iter().map(|e| e.to_value()).collect()));
         // Each entry is the accepted command with the tick it was accepted at (`accepted_tick`).
         let tick = self.state.tick;
         let log_entries: Vec<Value> = self
@@ -4203,9 +4209,9 @@ impl World {
         // The command fence and the reference module's standing down read them, and the log suffix no longer holds
         // a lease granted before the checkpoint's tick.
         body.insert("decision_leases".into(), Value::List(self.decision_leases.iter().map(lease_value).collect()));
-        let checksum = json::hash(&Value::Map(body.clone()));
+        let checksum = json::hash(&Value::Map(body.clone().into()));
         body.insert("checksum".into(), checksum.into());
-        Value::Map(body)
+        Value::Map(body.into())
     }
 
     /// Records a checkpoint at the current frontier for later historical queries (`query_at`) and returns it. The
@@ -4254,7 +4260,7 @@ impl World {
             Some(Value::Str(s)) => s,
             _ => return Err(bad("checkpoint has no checksum")),
         };
-        if json::hash(&Value::Map(body)) != stored {
+        if json::hash(&Value::Map(body.into())) != stored {
             return Err(bad("checkpoint checksum mismatch"));
         }
         let version = req_int(checkpoint, "format_version")?;
@@ -4281,7 +4287,7 @@ impl World {
             .as_list()
             .ok_or_else(|| bad("journal must be a list"))?
             .iter()
-            .map(Event::from_value)
+            .map(|e| Event::from_value(e).map(Shared::new))
             .collect::<Result<Vec<_>>>()?;
         if journal.len() as u64 != st.next_event_seq - 1 || journal.iter().enumerate().any(|(i, e)| e.sequence != i as u64 + 1) {
             return Err(bad("journal does not match the state cursor"));
@@ -4773,7 +4779,7 @@ impl World {
         causes: &[String],
         corr: Option<String>,
         f: &mut dyn FnMut(&mut dyn Module, &ModuleContext) -> Result<Batch>,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<Vec<Shared<Event>>> {
         let mut registry = std::mem::take(&mut self.modules);
         let mut out = Vec::new();
         for l in registry.ordered.iter_mut() {
@@ -4839,7 +4845,7 @@ fn lineage_subjects(query: &Value, page: &ProjectionPage) -> BTreeSet<String> {
 
 /// Extracts observer-readable causal lineage references for the subjects touched by `query` and `page`, scanning
 /// `journal` (the reference definition [`World::lineage`] reads off its index).
-fn lineage_for_query(journal: &[Event], query: &Value, page: &ProjectionPage, observer: &Observer) -> Vec<LineageRef> {
+fn lineage_for_query(journal: &[Shared<Event>], query: &Value, page: &ProjectionPage, observer: &Observer) -> Vec<LineageRef> {
     let subjects = lineage_subjects(query, page);
     let mut included: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
@@ -4869,7 +4875,7 @@ fn migrate_state(from: i64, v: &mut Value) -> Result<()> {
     match from {
         1 => match v {
             Value::Map(m) => {
-                m.entry("records".to_string()).or_insert_with(|| Value::Map(BTreeMap::new()));
+                m.entry("records".into()).or_insert_with(|| Value::Map(BTreeMap::new().into()));
                 Ok(())
             }
             _ => Err(bad("state must be an object")),
@@ -4879,13 +4885,13 @@ fn migrate_state(from: i64, v: &mut Value) -> Result<()> {
         // Version 4 names a completed external task `completed` (spec 19) where earlier formats wrote `resolved`.
         3 => {
             let Value::Map(m) = v else { return Err(bad("state must be an object")) };
-            let records = m.entry("records".to_string()).or_insert_with(|| Value::Map(BTreeMap::new()));
+            let records = m.entry("records".into()).or_insert_with(|| Value::Map(BTreeMap::new().into()));
             let Value::Map(records) = records else { return Err(bad("records must be an object")) };
             if let Some(Value::Map(tasks)) = records.get_mut("external_tasks") {
                 for task in tasks.values_mut() {
                     if let Value::Map(t) = task {
                         if t.get("status").and_then(Value::as_str) == Some("resolved") {
-                            t.insert("status".to_string(), "completed".into());
+                            t.insert("status".into(), "completed".into());
                         }
                     }
                 }
@@ -4950,7 +4956,7 @@ impl World {
             nexus::SharedQuery::EntityAttr { entity_id, key } => {
                 if key.starts_with("private.") && !observer.unrestricted {
                     Vec::new()
-                } else if let Some(v) = self.state.entities.get(&entity_id).and_then(|e| e.attrs.get(&key)) {
+                } else if let Some(v) = self.state.entities.get(&entity_id).and_then(|e| e.attrs.get(key.as_str())) {
                     vec![Value::map([("value", v.clone())])]
                 } else if let Some(v) = RECORD_COLLECTIONS
                     .iter()
@@ -5024,14 +5030,14 @@ impl World {
                 })
                 .map(|(id, g)| {
                     let mut m = std::collections::BTreeMap::new();
-                    m.insert("id".to_string(), id.as_str().into());
-                    m.insert("holder".to_string(), holder.as_str().into());
+                    m.insert("id".into(), id.as_str().into());
+                    m.insert("holder".into(), holder.as_str().into());
                     for k in ["name", "status", "deadline_tick", "priority"] {
                         if let Some(v) = g.get(k) {
-                            m.insert(k.to_string(), v.clone());
+                            m.insert(k.into(), v.clone());
                         }
                     }
-                    Value::Map(m)
+                    Value::Map(m.into())
                 })
                 .collect(),
             nexus::SharedQuery::Beliefs { holder, subject } => {
@@ -5046,13 +5052,13 @@ impl World {
                         })
                         .map(|(id, b)| {
                             let mut m = std::collections::BTreeMap::new();
-                            m.insert("id".to_string(), id.as_str().into());
+                            m.insert("id".into(), id.as_str().into());
                             for k in ["holder", "subject", "predicate", "value", "confidence", "sources", "fact", "last_channel"] {
                                 if let Some(v) = b.get(k) {
-                                    m.insert(k.to_string(), v.clone());
+                                    m.insert(k.into(), v.clone());
                                 }
                             }
-                            Value::Map(m)
+                            Value::Map(m.into())
                         })
                         .collect()
                 }

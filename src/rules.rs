@@ -160,7 +160,7 @@ impl Expr {
             },
             "map" => {
                 let inner = x.as_map().ok_or_else(|| bad("map must be an object"))?;
-                Ok(Expr::MapOf(inner.iter().map(|(k, v)| Ok((k.clone(), Expr::parse_at(v, depth + 1)?))).collect::<Result<_>>()?))
+                Ok(Expr::MapOf(inner.iter().map(|(k, v)| Ok((k.to_string(), Expr::parse_at(v, depth + 1)?))).collect::<Result<_>>()?))
             }
             "record" => Ok(Expr::Record {
                 collection: collection_name(x, "record")?,
@@ -183,7 +183,7 @@ impl Expr {
                 let collection = collection_name(x, k)?;
                 let filter = match x.get("where") {
                     None => BTreeMap::new(),
-                    Some(Value::Map(w)) => w.iter().map(|(f, e)| Ok((f.clone(), Expr::parse_at(e, depth + 1)?))).collect::<Result<_>>()?,
+                    Some(Value::Map(w)) => w.iter().map(|(f, e)| Ok((f.to_string(), Expr::parse_at(e, depth + 1)?))).collect::<Result<_>>()?,
                     Some(_) => return Err(bad(&format!("{k}.where must be an object of field: value"))),
                 };
                 let limit = match x.get("limit") {
@@ -259,12 +259,12 @@ impl Expr {
             Expr::Attr(e, key) => {
                 let id = string(e.eval_at(st, ev, depth + 1)?)?;
                 let ent = st.entities.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
-                Ok(ent.attrs.get(key).cloned().unwrap_or(Value::Unknown))
+                Ok(ent.attrs.get(key.as_str()).cloned().unwrap_or(Value::Unknown))
             }
             Expr::Derived(e, field) => {
                 let id = string(e.eval_at(st, ev, depth + 1)?)?;
                 let ent = st.entities.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
-                let Some(base) = ent.attrs.get(field).and_then(Value::as_int) else { return Ok(Value::Unknown) };
+                let Some(base) = ent.attrs.get(field.as_str()).and_then(Value::as_int) else { return Ok(Value::Unknown) };
                 Ok(Value::Int(crate::ext::compute_derived(st, &id, field, base, &crate::general::active_rules(st))))
             }
             Expr::Balance(e, res) => {
@@ -276,9 +276,9 @@ impl Expr {
             Expr::MapOf(m) => {
                 let mut out = BTreeMap::new();
                 for (k, e) in m {
-                    out.insert(k.clone(), e.eval_at(st, ev, depth + 1)?);
+                    out.insert(k.into(), e.eval_at(st, ev, depth + 1)?);
                 }
-                Ok(Value::Map(out))
+                Ok(Value::Map(out.into()))
             }
             Expr::Call(op, args) => call(op, args, st, ev, depth),
             Expr::Record { collection, id, field } => {
@@ -329,7 +329,7 @@ fn precondition(m: &str) -> NexusError {
 
 fn string(v: Value) -> Result<String> {
     match v {
-        Value::Str(s) => Ok(s),
+        Value::Str(s) => Ok(s.to_string()),
         _ => Err(precondition("expected a string")),
     }
 }
@@ -465,9 +465,9 @@ impl Effect {
     pub fn instantiate(&self, st: &mut State, ev: &Event) -> Result<Op> {
         let mut params = BTreeMap::new();
         for (k, e) in &self.args {
-            params.insert(k.clone(), e.eval(st, Some(ev))?);
+            params.insert(k.into(), e.eval(st, Some(ev))?);
         }
-        Op::parse(&self.op_type, &Value::Map(params))
+        Op::parse(&self.op_type, &Value::Map(params.into()))
     }
 }
 
@@ -482,7 +482,7 @@ pub fn parse_effects(list: &[Value]) -> Result<Vec<Effect>> {
         let mut args = BTreeMap::new();
         if let Some(a) = e.get("args") {
             for (k, x) in a.as_map().ok_or_else(|| bad("args must be an object"))? {
-                args.insert(k.clone(), Expr::parse(x)?);
+                args.insert(k.to_string(), Expr::parse(x)?);
             }
         }
         effects.push(Effect { op_type: t, args });
@@ -525,7 +525,7 @@ impl Rule {
                     }
                     ("scheduled".to_string(), RuleTrigger::Scheduled { every })
                 } else {
-                    (s.clone(), RuleTrigger::Event(s.clone()))
+                    (s.to_string(), RuleTrigger::Event(s.to_string()))
                 }
             }
             Some(Value::Map(m)) if m.len() == 1 => {
@@ -660,19 +660,19 @@ impl ResourceDef {
 
     pub fn to_value(&self) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("id".to_string(), self.id.as_str().into());
-        m.insert("unit".to_string(), self.unit.as_str().into());
-        m.insert("precision".to_string(), self.precision.into());
-        m.insert("allow_debt".to_string(), self.allow_debt.into());
-        m.insert("max_per_account".to_string(), self.max_per_account.map_or(Value::Null, Value::from));
-        m.insert("expiry_ticks".to_string(), self.expiry_ticks.map_or(Value::Null, Value::from));
+        m.insert("id".into(), self.id.as_str().into());
+        m.insert("unit".into(), self.unit.as_str().into());
+        m.insert("precision".into(), self.precision.into());
+        m.insert("allow_debt".into(), self.allow_debt.into());
+        m.insert("max_per_account".into(), self.max_per_account.map_or(Value::Null, Value::from));
+        m.insert("expiry_ticks".into(), self.expiry_ticks.map_or(Value::Null, Value::from));
         if self.conserved {
-            m.insert("conserved".to_string(), Value::Bool(true));
+            m.insert("conserved".into(), Value::Bool(true));
         }
         if let Some(t) = self.conserved_total {
-            m.insert("conserved_total".to_string(), Value::Int(t));
+            m.insert("conserved_total".into(), Value::Int(t));
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 }
 
@@ -786,7 +786,7 @@ pub struct CostSpec {
 pub struct TargetSpec {
     pub parameter: String,
     pub collection: String,
-    pub r#where: BTreeMap<String, Value>,
+    pub r#where: BTreeMap<nexus::Text, Value>,
     pub limit: usize,
 }
 
@@ -862,7 +862,7 @@ impl ActionDef {
         let mut parameters = BTreeMap::new();
         if let Some(p) = v.get("parameters") {
             for (k, x) in p.as_map().ok_or_else(|| bad("action parameters must be an object"))? {
-                parameters.insert(k.clone(), Expr::parse(x)?);
+                parameters.insert(k.to_string(), Expr::parse(x)?);
             }
         }
         let execution_mode = match v.get("execution_mode") {
@@ -887,7 +887,7 @@ impl ActionDef {
         let mut parameter_types = BTreeMap::new();
         if let Some(t) = v.get("parameter_types") {
             for (k, x) in t.as_map().ok_or_else(|| bad("parameter_types must be an object of parameter: type"))? {
-                parameter_types.insert(k.clone(), ParamType::parse(x.as_str().ok_or_else(|| bad("a parameter type is a string"))?)?);
+                parameter_types.insert(k.to_string(), ParamType::parse(x.as_str().ok_or_else(|| bad("a parameter type is a string"))?)?);
             }
         }
         let targets = match v.get("targets") {
@@ -1044,7 +1044,7 @@ pub struct ReportDef {
     pub severity: String,
     pub title: String,
     pub body: String,
-    pub where_fields: BTreeMap<String, Value>,
+    pub where_fields: BTreeMap<nexus::Text, Value>,
     pub raw: Value,
 }
 
@@ -1062,7 +1062,7 @@ impl ReportDef {
         }
         let where_fields = match v.get("where") {
             None | Some(Value::Null) => BTreeMap::new(),
-            Some(Value::Map(m)) => m.clone(),
+            Some(Value::Map(m)) => m.clone().into_inner(),
             Some(_) => return Err(bad(&format!("report {id}: where must be an object of field to value"))),
         };
         Ok(ReportDef { event_type: req_str(v, "event_type")?, severity, title: text("title"), body: text("body"), where_fields, raw: v.clone(), id })
@@ -1250,47 +1250,47 @@ impl Content {
         let mut rules: Vec<(&String, &Value)> = self.rules.iter().map(|r| (&r.id, &r.raw)).collect();
         rules.sort();
         let mut m = BTreeMap::new();
-        m.insert("resources".to_string(), Value::List(self.resources.iter().map(|r| r.as_str().into()).collect()));
-        m.insert("rules".to_string(), Value::List(rules.into_iter().map(|(_, v)| v.clone()).collect()));
+        m.insert("resources".into(), Value::List(self.resources.iter().map(|r| r.as_str().into()).collect()));
+        m.insert("rules".into(), Value::List(rules.into_iter().map(|(_, v)| v.clone()).collect()));
         if !self.resource_defs.is_empty() {
             m.insert(
-                "resource_defs".to_string(),
+                "resource_defs".into(),
                 Value::List(self.resource_defs.values().map(ResourceDef::to_value).collect()),
             );
         }
         if !self.actions.is_empty() {
-            m.insert("actions".to_string(), Value::List(self.actions.iter().map(|a| a.raw.clone()).collect()));
+            m.insert("actions".into(), Value::List(self.actions.iter().map(|a| a.raw.clone()).collect()));
         }
         if !self.projections.is_empty() {
-            m.insert("projections".to_string(), Value::List(self.projections.iter().map(|p| p.raw.clone()).collect()));
+            m.insert("projections".into(), Value::List(self.projections.iter().map(|p| p.raw.clone()).collect()));
         }
         if !self.conditions.is_empty() {
-            m.insert("conditions".to_string(), Value::List(self.conditions.iter().map(|c| c.raw.clone()).collect()));
+            m.insert("conditions".into(), Value::List(self.conditions.iter().map(|c| c.raw.clone()).collect()));
         }
         if self.rotating_intent_order {
-            m.insert("intent_order".to_string(), "rotating".into());
+            m.insert("intent_order".into(), "rotating".into());
         }
         if !self.reports.is_empty() {
-            m.insert("reports".to_string(), Value::List(self.reports.iter().map(|r| r.raw.clone()).collect()));
+            m.insert("reports".into(), Value::List(self.reports.iter().map(|r| r.raw.clone()).collect()));
         }
         if !self.witnessed_events.is_empty() {
-            m.insert("witnessed_events".to_string(), Value::List(self.witnessed_events.iter().map(|t| t.as_str().into()).collect()));
+            m.insert("witnessed_events".into(), Value::List(self.witnessed_events.iter().map(|t| t.as_str().into()).collect()));
         }
         // Left out when empty, so content written before the sections existed keeps its hash.
         let raws = |l: Vec<&Value>| Value::List(l.into_iter().cloned().collect());
         if !self.collection_defs.is_empty() {
-            m.insert("collections".to_string(), raws(self.collection_defs.iter().map(|d| &d.raw).collect()));
+            m.insert("collections".into(), raws(self.collection_defs.iter().map(|d| &d.raw).collect()));
         }
         if !self.procedures.is_empty() {
-            m.insert("procedures".to_string(), raws(self.procedures.iter().map(|d| &d.raw).collect()));
+            m.insert("procedures".into(), raws(self.procedures.iter().map(|d| &d.raw).collect()));
         }
         if !self.stabilization.is_empty() {
-            m.insert("stabilization".to_string(), raws(self.stabilization.iter().map(|d| &d.raw).collect()));
+            m.insert("stabilization".into(), raws(self.stabilization.iter().map(|d| &d.raw).collect()));
         }
         if !self.invariants.is_empty() {
-            m.insert("invariants".to_string(), raws(self.invariants.iter().map(|d| &d.raw).collect()));
+            m.insert("invariants".into(), raws(self.invariants.iter().map(|d| &d.raw).collect()));
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn manifest_hash(&self) -> String {

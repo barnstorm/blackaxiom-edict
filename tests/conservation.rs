@@ -34,17 +34,17 @@ fn tamper_account_balance(cp: &Value, account: &str, resource: &str, new_balance
     let mut accounts = st.get("accounts").unwrap().as_map().unwrap().clone();
     let mut acct = accounts.get(account).unwrap().as_map().unwrap().clone();
     let mut balances = acct.get("balances").unwrap().as_map().unwrap().clone();
-    balances.insert(resource.to_string(), Value::Int(new_balance));
-    acct.insert("balances".to_string(), Value::Map(balances));
-    accounts.insert(account.to_string(), Value::Map(acct));
-    st.insert("accounts".to_string(), Value::Map(accounts));
-    let st_val = Value::Map(st);
+    balances.insert(resource.into(), Value::Int(new_balance));
+    acct.insert("balances".into(), Value::Map(balances.into()));
+    accounts.insert(account.into(), Value::Map(acct.into()));
+    st.insert("accounts".into(), Value::Map(accounts.into()));
+    let st_val = Value::Map(st.into());
     let new_state_hash = json::hash(&st_val);
-    root.insert("state".to_string(), st_val);
-    root.insert("state_hash".to_string(), Value::Str(new_state_hash));
-    let new_checksum = json::hash(&Value::Map(root.clone()));
-    root.insert("checksum".to_string(), Value::Str(new_checksum));
-    Value::Map(root)
+    root.insert("state".into(), st_val);
+    root.insert("state_hash".into(), Value::Str(new_state_hash.into()));
+    let new_checksum = json::hash(&Value::Map(root.clone().into()));
+    root.insert("checksum".into(), Value::Str(new_checksum.into()));
+    Value::Map(root.into())
 }
 
 /// ED-03.T1 (world side): a multi-leg `core:transfer` commits all legs atomically or none at all.

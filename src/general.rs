@@ -72,7 +72,7 @@ fn only(v: &Value, form: &str, allowed: &[&str]) -> Result<()> {
 fn opt_str(v: &Value, k: &str) -> Result<Option<String>> {
     match v.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.to_string())),
         _ => Err(bad(&format!("{k} must be a non-empty string"))),
     }
 }
@@ -550,7 +550,7 @@ pub fn check_content_invariants(s: &mut State, content: &Content) -> Result<()> 
             None => vec![None],
         };
         for who in subjects {
-            let ev = binding(s.tick, "invariant", who.as_deref().map_or(Value::Map(BTreeMap::new()), |w| Value::map([("entity", w.into())])), who.iter().cloned().collect());
+            let ev = binding(s.tick, "invariant", who.as_deref().map_or(Value::Map(BTreeMap::new().into()), |w| Value::map([("entity", w.into())])), who.iter().cloned().collect());
             match inv.condition.eval(s, Some(&ev)) {
                 Ok(Value::Bool(true)) => {}
                 Ok(other) => {
@@ -732,13 +732,13 @@ fn check_entry(s: &State, content: &Content, coll: &str, def: &CollectionDefinit
 }
 
 /// Puts `item` into an instance whose entry was checked: returns the new items (and keys).
-fn entered(def: &CollectionDefinition, rec: &Value, item: &str, at: usize, key: Option<&str>) -> (Vec<String>, BTreeMap<String, Value>) {
+fn entered(def: &CollectionDefinition, rec: &Value, item: &str, at: usize, key: Option<&str>) -> (Vec<String>, BTreeMap<nexus::Text, Value>) {
     let mut items = list_of(rec, "items");
     let mut keys = rec.get("keys").and_then(Value::as_map).cloned().unwrap_or_default();
     match def.kind {
         CollectionKind::Sequence => items.insert(at, item.to_string()),
         CollectionKind::Keyed => {
-            keys.insert(key.unwrap_or_default().to_string(), item.into());
+            keys.insert(key.unwrap_or_default().into(), item.into());
             items = keys.values().filter_map(|v| v.as_str().map(str::to_string)).collect();
         }
         _ => {
@@ -749,7 +749,7 @@ fn entered(def: &CollectionDefinition, rec: &Value, item: &str, at: usize, key: 
     (items, keys)
 }
 
-fn left(def: &CollectionDefinition, rec: &Value, item: &str) -> Option<(Vec<String>, BTreeMap<String, Value>, usize)> {
+fn left(def: &CollectionDefinition, rec: &Value, item: &str) -> Option<(Vec<String>, BTreeMap<nexus::Text, Value>, usize)> {
     let mut items = list_of(rec, "items");
     let at = items.iter().position(|x| x == item)?;
     items.remove(at);
@@ -760,10 +760,10 @@ fn left(def: &CollectionDefinition, rec: &Value, item: &str) -> Option<(Vec<Stri
     Some((items, keys, at))
 }
 
-fn write_items(s: &mut State, coll: &str, items: Vec<String>, keys: BTreeMap<String, Value>) {
+fn write_items(s: &mut State, coll: &str, items: Vec<String>, keys: BTreeMap<nexus::Text, Value>) {
     let mut fields = vec![("items", Value::List(items.into_iter().map(Value::from).collect()))];
     if !keys.is_empty() || s.rec(COLLECTIONS, coll).and_then(|r| r.get("keys")).is_some() {
-        fields.push(("keys", Value::Map(keys)));
+        fields.push(("keys", Value::Map(keys.into())));
     }
     s.update(COLLECTIONS, coll, fields);
 }
@@ -1274,7 +1274,7 @@ fn submit_operation(s: &mut State, content: &Content, p: &Value) -> Result<Vec<P
             ("actor", actor.as_str().into()),
             ("owner", opt_str(p, "owner")?.unwrap_or_else(|| actor.clone()).into()),
             ("definition", action.as_str().into()),
-            ("parameters", p.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new()))),
+            ("parameters", p.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new().into()))),
             ("targets", Value::List(targets)),
             ("initiation_revision", (s.revision as i64).into()),
             ("account", account.map_or(Value::Null, Value::from)),
@@ -1316,7 +1316,7 @@ fn submit_operation(s: &mut State, content: &Content, p: &Value) -> Result<Vec<P
                 ("window", wid.as_str().into()),
                 ("actor", actor.as_str().into()),
                 ("operation", action.as_str().into()),
-                ("parameters", p.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new()))),
+                ("parameters", p.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new().into()))),
                 ("cost", Value::List(cost.iter().map(|(r, q)| Value::map([("resource", r.as_str().into()), ("quantity", (*q).into())])).collect())),
             ]),
             PUBLIC,
@@ -1500,7 +1500,7 @@ pub fn revalidate(s: &mut State, content: &Content, id: &str) -> Result<()> {
         let mut payload = op.get("parameters").and_then(Value::as_map).cloned().unwrap_or_default();
         payload.insert("operation".into(), id.into());
         payload.insert("actor".into(), text(&op, "actor").into());
-        let b = binding(s.tick, "resume", Value::Map(payload), vec![id.to_string()]);
+        let b = binding(s.tick, "resume", Value::Map(payload.into()), vec![id.to_string()]);
         match cond.eval(s, Some(&b))? {
             Value::Bool(true) => {}
             _ => return Err(precondition(format!("the resume condition of {id} does not hold"))),
@@ -1524,12 +1524,12 @@ pub fn collection_view(s: &State, content: &Content, id: &str, observer: &Observ
     let mut items = list_of(rec, "items");
     let size = items.len() as i64;
     let base = |extra: Vec<(&str, Value)>| {
-        let mut m: BTreeMap<String, Value> = [("id", Value::from(id)), ("definition", def.id.as_str().into()), ("owner", rec.get("owner").cloned().unwrap_or(Value::Null)), ("size", size.into())]
+        let mut m: BTreeMap<nexus::Text, Value> = [("id", Value::from(id)), ("definition", def.id.as_str().into()), ("owner", rec.get("owner").cloned().unwrap_or(Value::Null)), ("size", size.into())]
             .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
+            .map(|(k, v)| (k.into(), v))
             .collect();
-        m.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
-        Value::Map(m)
+        m.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
+        Value::Map(m.into())
     };
     match def.others.as_str() {
         "size" => Some(base(vec![])),

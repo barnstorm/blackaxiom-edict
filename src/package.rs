@@ -59,9 +59,9 @@ impl WorldPackage {
         cfg
     }
 
-    fn body(&self) -> BTreeMap<String, Value> {
+    fn body(&self) -> BTreeMap<nexus::Text, Value> {
         let mut m = BTreeMap::new();
-        m.insert("format".to_string(), PACKAGE_FORMAT.into());
+        m.insert("format".into(), PACKAGE_FORMAT.into());
         m.insert("format_version".into(), PACKAGE_FORMAT_VERSION.into());
         m.insert("engine_version".into(), crate::state::ENGINE_VERSION.into());
         m.insert("package_id".into(), self.package_id.as_str().into());
@@ -86,13 +86,13 @@ impl WorldPackage {
 
     /// Canonical hash of the semantic package contents.
     pub fn package_hash(&self) -> String {
-        json::hash(&Value::Map(self.body()))
+        json::hash(&Value::Map(self.body().into()))
     }
 
     pub fn to_value(&self) -> Value {
         let mut m = self.body();
         m.insert("package_hash".into(), self.package_hash().into());
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<WorldPackage> {
@@ -108,7 +108,7 @@ impl WorldPackage {
         let seed = u64::try_from(req_int(world, "seed")?).map_err(|_| bad("seed must be non-negative"))?;
         let mut p = WorldPackage::new(&req_str(v, "package_id")?, &req_str(v, "version")?, &req_str(world, "world_id")?, seed, profile)?;
         p.content = Content::from_manifest(req(v, "content")?)?;
-        p.initial = InitialRecords::from_value(v.get("initial_records").unwrap_or(&Value::Map(BTreeMap::new())))?;
+        p.initial = InitialRecords::from_value(v.get("initial_records").unwrap_or(&Value::Map(BTreeMap::new().into())))?;
         p.initial.check_profile(&profile)?;
         // Either section may be left out when it holds nothing.
         let empty = Value::List(Vec::new());

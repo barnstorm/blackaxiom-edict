@@ -336,7 +336,7 @@ pub fn apply_simultaneous_attr_writes(s: &mut State, writes: &[(String, String, 
     let tick = s.tick;
     for (ent, key, val) in writes {
         let e = s.entities.get_mut(ent).unwrap();
-        e.attrs.insert(key.clone(), val.clone());
+        e.attrs.insert(key.into(), val.clone());
         e.updated_tick = tick;
         e.revision += 1;
     }
@@ -389,7 +389,7 @@ pub fn model_key(subject: &str, predicate: &str) -> String {
     format!("{subject}|{predicate}")
 }
 
-type ModelUndo = (BTreeMap<String, Value>, BTreeMap<String, Value>, u64, u64, u64);
+type ModelUndo = (BTreeMap<nexus::Text, Value>, BTreeMap<nexus::Text, Value>, u64, u64, u64);
 
 /// A compact, reversible hypothetical model (Addendum 01 E10.2). Its root is built through the provider contract
 /// from the facts one observer may read at one frontier, so it holds nothing that observer could not have asked
@@ -401,9 +401,9 @@ pub struct LightweightModel {
     observer: String,
     frontier: nexus::Frontier,
     /// What the observer read: `subject|predicate` to value.
-    facts: BTreeMap<String, Value>,
+    facts: BTreeMap<nexus::Text, Value>,
     /// What was supposed about what the observer cannot read. Never a reading of the world.
-    sampled: BTreeMap<String, Value>,
+    sampled: BTreeMap<nexus::Text, Value>,
     rng_state: u64,
     rng_draws: u64,
     transitions: u64,
@@ -447,7 +447,7 @@ impl LightweightModel {
         let mut facts = BTreeMap::new();
         for item in &page.items {
             let fact = nexus::Fact::from_value(item)?;
-            facts.insert(model_key(&fact.subject, &fact.predicate), fact.value);
+            facts.insert(model_key(&fact.subject, &fact.predicate).into(), fact.value);
         }
         Ok(LightweightModel {
             rng_state: spec.seed,
@@ -508,7 +508,7 @@ impl LightweightModel {
         }
         let mut next: Vec<(String, i64, bool)> = Vec::new();
         for (key, amount) in &a.changes {
-            let read = self.facts.contains_key(key);
+            let read = self.facts.contains_key(key.as_str());
             let cur = next.iter().rev().find(|(k, ..)| k == key).map(|(_, v, _)| *v).or_else(|| self.int(key)).ok_or_else(|| unknown(key))?;
             let value = cur.checked_add(*amount).ok_or_else(|| bad("model overflow"))?;
             if value < 0 {
@@ -518,7 +518,7 @@ impl LightweightModel {
         }
         self.remember();
         for (key, value, read) in next {
-            if read { &mut self.facts } else { &mut self.sampled }.insert(key, Value::Int(value));
+            if read { &mut self.facts } else { &mut self.sampled }.insert(key.into(), Value::Int(value));
         }
         self.transitions += 1;
         Ok(())
@@ -542,7 +542,7 @@ impl LightweightModel {
     /// could have with the model's own stream (E10.3). What is supposed is kept apart from what was read, and is
     /// never an observation of the world. Returns what was supposed, in key order.
     pub fn sample(&mut self) -> Result<Vec<(String, Value)>> {
-        let open: Vec<(String, Vec<Value>)> = self.spec.unknowns.iter().filter(|(k, _)| !self.facts.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let open: Vec<(String, Vec<Value>)> = self.spec.unknowns.iter().filter(|(k, _)| !self.facts.contains_key(k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
         if open.is_empty() {
             return Err(NexusError::new(ErrorCode::Unsupported, "the model declares nothing the observer cannot read"));
         }
@@ -550,7 +550,7 @@ impl LightweightModel {
         let mut out = Vec::new();
         for (key, pool) in open {
             let v = pool[self.draw(pool.len() as u64) as usize].clone();
-            self.sampled.insert(key.clone(), v.clone());
+            self.sampled.insert(key.as_str().into(), v.clone());
             out.push((key, v));
         }
         Ok(out)
@@ -564,8 +564,8 @@ impl LightweightModel {
             ("tick", self.frontier.tick.into()),
             ("revision", self.frontier.revision.0.as_str().into()),
             ("cursor", (self.frontier.cursor as i64).into()),
-            ("facts", Value::Map(self.facts.clone())),
-            ("sampled", Value::Map(self.sampled.clone())),
+            ("facts", Value::Map(self.facts.clone().into())),
+            ("sampled", Value::Map(self.sampled.clone().into())),
         ])
     }
 

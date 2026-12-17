@@ -63,7 +63,7 @@ fn a_world_action_chosen_by_the_reference_procedure_applies_its_authored_effects
     // The setup commands run in phase 2 of tick 1, so the foragers have their goals when phase 6 of tick 1 decides.
     let w = load(5);
     assert_eq!(w.tick(), 1);
-    let new: Vec<&nexus::Event> = w.events().iter().collect();
+    let new: Vec<&nexus::Event> = w.events().iter().map(|e| &**e).collect();
     let foraged: Vec<&&nexus::Event> = new.iter().filter(|e| e.event_type == "example:forage").collect();
     assert_eq!(foraged.len(), 2, "each forager's action committed its default event type: {:?}", new.iter().map(|e| &e.event_type).collect::<Vec<_>>());
     assert_eq!(w.state().accounts["account:pantry"].balance("example:food"), 3, "each action's own effect took one unit");

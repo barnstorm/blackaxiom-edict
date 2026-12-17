@@ -64,7 +64,7 @@ fn facts(w: &World, frontier: Option<&nexus::Frontier>, observer: &Observer) -> 
 }
 
 fn all(w: &World) -> String {
-    json::encode(&Value::List(w.events().iter().map(nexus::Event::to_value).collect()))
+    json::encode(&Value::List(w.events().iter().map(|e| e.to_value()).collect()))
 }
 
 #[test]
@@ -115,8 +115,8 @@ fn a_concealed_fact_never_leaves_through_a_restricted_observer() {
     for id in ["c:move", "c:fix"] {
         assert_eq!(w.command_status(id).unwrap().status, Status::Completed, "{}", w.command_status(id).unwrap().message);
     }
-    let seen = |o: &Observer| -> Vec<nexus::Event> { w.read_events(nexus::journal::WORLD, 0, None, &EventFilter::any(), o, 10_000).unwrap().events };
-    let text = |evs: &[nexus::Event]| json::encode(&Value::List(evs.iter().map(nexus::Event::to_value).collect()));
+    let seen = |o: &Observer| -> Vec<nexus::Shared<nexus::Event>> { w.read_events(nexus::journal::WORLD, 0, None, &EventFilter::any(), o, 10_000).unwrap().events };
+    let text = |evs: &[nexus::Shared<nexus::Event>]| json::encode(&Value::List(evs.iter().map(|e| e.to_value()).collect()));
     let scout_sees = text(&seen(&scout));
     // (An assertion's event names the fact and not its value; a change of value carries the new value.)
     for hidden in ["fact:cache", "in the well", "fact:password", "fact:password2"] {
@@ -149,7 +149,7 @@ fn a_concealed_fact_told_over_a_channel_is_read_by_who_was_told() {
     assert_eq!(w.command_status("c:tell").unwrap().status, Status::Completed);
     let bystander = Observer::scoped("person:other", &[]);
     let told = Observer::scoped("person:scout", &[&edict::domain::belief_policy("person:scout")]);
-    let seen = |o: &Observer| json::encode(&Value::List(w.read_events(nexus::journal::WORLD, 0, None, &EventFilter::any(), o, 10_000).unwrap().events.iter().map(nexus::Event::to_value).collect()));
+    let seen = |o: &Observer| json::encode(&Value::List(w.read_events(nexus::journal::WORLD, 0, None, &EventFilter::any(), o, 10_000).unwrap().events.iter().map(|e| e.to_value()).collect()));
     assert!(all(&w).contains("information.delivered") && all(&w).contains("under the oak"));
     assert!(!seen(&bystander).contains("under the oak") && !seen(&bystander).contains("fact:cache"));
     assert!(seen(&told).contains("under the oak"));

@@ -105,7 +105,7 @@ impl T {
     }
 
     fn events_of(&self, ty: &str) -> Vec<&nexus::Event> {
-        self.w.events().iter().filter(|e| e.event_type == ty).collect()
+        self.w.events().iter().filter(|e| e.event_type == ty).map(|e| &**e).collect()
     }
 
     fn last(&self, ty: &str, f: impl Fn(&Value) -> bool) -> Option<&nexus::Event> {
@@ -159,7 +159,7 @@ fn a_dimension_change_records_the_earlier_value_and_the_change_applied() {
     let v = edict::builtin_vocabulary();
     let fields: Vec<Value> = v.get(nexus::SymbolKind::Event, "relationship.dimension_changed").unwrap().definition.get("fields").and_then(Value::as_list).unwrap().iter().map(|f| f.get("name").unwrap().clone()).collect();
     let declared: std::collections::BTreeSet<String> = fields.iter().map(|f| f.as_str().unwrap().to_string()).collect();
-    let committed: std::collections::BTreeSet<String> = e.as_map().unwrap().keys().cloned().collect();
+    let committed: std::collections::BTreeSet<String> = e.as_map().unwrap().keys().map(|k| k.to_string()).collect();
     assert_eq!(declared, committed);
     t.w.check_invariants().unwrap();
 }

@@ -97,7 +97,7 @@ pub const RECORD_FAMILIES: &[(&str, &str)] = &[
 ];
 
 fn object(pairs: Vec<(&str, Value)>) -> Value {
-    Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    Value::Map(pairs.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
 
 fn field_type(kind: &str) -> nexus::FieldType {

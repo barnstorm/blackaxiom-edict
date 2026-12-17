@@ -50,7 +50,7 @@ impl Phase {
 pub struct Entity {
     pub id: String,
     pub etype: String,
-    pub attrs: BTreeMap<String, Value>,
+    pub attrs: BTreeMap<nexus::Text, Value>,
     pub active: bool,
     pub created_tick: Tick,
     pub updated_tick: Tick,
@@ -160,7 +160,7 @@ pub struct Relationship {
     pub kind: String,
     pub from: String,
     pub to: String,
-    pub attrs: BTreeMap<String, Value>,
+    pub attrs: BTreeMap<nexus::Text, Value>,
     pub created_tick: Tick,
 }
 
@@ -224,7 +224,7 @@ impl ReceiptEntry {
 
     fn json(&self, id: &str) -> &str {
         self.json.get_or_init(|| {
-            let mut out = nexus::json::encode(&Value::Str(id.to_string()));
+            let mut out = nexus::json::encode(&Value::Str(id.into()));
             out.push(':');
             out.push_str(&nexus::json::encode(&receipt_value(&self.receipt)));
             out
@@ -458,7 +458,7 @@ pub struct State {
     /// Domain records by collection (individuals, places, institutions, ...), shared like the maps above: a world
     /// whose beliefs are its actors' (NEXUS §7) holds many times the records, and neither a tick nor a transaction
     /// may copy them all (EDICT §17: an equivalent recoverable transaction).
-    pub records: BTreeMap<String, Records>,
+    pub records: SharedMap<String, Records>,
     /// For each resource the content declares `conserved` or with a `conserved_total`: what its accounts held in all,
     /// and how much of it had expired, at the last commitment (EDICT 12.2; BA-CAR-001 ED-03.T1). Derived, not state:
     /// never hashed or exported; rebuilt from the accounts and the journal by a restore. It is a field of the state so
@@ -485,7 +485,7 @@ impl State {
             phase_work: SharedMap::new(),
             receipts: Receipts::default(),
             deferred: Vec::new(),
-            records: BTreeMap::new(),
+            records: SharedMap::new(),
             ledger_totals: BTreeMap::new(),
         }
     }
@@ -531,26 +531,29 @@ impl State {
 
     /// Inserts a new record carrying the standard metadata (id, type, ticks, revision, extensions).
     pub fn put_new(&mut self, coll: &str, id: &str, rtype: &str, fields: Vec<(&str, Value)>) {
-        let mut m: BTreeMap<String, Value> = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let mut m: BTreeMap<nexus::Text, Value> = fields.into_iter().map(|(k, v)| (k.into(), v)).collect();
         m.insert("id".into(), id.into());
         m.insert("type".into(), rtype.into());
         m.insert("created_tick".into(), self.tick.into());
         m.insert("updated_tick".into(), self.tick.into());
         m.insert("revision".into(), 1.into());
-        m.entry("extensions".to_string()).or_insert_with(|| Value::Map(BTreeMap::new()));
-        self.collection_mut(coll).insert(id.to_string(), Value::Map(m));
+        m.entry("extensions".into()).or_insert_with(|| Value::Map(BTreeMap::new().into()));
+        self.collection_mut(coll).insert(id.to_string(), Value::Map(m.into()));
     }
 
     /// Sets fields on an existing record and bumps its revision. A record that does not exist is not created.
     pub fn update(&mut self, coll: &str, id: &str, fields: Vec<(&str, Value)>) {
         let tick = self.tick;
-        if let Some(Value::Map(m)) = self.record_mut(coll, id) {
-            for (k, v) in fields {
-                m.insert(k.to_string(), v);
-            }
-            m.insert("updated_tick".into(), tick.into());
+        if let Some(Value::Map(m)) = self.collection_mut(coll).get_mut_for(id, &fields) {
+            let m = &mut **m;
             let r = m.get("revision").and_then(Value::as_int).unwrap_or(0);
-            m.insert("revision".into(), (r + 1).into());
+            for (k, v) in fields.into_iter().chain([("updated_tick", tick.into()), ("revision", (r + 1).into())]) {
+                // A field that is there keeps its name, which need not be made again.
+                match m.get_mut(k) {
+                    Some(held) => *held = v,
+                    None => drop(m.insert(k.into(), v)),
+                }
+            }
         }
     }
 
@@ -566,7 +569,7 @@ impl State {
 
     fn value(&self, with_receipts: bool) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("world_id".to_string(), self.world_id.as_str().into());
+        m.insert("world_id".into(), self.world_id.as_str().into());
         m.insert("tick".into(), self.tick.into());
         m.insert("revision".into(), (self.revision as i64).into());
         m.insert("seed".into(), (self.seed as i64).into());
@@ -609,11 +612,11 @@ impl State {
             );
         }
         if with_receipts {
-            m.insert("receipts".into(), Value::Map(self.receipts.iter().map(|(k, r)| (k.clone(), receipt_value(r))).collect()));
+            m.insert("receipts".into(), Value::Map(self.receipts.iter().map(|(k, r)| (k.into(), receipt_value(r))).collect()));
         }
         m.insert("deferred".into(), Value::List(self.deferred.iter().map(|s| s.as_str().into()).collect()));
-        m.insert("records".into(), Value::Map(self.records.iter().map(|(k, v)| (k.clone(), Value::Map(v.iter().map(|(i, r)| (i.clone(), r.clone())).collect()))).collect()));
-        Value::Map(m)
+        m.insert("records".into(), Value::Map(self.records.iter().map(|(k, v)| (k.into(), Value::Map(v.iter().map(|(i, r)| (i.into(), r.clone())).collect()))).collect()));
+        Value::Map(m.into())
     }
 
     /// The canonical state hash: SHA-256 of the canonical JSON of [`Self::to_value`] (`nexus::json::hash`), computed
@@ -622,8 +625,8 @@ impl State {
     /// each keeps ([`Receipts`]). The same bytes, so the same hash.
     pub fn hash(&self) -> String {
         let Value::Map(mut rest) = self.to_value_without_receipts() else { unreachable!("a state is an object") };
-        let after: BTreeMap<String, Value> = rest.split_off("receipts");
-        let (head, tail) = (nexus::json::encode(&Value::Map(rest)), nexus::json::encode(&Value::Map(after)));
+        let after: BTreeMap<nexus::Text, Value> = rest.split_off("receipts");
+        let (head, tail) = (nexus::json::encode(&Value::Map(rest)), nexus::json::encode(&Value::Map(after.into())));
         let mut h = Sha256::new();
         h.update(&head.as_bytes()[..head.len() - 1]);
         if head.len() > 2 {
@@ -656,16 +659,16 @@ impl State {
         s.next_event_seq = u("next_event_seq")?;
         s.next_sched = u("next_sched")?;
         for (k, x) in map_of(v, "entities")? {
-            s.entities.insert(k.clone(), entity_from(x)?);
+            s.entities.insert(k.to_string(), entity_from(x)?);
         }
         for (k, x) in map_of(v, "accounts")? {
-            s.accounts.insert(k.clone(), account_from(x)?);
+            s.accounts.insert(k.to_string(), account_from(x)?);
         }
         for (k, x) in map_of(v, "relationships")? {
-            s.relationships.insert(k.clone(), relationship_from(x)?);
+            s.relationships.insert(k.to_string(), relationship_from(x)?);
         }
         for (k, x) in map_of(v, "rng")? {
-            s.rng.insert(k.clone(), RngStream { state: req_int(x, "state")? as u64, draws: req_int(x, "draws")? as u64 });
+            s.rng.insert(k.to_string(), RngStream { state: req_int(x, "state")? as u64, draws: req_int(x, "draws")? as u64 });
         }
         for x in list_of(v, "scheduled")? {
             s.scheduled.insert((req_int(x, "tick")?, req_int(x, "seq")? as u64), Intent::from_value(req(x, "intent")?)?);
@@ -681,7 +684,7 @@ impl State {
         }
         for (k, x) in map_of(v, "receipts")? {
             s.receipts.insert(
-                k.clone(),
+                k.to_string(),
                 StoredReceipt { payload_hash: req_str(x, "hash")?, receipt: Receipt::from_value(req(x, "receipt")?)? },
             );
         }
@@ -690,8 +693,8 @@ impl State {
         }
         for (k, x) in map_of(v, "records")? {
             let coll = x.as_map().ok_or_else(|| bad("collection must be an object"))?;
-            let records = s.records.entry(k.clone()).or_insert_with(|| Records::of(k));
-            coll.iter().for_each(|(i, r)| records.insert(i.clone(), r.clone()));
+            let records = s.records.get_or_insert_with(k.to_string(), || Records::of(k));
+            coll.iter().for_each(|(i, r)| records.insert(i.to_string(), r.clone()));
         }
         s.validate_references_with_defs(defs)?;
         Ok(s)
@@ -787,10 +790,10 @@ pub fn unknown(id: &str) -> NexusError {
 }
 
 fn map_values<'a, T: 'a>(m: impl IntoIterator<Item = (&'a String, &'a T)>, f: impl Fn(&T) -> Value) -> Value {
-    Value::Map(m.into_iter().map(|(k, v)| (k.clone(), f(v))).collect())
+    Value::Map(m.into_iter().map(|(k, v)| (k.into(), f(v))).collect())
 }
 
-fn map_of<'a>(v: &'a Value, k: &str) -> Result<&'a BTreeMap<String, Value>> {
+fn map_of<'a>(v: &'a Value, k: &str) -> Result<&'a BTreeMap<nexus::Text, Value>> {
     req(v, k)?.as_map().ok_or_else(|| bad(&format!("{k} must be an object")))
 }
 
@@ -799,18 +802,18 @@ fn list_of<'a>(v: &'a Value, k: &str) -> Result<&'a [Value]> {
 }
 
 fn ints(m: &BTreeMap<String, i64>) -> Value {
-    Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())
+    Value::Map(m.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect())
 }
 
 fn ints_from(v: &Value, k: &str) -> Result<BTreeMap<String, i64>> {
-    map_of(v, k)?.iter().map(|(k, x)| Ok((k.clone(), x.as_int().ok_or_else(|| bad("expected integer"))?))).collect()
+    map_of(v, k)?.iter().map(|(k, x)| Ok((k.into(), x.as_int().ok_or_else(|| bad("expected integer"))?))).collect()
 }
 
 fn entity_value(e: &Entity) -> Value {
     Value::map([
         ("id", e.id.as_str().into()),
         ("type", e.etype.as_str().into()),
-        ("attrs", Value::Map(e.attrs.clone())),
+        ("attrs", Value::Map(e.attrs.clone().into())),
         ("active", e.active.into()),
         ("created_tick", e.created_tick.into()),
         ("updated_tick", e.updated_tick.into()),
@@ -846,10 +849,10 @@ fn account_value(a: &Account) -> Value {
     if !a.expiring.is_empty() {
         let credits = a.expiring.iter().map(|(r, l)| {
             let l = l.iter().map(|(t, q)| Value::map([("expires_tick", (*t).into()), ("quantity", (*q).into())]));
-            (r.clone(), Value::List(l.collect()))
+            (r.into(), Value::List(l.collect()))
         });
         if let Value::Map(m) = &mut v {
-            m.insert("expiring".to_string(), Value::Map(credits.collect()));
+            m.insert("expiring".into(), Value::Map(credits.collect()));
         }
     }
     v
@@ -862,7 +865,7 @@ fn expiring_from(v: &Value) -> Result<BTreeMap<String, Vec<(Tick, i64)>>> {
         .map(|(r, l)| {
             let l = l.as_list().ok_or_else(|| bad("expiring credits must be a list"))?;
             let credits = l.iter().map(|c| Ok((req_int(c, "expires_tick")?, req_int(c, "quantity")?))).collect::<Result<Vec<_>>>()?;
-            Ok((r.clone(), credits))
+            Ok((r.into(), credits))
         })
         .collect()
 }
@@ -887,7 +890,7 @@ fn relationship_value(r: &Relationship) -> Value {
         ("kind", r.kind.as_str().into()),
         ("from", r.from.as_str().into()),
         ("to", r.to.as_str().into()),
-        ("attrs", Value::Map(r.attrs.clone())),
+        ("attrs", Value::Map(r.attrs.clone().into())),
         ("created_tick", r.created_tick.into()),
     ])
 }

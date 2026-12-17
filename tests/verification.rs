@@ -497,7 +497,7 @@ fn generated_sequences_keep_conservation_integrity_lifecycles_noninterference_an
 
 /// The reference lineage: a scan of the journal in sequence order, taking each readable event that names a subject
 /// or names as a cause an event already taken.
-fn lineage_by_scan(journal: &[nexus::Event], subjects: &[&str], obs: &Observer) -> Vec<String> {
+fn lineage_by_scan(journal: &[nexus::Shared<nexus::Event>], subjects: &[&str], obs: &Observer) -> Vec<String> {
     let mut taken: std::collections::BTreeSet<String> = Default::default();
     let mut out = Vec::new();
     for e in journal {

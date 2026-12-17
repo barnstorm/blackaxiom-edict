@@ -81,7 +81,7 @@ fn accounts(t: &mut T) {
 }
 
 fn m(pairs: Vec<(&str, Value)>) -> Value {
-    Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    Value::Map(pairs.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
 
 /// ED-R02.T1: appointment and decision authority are validated (spec 10.3 "Use eligibility ... available
@@ -209,7 +209,7 @@ fn ed_r02_t2_t3_institutional_procedures_record_participants_deadlines_and_refus
         t.run("core:create_individual", m(vec![("id", s(who)), ("display_name", s(who))]));
         t.run("core:add_member", m(vec![("institution", s("inst:tribe")), ("individual", s(who)), ("weight", weight.into())]));
     }
-    let votes = |pairs: Vec<(&str, &str)>| Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), s(v))).collect());
+    let votes = |pairs: Vec<(&str, &str)>| Value::Map(pairs.into_iter().map(|(k, v)| (k.into(), s(v))).collect());
     let decide = |t: &mut T, proposal: &str, procedure: &str, votes: Value| {
         t.run("core:institution_decide", m(vec![("institution", s("inst:tribe")), ("proposal", s(proposal)), ("procedure", s(procedure)), ("votes", votes)]))
     };

@@ -84,7 +84,7 @@ pub const EMIT: &str = "core:emit";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    CreateEntity { id: Option<String>, etype: String, attrs: BTreeMap<String, Value> },
+    CreateEntity { id: Option<String>, etype: String, attrs: BTreeMap<nexus::Text, Value> },
     SetAttr { entity: String, key: String, value: Value },
     ArchiveEntity { entity: String, transfer_to: Option<String> },
     CreateAccount { id: Option<String>, owner: String },
@@ -95,7 +95,7 @@ pub enum Op {
     TransferLegs(Vec<(String, String, String, i64)>),
     Reserve { account: String, resource: String, quantity: i64 },
     Release { account: String, resource: String, quantity: i64 },
-    Relate { id: Option<String>, kind: String, from: String, to: String, attrs: BTreeMap<String, Value> },
+    Relate { id: Option<String>, kind: String, from: String, to: String, attrs: BTreeMap<nexus::Text, Value> },
     Unrelate { id: String },
     Emit { event_type: String, payload: Value, subjects: Vec<String>, visibility: String },
     Domain { command: String, params: Value },
@@ -118,7 +118,7 @@ fn pending(t: &str, subjects: &[&str], payload: Value) -> Pending {
 
 pub(crate) fn p_str(p: &Value, k: &str) -> Result<String> {
     match p.get(k) {
-        Some(Value::Str(s)) if !s.is_empty() => Ok(s.clone()),
+        Some(Value::Str(s)) if !s.is_empty() => Ok(s.to_string()),
         _ => Err(bad(&format!("parameter {k:?} must be a non-empty string"))),
     }
 }
@@ -126,7 +126,7 @@ pub(crate) fn p_str(p: &Value, k: &str) -> Result<String> {
 fn p_opt_str(p: &Value, k: &str) -> Result<Option<String>> {
     match p.get(k) {
         None => Ok(None),
-        Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.to_string())),
         _ => Err(bad(&format!("parameter {k:?} must be a non-empty string"))),
     }
 }
@@ -138,10 +138,10 @@ fn p_qty(p: &Value, k: &str) -> Result<i64> {
     }
 }
 
-fn p_map(p: &Value, k: &str) -> Result<BTreeMap<String, Value>> {
+fn p_map(p: &Value, k: &str) -> Result<BTreeMap<nexus::Text, Value>> {
     match p.get(k) {
         None => Ok(BTreeMap::new()),
-        Some(Value::Map(m)) => Ok(m.clone()),
+        Some(Value::Map(m)) => Ok(m.clone().into_inner()),
         _ => Err(bad(&format!("parameter {k:?} must be an object"))),
     }
 }
@@ -355,13 +355,13 @@ pub fn apply_from(
             Ok(vec![pending(
                 "entity.created",
                 &[&id],
-                Value::map([("id", id.as_str().into()), ("type", etype.as_str().into()), ("attrs", Value::Map(attrs.clone()))]),
+                Value::map([("id", id.as_str().into()), ("type", etype.as_str().into()), ("attrs", Value::Map(attrs.clone().into()))]),
             )])
         }
         Op::SetAttr { entity, key, value } => {
             active_entity(s, entity)?;
             let e = s.entities.get_mut(entity).unwrap();
-            let previous = e.attrs.insert(key.clone(), value.clone());
+            let previous = e.attrs.insert(key.into(), value.clone());
             e.updated_tick = tick;
             e.revision += 1;
             Ok(vec![pending(

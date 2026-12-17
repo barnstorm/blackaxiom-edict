@@ -49,10 +49,10 @@ fn ed_at01_at02_minimal_profile_and_inactive_module_rejection() {
 /// Activates a rule instance through the transaction manager (`core:activate_rule`, ED-A010) at the next tick and
 /// returns its receipt.
 fn activate(w: &mut World, id: &str, fields: &[(&str, Value)]) -> nexus::Receipt {
-    let mut p: BTreeMap<String, Value> = fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+    let mut p: BTreeMap<nexus::Text, Value> = fields.iter().map(|(k, v)| (k.into(), v.clone())).collect();
     p.insert("id".into(), s(id));
     let op = format!("activate:{id}");
-    w.submit_command(&cmd(&op, "core:activate_rule", Value::Map(p))).unwrap();
+    w.submit_command(&cmd(&op, "core:activate_rule", Value::Map(p.into()))).unwrap();
     w.step().unwrap();
     w.command_status(&op).unwrap()
 }
@@ -429,9 +429,9 @@ fn ed_at30_a_restored_checkpoint_keeps_the_decision_leases_their_fence_and_the_s
     old.remove("decision_leases");
     old.remove("checksum");
     old.insert("format_version".into(), Value::Int(2));
-    let sum = json::hash(&Value::Map(old.clone()));
+    let sum = json::hash(&Value::Map(old.clone().into()));
     old.insert("checksum".into(), sum.into());
-    let mut legacy = World::restore(w.config().clone(), w.content().clone(), &Value::Map(old)).unwrap();
+    let mut legacy = World::restore(w.config().clone(), w.content().clone(), &Value::Map(old.into())).unwrap();
     assert_eq!(legacy.submit_command(&for_forager("op:free", "host", None, 1)).unwrap().status, Status::Queued);
 }
 
@@ -442,7 +442,7 @@ fn reg_cmd(id: &str, scope: &str, provider: &str, operations: Option<&[&str]>) -
     if let Some(ops) = operations {
         m.insert("operations".into(), Value::List(ops.iter().map(|o| s(o)).collect()));
     }
-    cmd(id, nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, Value::Map(m))
+    cmd(id, nexus::contract::REGISTER_DECISION_PROVIDER_ACTION, Value::Map(m.into()))
 }
 
 fn rev_cmd(id: &str, scope: &str, provider: &str, operations: Option<&[&str]>) -> Intent {
@@ -452,7 +452,7 @@ fn rev_cmd(id: &str, scope: &str, provider: &str, operations: Option<&[&str]>) -
     if let Some(ops) = operations {
         m.insert("operations".into(), Value::List(ops.iter().map(|o| s(o)).collect()));
     }
-    cmd(id, nexus::contract::REVOKE_DECISION_PROVIDER_ACTION, Value::Map(m))
+    cmd(id, nexus::contract::REVOKE_DECISION_PROVIDER_ACTION, Value::Map(m.into()))
 }
 
 fn action_as(id: &str, issuer: &str, actor: &str, action: &str, epoch: Option<u64>, params: Value) -> Intent {
@@ -1089,7 +1089,7 @@ fn nx01_t2_decision_provider_commands_enforce_authorised_issuers_schema_version_
             effective_tick: None,
             expected_revisions: Default::default(),
             execution_epoch: None,
-            parameters: Value::Map(m),
+            parameters: Value::Map(m.into()),
         }
     };
 

@@ -120,7 +120,7 @@ pub fn page_value(p: &ProjectionPage) -> Value {
 }
 
 pub fn event_page_value(p: &EventPage) -> Value {
-    Value::map([("events", Value::List(p.events.iter().map(nexus::Event::to_value).collect())), ("next_cursor", (p.next_cursor as i64).into()), ("frontier", p.frontier.to_value())])
+    Value::map([("events", Value::List(p.events.iter().map(|e| e.to_value()).collect())), ("next_cursor", (p.next_cursor as i64).into()), ("frontier", p.frontier.to_value())])
 }
 
 pub fn boundary_result_value(r: &BoundaryResult) -> Value {

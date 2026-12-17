@@ -142,7 +142,7 @@ impl Report {
             m.push(("peak_working_set_bytes", (e.peak_working_set_bytes as i64).into()));
         }
         m.push(("state_hash", self.state_hash.as_str().into()));
-        Value::Map(m.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        Value::Map(m.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
 }
 
@@ -235,7 +235,7 @@ pub fn run(wl: Workload) -> Result<Report> {
     let intents_resolved = w.state().receipts.keys().filter(|k| k.starts_with("auto:")).count();
     let cp = json::encode(&w.export_checkpoint());
     let state_bytes = json::encode(&w.state().to_value()).len();
-    let journal_bytes = json::encode(&Value::List(w.events().iter().map(nexus::Event::to_value).collect())).len();
+    let journal_bytes = json::encode(&Value::List(w.events().iter().map(|e| e.to_value()).collect())).len();
     Ok(Report {
         workload: wl,
         setup,

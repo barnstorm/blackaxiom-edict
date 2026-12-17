@@ -169,7 +169,7 @@ fn a_development_requests_the_world_s_content_actions_through_the_composition_an
     let light_op = "sess:beacons:request:a:light-1";
     let r1 = w.command_status(light_op).unwrap();
     assert_eq!(r1.status, Status::Completed);
-    let lit_events: Vec<nexus::Event> = w.events().iter().filter(|e| e.event_type == "example:light").cloned().collect();
+    let lit_events: Vec<nexus::Shared<nexus::Event>> = w.events().iter().filter(|e| e.event_type == "example:light").cloned().collect();
     assert_eq!(lit_events.len(), 1, "one event, for beacon:1 only");
     assert_eq!(lit_events[0].tick, 2);
     assert_eq!(lit_events[0].payload.get("target"), Some(&s("beacon:1")));
@@ -298,7 +298,7 @@ impl DecisionCollector for ScriptedAgency {
     fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
         Ok(())
     }
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
         Ok(())
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
@@ -639,7 +639,7 @@ impl DecisionCollector for HandoffAgency {
         self.aborted += 1;
         Ok(())
     }
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
         if let Some(t) = self.fail_observe_at {
             if events.iter().any(|e| e.tick == t) {
                 self.fail_observe_at = None;

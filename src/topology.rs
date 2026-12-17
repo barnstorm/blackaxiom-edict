@@ -12,7 +12,7 @@ fn text(record: &Value, key: &str) -> String {
 fn strings(record: &Value, key: &str) -> Vec<String> {
     record.get(key).and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
-fn map(record: &Value, key: &str) -> BTreeMap<String, Value> {
+fn map(record: &Value, key: &str) -> BTreeMap<nexus::Text, Value> {
     record.get(key).and_then(Value::as_map).cloned().unwrap_or_default()
 }
 fn visible(record: &Value, observer: &Observer) -> bool {
@@ -24,12 +24,12 @@ fn place<'a>(state: &'a State, id: &str, observer: &Observer) -> Option<&'a Valu
 fn list_has(values: &[String], who: &str) -> bool {
     values.iter().any(|v| v == who || v == "*")
 }
-fn access_map(record: &Value, link: bool) -> BTreeMap<String, Value> {
+fn access_map(record: &Value, link: bool) -> BTreeMap<nexus::Text, Value> {
     if link {
         map(record, "access")
     } else {
         let policies = map(record, "policies");
-        if policies.contains_key("access") { map(&Value::Map(policies), "access") } else { policies }
+        if policies.contains_key("access") { map(&Value::Map(policies.into()), "access") } else { policies }
     }
 }
 fn permits(state: &State, record: &Value, link: bool, who: Option<&str>) -> Option<bool> {
@@ -70,8 +70,8 @@ fn location(state: &State, wanted: Option<String>, within: Option<String>, obser
         .map(|(id, p)| {
             let policies = map(p, "policies");
             let access = policies.get("access").and_then(Value::as_map).and_then(|a| a.get("allow")).and_then(Value::as_list).map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-            let hazards = if p.get("hazards").is_some() { strings(p, "hazards") } else { strings(&Value::Map(policies.clone()), "hazards") };
-            let affordances = if p.get("affordances").is_some() { strings(p, "affordances") } else { strings(&Value::Map(policies.clone()), "affordances") };
+            let hazards = if p.get("hazards").is_some() { strings(p, "hazards") } else { strings(&Value::Map(policies.clone().into()), "hazards") };
+            let affordances = if p.get("affordances").is_some() { strings(p, "affordances") } else { strings(&Value::Map(policies.clone().into()), "affordances") };
             TopologyLocation {
                 id: id.clone(),
                 name: p.get("name").and_then(Value::as_str).map(str::to_string),
@@ -158,8 +158,8 @@ fn proximity(state: &State, origin: String, max_distance: Option<i64>, limit: Op
 fn conditions(state: &State, location: String, activity: Option<String>, who: Option<String>, observer: &Observer) -> Vec<Value> {
     let Some(p) = place(state, &location, observer) else { return vec![] };
     let policies = map(p, "policies");
-    let conditions = if p.get("conditions").is_some() { map(p, "conditions") } else { map(&Value::Map(policies.clone()), "conditions") };
-    let hazards = if p.get("hazards").is_some() { strings(p, "hazards") } else { strings(&Value::Map(policies.clone()), "hazards") };
+    let conditions = if p.get("conditions").is_some() { map(p, "conditions") } else { map(&Value::Map(policies.clone().into()), "conditions") };
+    let hazards = if p.get("hazards").is_some() { strings(p, "hazards") } else { strings(&Value::Map(policies.clone().into()), "hazards") };
     let policies = match activity {
         Some(activity) => policies.into_iter().filter(|(k, _)| *k == activity || *k == "access").collect(),
         None => policies,

@@ -319,10 +319,10 @@ fn reseal(cp: Value) -> Value {
     let mut root = cp.as_map().unwrap().clone();
     root.remove("checksum");
     let state = root.get("state").unwrap().clone();
-    root.insert("state_hash".into(), Value::Str(json::hash(&state)));
-    let sum = json::hash(&Value::Map(root.clone()));
-    root.insert("checksum".into(), Value::Str(sum));
-    Value::Map(root)
+    root.insert("state_hash".into(), json::hash(&state).into());
+    let sum = json::hash(&Value::Map(root.clone().into()));
+    root.insert("checksum".into(), Value::Str(sum.into()));
+    Value::Map(root.into())
 }
 
 #[derive(Clone)]

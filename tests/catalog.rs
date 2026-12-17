@@ -27,18 +27,18 @@ fn society_command_signatures_match_the_engine() {
                 "quantity" | "integer" => 1.into(),
                 "bool" => true.into(),
                 "string_list" | "capability_list" | "action_list" | "reservation_list" => Value::List(vec![s("x")]),
-                "map" | "attribute_map" => Value::Map(BTreeMap::new()),
+                "map" | "attribute_map" => Value::Map(BTreeMap::new().into()),
                 "belief_list" => Value::List(vec![Value::map([("proposition", Value::map([("subject", s("x")), ("predicate", s("x")), ("value", s("x"))])), ("confidence", 1.into())])]),
                 _ => s("x"),
             }
         };
-        let mut full: BTreeMap<String, Value> = c.params.iter().filter(|p| p.required).map(|p| (p.name.to_string(), sample(p.kind))).collect();
+        let mut full: BTreeMap<nexus::Text, Value> = c.params.iter().filter(|p| p.required).map(|p| (p.name.into(), sample(p.kind))).collect();
         // A belief names a fact or a proposition: one of two optional parameters, and the shape check asks for one.
         if c.command == "core:set_belief" {
             full.insert("proposition".into(), Value::map([("subject", s("x")), ("predicate", s("x")), ("value", s("x"))]));
         }
         // Nothing the engine requires is marked optional.
-        domain::check(c.command, &Value::Map(full.clone())).unwrap_or_else(|e| panic!("{} with its required parameters: {}", c.command, e.message));
+        domain::check(c.command, &Value::Map(full.clone().into())).unwrap_or_else(|e| panic!("{} with its required parameters: {}", c.command, e.message));
         // Nothing marked required is optional to the engine.
         for p in c.params.iter().filter(|p| p.required) {
             if (c.command, p.name) == ("core:place_hold", "refuses") {
@@ -46,7 +46,7 @@ fn society_command_signatures_match_the_engine() {
             }
             let mut less = full.clone();
             less.remove(p.name);
-            let e = domain::check(c.command, &Value::Map(less)).expect_err(&format!("{} without {}", c.command, p.name));
+            let e = domain::check(c.command, &Value::Map(less.into())).expect_err(&format!("{} without {}", c.command, p.name));
             assert_eq!(e.code, ErrorCode::InvalidSchema);
         }
     }
@@ -137,7 +137,7 @@ fn the_engine_commits_the_events_the_catalog_gained() {
     }
     let declared: BTreeSet<&str> = schema::event("commitment.accepted").unwrap().fields.iter().map(|(n, _)| *n).collect();
     let accepted = w.events().iter().find(|e| e.event_type == "commitment.accepted").unwrap();
-    assert_eq!(accepted.payload.as_map().unwrap().keys().map(String::as_str).collect::<BTreeSet<&str>>(), declared);
+    assert_eq!(accepted.payload.as_map().unwrap().keys().map(|k| k.as_str()).collect::<BTreeSet<&str>>(), declared);
 }
 
 /// The commands of Addendum 01's general-purpose state have one signature each, which the engine's shape check
@@ -159,19 +159,19 @@ fn general_command_signatures_match_the_engine() {
                 "integer" => 1.into(),
                 "bool" => true.into(),
                 "string_list" => Value::List(vec![s("x")]),
-                "value" => Value::Map(BTreeMap::new()),
+                "value" => Value::Map(BTreeMap::new().into()),
                 _ => s("x"),
             }
         };
-        let mut full: BTreeMap<String, Value> = c.params.iter().filter(|p| p.required).map(|p| (p.name.to_string(), sample(p.kind))).collect();
+        let mut full: BTreeMap<nexus::Text, Value> = c.params.iter().filter(|p| p.required).map(|p| (p.name.into(), sample(p.kind))).collect();
         if c.command == "core:activate_rule" {
             full.insert("kind".into(), s("derived_modifier"));
         }
-        edict::general::check(c.command, &Value::Map(full.clone())).unwrap_or_else(|e| panic!("{} with its required parameters: {}", c.command, e.message));
+        edict::general::check(c.command, &Value::Map(full.clone().into())).unwrap_or_else(|e| panic!("{} with its required parameters: {}", c.command, e.message));
         for p in c.params.iter().filter(|p| p.required) {
             let mut less = full.clone();
             less.remove(p.name);
-            let e = edict::general::check(c.command, &Value::Map(less)).expect_err(&format!("{} without {}", c.command, p.name));
+            let e = edict::general::check(c.command, &Value::Map(less.into())).expect_err(&format!("{} without {}", c.command, p.name));
             assert_eq!(e.code, ErrorCode::InvalidSchema);
         }
     }

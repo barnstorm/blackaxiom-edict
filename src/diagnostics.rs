@@ -30,7 +30,7 @@ pub fn counters(w: &World) -> Value {
         ("rejected_commands", rejected.into()),
         ("failed_actions", failed.into()),
         ("deferred_work", (st.deferred.len() as i64).into()),
-        ("resource_totals", Value::Map(totals.into_iter().map(|(k, v)| (k, Value::Int(v))).collect())),
+        ("resource_totals", Value::Map(totals.into_iter().map(|(k, v)| (k.into(), Value::Int(v))).collect())),
         ("active_entities", (st.entities.len() as i64).into()),
         ("active_individuals", (active as i64).into()),
         ("relationships", (st.relationships.len() as i64).into()),
@@ -174,7 +174,7 @@ fn fill_template(template: &str, ev: &nexus::Event, place: Option<&str>) -> Stri
         .replace("{tick}", &ev.tick.to_string());
     for (k, v) in ev.payload.as_map().into_iter().flatten() {
         let text = match v {
-            Value::Str(s) => s.clone(),
+            Value::Str(s) => s.to_string(),
             Value::Int(i) => i.to_string(),
             Value::Bool(b) => b.to_string(),
             _ => continue,

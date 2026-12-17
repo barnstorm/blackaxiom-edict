@@ -226,7 +226,7 @@ fn a_declined_question_leaves_the_office_vacant_until_it_is_vacated_again() {
     let mut t = T::new(None);
     let office = guild(&mut t, vec![("appointment_procedure", s("external"))]);
     let task = t.question(&office).unwrap().get("id").unwrap().as_str().unwrap().to_string();
-    let decline = Value::map([("task", s(&task)), ("idempotency_key", s("host:1")), ("result", Value::Map(BTreeMap::new()))]);
+    let decline = Value::map([("task", s(&task)), ("idempotency_key", s("host:1")), ("result", Value::Map(BTreeMap::new().into()))]);
     assert_eq!(t.run("core:resolve_external_task", decline), Status::Completed);
     assert_eq!(t.holder(&office), Value::Null, "declined: the office stays vacant");
     assert_eq!(t.last("task.resolved").payload.get("id"), Some(&s(&task)));
@@ -240,10 +240,10 @@ fn a_declined_question_leaves_the_office_vacant_until_it_is_vacated_again() {
     let office = guild(&mut t, vec![("appointment_procedure", s("external"))]);
     let task = t.question(&office).unwrap().get("id").unwrap().as_str().unwrap().to_string();
     let p = Value::map([("office", s(&office)), ("individual", s("person:2"))]);
-    let mut m: BTreeMap<String, Value> = p.as_map().unwrap().clone();
+    let mut m: BTreeMap<nexus::Text, Value> = p.as_map().unwrap().clone();
     let created = t.w.events().iter().find(|e| e.event_type == "office.created").unwrap().event_id.clone();
     m.insert("cause_event_id".into(), s(&created));
-    assert_eq!(t.run("core:appoint", Value::Map(m)), Status::Completed);
+    assert_eq!(t.run("core:appoint", Value::Map(m.into())), Status::Completed);
     assert_eq!(t.holder(&office), s("person:2"));
     assert_eq!(t.w.state().rec("external_tasks", &task).unwrap().get("status"), Some(&s("cancelled")), "the open question is closed");
     assert_eq!(t.appointment_of(&office, "person:2").get("authorised_by"), Some(&s(&created)), "a command's cause authorises the appointment");

@@ -128,7 +128,7 @@ fn entry_commands(spec: &InitialCollection, key: &str, entry: &Value) -> Result<
     for f in &data_fields {
         params.remove(*f);
     }
-    let params = Value::Map(params);
+    let params = Value::Map(params.into());
     Op::parse(spec.command, &params).map_err(|e| located(spec.collection, key, e))?;
     let mut out = vec![(key.to_string(), spec.command, params)];
     match spec.collection {
@@ -234,7 +234,7 @@ impl InitialRecords {
     }
 
     pub fn to_value(&self) -> Value {
-        Value::Map(self.collections.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.clone(), Value::List(v.clone()))).collect())
+        Value::Map(self.collections.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.into(), Value::List(v.clone()))).collect())
     }
 
     /// The commands the records lower to, in order: one per record, and one more for each opening balance and

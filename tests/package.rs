@@ -182,7 +182,7 @@ fn catalog_matches_committed_events() {
             let ev = w.events().iter().find(|e| &e.event_id == eid).unwrap();
             assert!(spec.emits.contains(&ev.event_type.as_str()), "{ty} committed undeclared {}", ev.event_type);
             let declared: BTreeSet<&str> = schema::event(&ev.event_type).unwrap().fields.iter().map(|(n, _)| *n).collect();
-            let actual: BTreeSet<&str> = ev.payload.as_map().unwrap().keys().map(String::as_str).collect();
+            let actual: BTreeSet<&str> = ev.payload.as_map().unwrap().keys().map(|k| k.as_str()).collect();
             // `resource.transferred` omits the balances when it reports an archive move.
             let archive_move = ev.payload.get("reason").is_some() && ev.event_type == "resource.transferred";
             if !archive_move {

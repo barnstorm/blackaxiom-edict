@@ -15,10 +15,11 @@ const KEPT_BY: &[(&str, &[&str])] = &[("individuals", &["place_id"]), ("offer_sl
 pub struct Records {
     all: SharedMap<String, Value>,
     kept_by: &'static [&'static str],
-    /// `(which of the fields, its text, the record's id)` of every record but `written`.
+    /// `(which of the fields, its text, the record's id)` of every record; of `written`, as it was before.
     found: SharedMap<(usize, String, String), ()>,
-    /// The record last given out to be written, whose fields are read where they are asked for.
-    written: Option<String>,
+    /// The record last given out to be written, and what it said in the fields then. What it says now is read where it
+    /// is asked for.
+    written: Option<(String, Vec<Option<String>>)>,
 }
 
 impl Deref for Records {
@@ -43,13 +44,12 @@ impl Records {
     }
 
     pub fn insert(&mut self, id: String, record: impl Into<Arc<Value>>) {
-        self.forget(&id);
-        self.all.insert(id.clone(), record);
-        self.find(&id);
+        self.before_writing(&id);
+        self.all.insert(id, record);
     }
 
     pub fn remove(&mut self, id: &str) -> Option<Arc<Value>> {
-        self.forget(id);
+        self.before_writing(id);
         self.all.remove(id)
     }
 
@@ -59,9 +59,14 @@ impl Records {
 
     /// The record `id`, writable: a copy of the record alone when another copy of the collection shares it.
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Value> {
-        if !self.kept_by.is_empty() && self.all.contains_key(id) {
-            self.forget(id);
-            self.written = Some(id.to_string());
+        self.before_writing(id);
+        self.all.get_mut(id)
+    }
+
+    /// The record `id`, for writing `fields` alone.
+    pub fn get_mut_for(&mut self, id: &str, fields: &[(&str, Value)]) -> Option<&mut Value> {
+        if fields.iter().any(|(field, _)| self.kept_by.contains(field)) {
+            self.before_writing(id);
         }
         self.all.get_mut(id)
     }
@@ -72,13 +77,15 @@ impl Records {
         let Some(which) = self.kept_by.iter().position(|kept| *kept == field) else {
             return self.all.iter().filter(|(_, record)| says(record)).collect();
         };
+        let written = self.written.as_ref().map(|(id, _)| id);
         let mut out: Vec<(&String, &Value)> = self
             .found
             .range((which, said.to_string(), String::new())..)
             .take_while(|((w, s, _), _)| *w == which && s == said)
+            .filter(|((_, _, id), _)| Some(id) != written)
             .filter_map(|((_, _, id), _)| Some((id, self.all.get(id)?)))
             .collect();
-        if let Some(id) = &self.written {
+        if let Some(id) = written {
             if let Some(record) = self.all.get(id).filter(|record| says(record)) {
                 let at = out.partition_point(|(other, _)| *other < id);
                 out.insert(at, (id, record));
@@ -87,29 +94,29 @@ impl Records {
         out
     }
 
-    /// What the second keys hold of the record `id` as it stands.
-    fn keys(&self, id: &str) -> Vec<(usize, String, String)> {
-        let Some(record) = self.all.get(id) else { return Vec::new() };
-        let said = |(which, field): (usize, &&str)| Some((which, record.get(field)?.as_str()?.to_string(), id.to_string()));
-        self.kept_by.iter().enumerate().filter_map(said).collect()
+    /// What the record `id` says in each of the fields, as it stands.
+    fn says(&self, id: &str) -> Vec<Option<String>> {
+        let record = self.all.get(id);
+        self.kept_by.iter().map(|field| record?.get(field)?.as_str().map(str::to_string)).collect()
     }
 
-    fn find(&mut self, id: &str) {
-        for key in self.keys(id) {
-            self.found.insert(key, ());
+    /// Notes what `id` says before it is written, and settles the record written before it: the second keys take what
+    /// it says now for what it said then, where the two differ.
+    fn before_writing(&mut self, id: &str) {
+        if self.kept_by.is_empty() || self.written.as_ref().is_some_and(|(written, _)| written == id) {
+            return;
         }
-    }
-
-    /// Takes `id` out of what the second keys find, before it is written, and puts back the record written before it.
-    fn forget(&mut self, id: &str) {
-        match self.written.take() {
-            Some(written) if written == id => return,
-            Some(written) => self.find(&written),
-            None => {}
+        if let Some((written, said)) = self.written.take() {
+            for (which, (then, now)) in said.into_iter().zip(self.says(&written)).enumerate().filter(|(_, (then, now))| then != now) {
+                if let Some(then) = then {
+                    self.found.remove(&(which, then, written.clone()));
+                }
+                if let Some(now) = now {
+                    self.found.insert((which, now, written.clone()), ());
+                }
+            }
         }
-        for key in self.keys(id) {
-            self.found.remove(&key);
-        }
+        self.written = Some((id.to_string(), self.says(id)));
     }
 }
 

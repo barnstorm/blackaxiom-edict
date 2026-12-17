@@ -85,7 +85,7 @@ pub fn fact_readable(fact: &Value, observer: &nexus::Observer) -> bool {
 
 fn s_of(p: &Value, k: &str) -> Result<String> {
     match p.get(k) {
-        Some(Value::Str(s)) if !s.is_empty() => Ok(s.clone()),
+        Some(Value::Str(s)) if !s.is_empty() => Ok(s.to_string()),
         _ => Err(bad(&format!("parameter {k:?} must be a non-empty string"))),
     }
 }
@@ -93,7 +93,7 @@ fn s_of(p: &Value, k: &str) -> Result<String> {
 fn s_opt(p: &Value, k: &str) -> Result<Option<String>> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.to_string())),
         _ => Err(bad(&format!("parameter {k:?} must be a non-empty string"))),
     }
 }
@@ -118,10 +118,10 @@ fn str_list(p: &Value, k: &str) -> Result<Vec<String>> {
     }
 }
 
-fn map_opt(p: &Value, k: &str) -> Result<BTreeMap<String, Value>> {
+fn map_opt(p: &Value, k: &str) -> Result<BTreeMap<nexus::Text, Value>> {
     match p.get(k) {
         None => Ok(BTreeMap::new()),
-        Some(Value::Map(m)) => Ok(m.clone()),
+        Some(Value::Map(m)) => Ok(m.clone().into_inner()),
         _ => Err(bad(&format!("parameter {k:?} must be an object"))),
     }
 }
@@ -686,26 +686,25 @@ fn ancestors(s: &State, place: &str) -> Vec<String> {
 
 /// Least-cost route over directed place links. Ties break by lexicographically smaller path.
 pub fn route(s: &State, from: &str, to: &str) -> Option<(i64, Vec<String>)> {
-    let mut best: BTreeMap<String, (i64, Vec<String>)> = BTreeMap::new();
-    let mut open: BTreeSet<(i64, Vec<String>)> = BTreeSet::new();
-    open.insert((0, vec![from.to_string()]));
-    best.insert(from.to_string(), (0, vec![from.to_string()]));
+    let mut best: BTreeMap<&str, (i64, Vec<&str>)> = BTreeMap::from([(from, (0, vec![from]))]);
+    let mut open: BTreeSet<(i64, Vec<&str>)> = BTreeSet::from([(0, vec![from])]);
     while let Some((cost, path)) = open.pop_first() {
-        let node = path.last().unwrap().clone();
-        if best.get(&node).map_or(false, |b| *b != (cost, path.clone())) {
+        let node = *path.last().expect("a path begins somewhere");
+        if best.get(node).map_or(false, |b| (b.0, &b.1) != (cost, &path)) {
             continue;
         }
         if node == to {
-            return Some((cost, path));
+            return Some((cost, path.into_iter().map(str::to_string).collect()));
         }
-        for (_, link) in s.recs_saying("place_links", "from", &node) {
+        for (_, link) in s.recs_saying("place_links", "from", node) {
             let next = field_str(link, "to");
-            let mut np = path.clone();
-            np.push(next.to_string());
+            let mut np = Vec::with_capacity(path.len() + 1);
+            np.extend_from_slice(&path);
+            np.push(next);
             let cand = (cost + link.get("cost").and_then(Value::as_int).unwrap_or(1), np);
             if best.get(next).map_or(true, |b| cand < *b) {
-                best.insert(next.to_string(), cand.clone());
-                open.insert(cand);
+                open.insert(cand.clone());
+                best.insert(next, cand);
             }
         }
     }
@@ -969,9 +968,9 @@ pub fn apply(
                     ("status", "active".into()),
                     ("place_id", place.clone().map_or(Value::Null, Value::from)),
                     ("capabilities", Value::List(str_list(p, "capabilities")?.into_iter().map(Value::from).collect())),
-                    ("attributes", Value::Map(map_opt(p, "attributes")?)),
-                    ("dispositions", Value::Map(map_opt(p, "dispositions")?)),
-                    ("needs", Value::Map(map_opt(p, "needs")?)),
+                    ("attributes", Value::Map(map_opt(p, "attributes")?.into())),
+                    ("dispositions", Value::Map(map_opt(p, "dispositions")?.into())),
+                    ("needs", Value::Map(map_opt(p, "needs")?.into())),
                     ("account_ids", Value::List(vec![])),
                     ("tags", Value::List(str_list(p, "tags")?.into_iter().map(Value::from).collect())),
                 ],
@@ -1080,7 +1079,7 @@ pub fn apply(
                     ("name", s_of(p, "name")?.into()),
                     ("parent", parent.map_or(Value::Null, Value::from)),
                     ("capacity", i_opt(p, "capacity")?.map_or(Value::Null, Value::from)),
-                    ("policies", Value::Map(map_opt(p, "policies")?)),
+                    ("policies", Value::Map(map_opt(p, "policies")?.into())),
                 ],
             );
             for key in ["conditions", "visibility", "place_type", "tags", "affordances", "hazards"] {
@@ -1174,7 +1173,7 @@ pub fn apply(
                     return Err(bad("charter authority_combination is deny_overrides or allow_overrides"));
                 }
             }
-            s.put_new("institutions", &id, "institution", vec![("name", s_of(p, "name")?.into()), ("charter", Value::Map(map_opt(p, "charter")?))]);
+            s.put_new("institutions", &id, "institution", vec![("name", s_of(p, "name")?.into()), ("charter", Value::Map(map_opt(p, "charter")?.into()))]);
             Ok(vec![ev("institution.created", vec![id.clone()], Value::map([("id", id.as_str().into())]))])
         }
         "core:add_member" => {
@@ -1951,7 +1950,7 @@ fn decide(s: &mut State, p: &Value) -> Result<Vec<Pending>> {
     // unavailable member's vote or a value other than yes, no or abstain is refused, never ignored. An
     // abstention is recorded and counted as neither side.
     for (who, vote) in &votes {
-        if !members.contains_key(who) {
+        if !members.contains_key(who.as_str()) {
             return Err(bad(&format!("{who} is not a member of {inst} and may not vote")));
         }
         if !matches!(vote.as_str(), Some("yes" | "no" | "abstain")) {
@@ -1965,7 +1964,7 @@ fn decide(s: &mut State, p: &Value) -> Result<Vec<Pending>> {
         let (mut y, mut n) = (0, 0);
         for (who, w) in &members {
             let w = if weighted { *w } else { 1 };
-            match votes.get(who).and_then(Value::as_str) {
+            match votes.get(who.as_str()).and_then(Value::as_str) {
                 Some("yes") => y += w,
                 Some("no") => n += w,
                 _ => {}
@@ -1989,7 +1988,7 @@ fn decide(s: &mut State, p: &Value) -> Result<Vec<Pending>> {
         "delegated" => {
             let office = charter.get("delegate_office").and_then(Value::as_str).ok_or_else(|| precondition("charter has no delegate_office".into()))?;
             let holder = need(s, "offices", office)?.get("holder").and_then(Value::as_str).map(str::to_string).ok_or_else(|| precondition(format!("{office} is vacant")))?;
-            if votes.get(&holder).and_then(Value::as_str) == Some("yes") { "accepted" } else { "rejected" }
+            if votes.get(holder.as_str()).and_then(Value::as_str) == Some("yes") { "accepted" } else { "rejected" }
         }
         // Spec 10.5 External and spec 19: the question is a task carrying the proposal, the procedure, the
         // participants (the active members and their weights), an optional deadline and the late-result policy.

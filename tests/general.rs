@@ -96,7 +96,7 @@ fn package_with(edit: impl FnOnce(&mut Value)) -> nexus::Result<WorldPackage> {
 fn content_list<'a>(v: &'a mut Value, section: &str) -> &'a mut Vec<Value> {
     match v {
         Value::Map(m) => match m.get_mut("content") {
-            Some(Value::Map(c)) => match c.entry(section.to_string()).or_insert(Value::List(vec![])) {
+            Some(Value::Map(c)) => match c.entry(section.into()).or_insert(Value::List(vec![])) {
                 Value::List(l) => l,
                 _ => panic!("{section} is a list"),
             },
@@ -147,7 +147,7 @@ fn payloads_match_the_catalog(w: &World) {
     for e in w.events() {
         if let Some(spec) = schema::GENERAL_EVENTS.iter().find(|g| g.event_type == e.event_type) {
             let declared: std::collections::BTreeSet<&str> = spec.fields.iter().map(|(n, _)| *n).collect();
-            let actual: std::collections::BTreeSet<&str> = e.payload.as_map().unwrap().keys().map(String::as_str).collect();
+            let actual: std::collections::BTreeSet<&str> = e.payload.as_map().unwrap().keys().map(|k| k.as_str()).collect();
             assert_eq!(actual, declared, "{} payload differs from the catalog", e.event_type);
             seen += 1;
         }
@@ -718,7 +718,7 @@ fn stabilization_settles_a_boundary_before_it_ends_and_its_reaction_applies_once
     assert_eq!(items(&w, "discard:1"), ["creature:y"]);
     assert_eq!(w.incarnation_of("creature:y"), 2);
     let ids: std::collections::BTreeSet<&String> = r.events.iter().collect();
-    let in_boundary: Vec<&nexus::Event> = w.events().iter().filter(|e| ids.contains(&e.event_id)).collect();
+    let in_boundary: Vec<&nexus::Event> = w.events().iter().filter(|e| ids.contains(&e.event_id)).map(|e| &**e).collect();
     assert_eq!(in_boundary.iter().filter(|e| e.event_type == "stabilization.applied").count(), 1);
     assert_eq!(in_boundary.iter().filter(|e| e.event_type == "duel:fallen").count(), 1);
     let applied = in_boundary.iter().position(|e| e.event_type == "stabilization.applied").unwrap();

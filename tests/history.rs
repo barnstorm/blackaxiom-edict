@@ -484,9 +484,9 @@ fn the_suffix_log_checkpoint_keeps_causal_references_open_commitments_and_replay
     let cause = journal[caused_at].get("cause_event_ids").and_then(Value::as_list).unwrap()[0].as_str().unwrap().to_string();
     journal.retain(|e| e.get("event_id").and_then(Value::as_str) != Some(cause.as_str()));
     body.insert("journal".into(), Value::List(journal));
-    let checksum = json::hash(&Value::Map(body.clone()));
+    let checksum = json::hash(&Value::Map(body.clone().into()));
     body.insert("checksum".into(), checksum.into());
-    let err = World::restore(cfg, c, &Value::Map(body)).err().expect("a journal with a missing cause is refused");
+    let err = World::restore(cfg, c, &Value::Map(body.into())).err().expect("a journal with a missing cause is refused");
     assert!(err.message.contains("journal"), "{}", err.message);
 }
 
@@ -889,7 +889,7 @@ fn reactions_deferred_across_a_recorded_checkpoint_are_processed_in_the_reconstr
     w.record_checkpoint();
     w.advance_to(3, None).unwrap();
     let live3 = w.state_hash();
-    let reacted: Vec<&nexus::Event> = w.events().iter().filter(|e| e.tick == 3 && e.event_type == "example:stock_high").collect();
+    let reacted: Vec<&nexus::Event> = w.events().iter().map(|e| &**e).filter(|e| e.tick == 3 && e.event_type == "example:stock_high").collect();
     assert!(!reacted.is_empty() && reacted.iter().all(|e| deferred.contains(&e.cause_event_ids[0])), "tick 3 reacted to the deferred events");
     w.advance_to(5, None).unwrap();
     let q = Value::map([("kind", "balance".into()), ("account", "account:a".into()), ("resource", "example:food".into())]);
@@ -1019,15 +1019,15 @@ fn tamper_balance(cp: &Value, account: &str, resource: &str, balance: i64) -> Va
     let mut acct = accounts[account].as_map().unwrap().clone();
     let mut balances = acct["balances"].as_map().unwrap().clone();
     balances.insert(resource.into(), Value::Int(balance));
-    acct.insert("balances".into(), Value::Map(balances));
-    accounts.insert(account.into(), Value::Map(acct));
-    st.insert("accounts".into(), Value::Map(accounts));
-    let st = Value::Map(st);
-    root.insert("state_hash".into(), Value::Str(json::hash(&st)));
+    acct.insert("balances".into(), Value::Map(balances.into()));
+    accounts.insert(account.into(), Value::Map(acct.into()));
+    st.insert("accounts".into(), Value::Map(accounts.into()));
+    let st = Value::Map(st.into());
+    root.insert("state_hash".into(), json::hash(&st).into());
     root.insert("state".into(), st);
-    let checksum = json::hash(&Value::Map(root.clone()));
-    root.insert("checksum".into(), Value::Str(checksum));
-    Value::Map(root)
+    let checksum = json::hash(&Value::Map(root.clone().into()));
+    root.insert("checksum".into(), Value::Str(checksum.into()));
+    Value::Map(root.into())
 }
 
 /// ED-04.T1 with spec 29.1's production interval (`invariant_check_interval`): a world that checks its invariants

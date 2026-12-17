@@ -28,7 +28,7 @@ fn s(x: &str) -> Value {
 }
 
 fn def(pairs: &[(&str, Value)]) -> Value {
-    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+    Value::Map(pairs.iter().map(|(k, v)| (k.into(), v.clone())).collect())
 }
 
 type Triple = (&'static str, String, String);
@@ -750,12 +750,12 @@ fn families_changed(before: &edict::state::State, after: &edict::state::State) -
         if key == "records" || BOOKKEEPING.contains(&key.as_str()) {
             continue;
         }
-        parts.insert(key.clone(), (a.get(key).cloned(), b.get(key).cloned()));
+        parts.insert(key.to_string(), (a.get(key).cloned(), b.get(key).cloned()));
     }
     let none = BTreeMap::new();
     let (ra, rb) = (a.get("records").and_then(Value::as_map).unwrap_or(&none), b.get("records").and_then(Value::as_map).unwrap_or(&none));
     for key in ra.keys().chain(rb.keys()) {
-        parts.insert(key.clone(), (ra.get(key).cloned(), rb.get(key).cloned()));
+        parts.insert(key.to_string(), (ra.get(key).cloned(), rb.get(key).cloned()));
     }
     let mut out = BTreeSet::new();
     for (part, (x, y)) in parts {

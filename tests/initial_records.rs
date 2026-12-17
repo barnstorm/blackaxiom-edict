@@ -27,7 +27,7 @@ fn intent(id: &str, issuer: &str, ty: &str, p: Value) -> Intent {
 }
 
 fn def(pairs: &[(&str, Value)]) -> Value {
-    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+    Value::Map(pairs.iter().map(|(k, v)| (k.into(), v.clone())).collect())
 }
 
 /// Two stores holding one resource, set up by commands only: the shape every package had before initial records.
@@ -276,7 +276,7 @@ fn yard_as_commands(issuer: &str, prefix: &str) -> WorldPackage {
     p
 }
 
-fn types(events: &[Event]) -> Vec<&str> {
+fn types(events: &[nexus::Shared<Event>]) -> Vec<&str> {
     events.iter().map(|e| e.event_type.as_str()).collect()
 }
 
@@ -292,7 +292,7 @@ fn the_same_world_declared_as_data_and_as_commands_has_the_same_hash_and_events(
     assert_eq!(a.state_hash(), b.state_hash());
     assert_eq!(a.journal_hash(), b.journal_hash());
     assert_eq!(types(a.events()), types(b.events()));
-    assert_eq!(a.events().iter().map(Event::to_value).collect::<Vec<_>>(), b.events().iter().map(Event::to_value).collect::<Vec<_>>());
+    assert_eq!(a.events().iter().map(|e| e.to_value()).collect::<Vec<_>>(), b.events().iter().map(|e| e.to_value()).collect::<Vec<_>>());
     // The records exist, with what they hold, owe, believe and allow; the rule reacted; the goal was met.
     assert_eq!(a.state().accounts["account:store:a"].balance("example:grain"), 12);
     assert_eq!(a.state().accounts["account:store:a"].available("example:grain"), 10, "the task holds 2 of the 12");
@@ -316,7 +316,7 @@ fn the_same_world_declared_as_data_and_as_commands_has_the_same_hash_and_events(
     // issuer of the grant command when none is named, so the two hosts' grants name each of them. Before
     // BA-CAR-002 ED-R02.T1 the issuer left no trace in the state; the meaning after is that a grant says who
     // gave it.
-    let without_grantor = |records: &std::collections::BTreeMap<String, edict::records::Records>| {
+    let without_grantor = |records: &nexus::SharedMap<String, edict::records::Records>| {
         records.iter().filter(|(k, _)| k.as_str() != "authority_grants").map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()
     };
     assert_eq!(without_grantor(&c.state().records), without_grantor(&a.state().records));

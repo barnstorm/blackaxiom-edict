@@ -132,7 +132,7 @@ fn first_movers(rotating: bool) -> Vec<String> {
     for _ in 0..20 {
         w.step().unwrap();
     }
-    let marks: Vec<&nexus::Event> = w.events().iter().filter(|e| e.event_type == "example:mark").collect();
+    let marks: Vec<&nexus::Event> = w.events().iter().map(|e| &**e).filter(|e| e.event_type == "example:mark").collect();
     marks.chunks(2).map(|pair| pair[0].actor_id.clone().unwrap_or_default()).collect()
 }
 

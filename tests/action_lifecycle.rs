@@ -41,7 +41,7 @@ impl DecisionHook for Hook {
 }
 
 fn intent(id: &str, action: &str, params: Vec<(&str, Value)>) -> edict::AutonomousIntent {
-    edict::AutonomousIntent { intent_id: id.into(), actor_id: "person:worker".into(), action_id: action.into(), parameters: Value::Map(params.into_iter().map(|(k, v)| (k.to_string(), v)).collect()), priority: 0, due_tick: 0 }
+    edict::AutonomousIntent { intent_id: id.into(), actor_id: "person:worker".into(), action_id: action.into(), parameters: Value::Map(params.into_iter().map(|(k, v)| (k.into(), v)).collect()), priority: 0, due_tick: 0 }
 }
 
 /// The actor, its account with ten wood, two sites and a resource; the content is the caller's.
@@ -173,7 +173,7 @@ fn ed_r03_t1_target_selection_enumerates_bindings_in_canonical_order_within_the_
     run(&mut w, "g", "core:set_goal", Value::map([("individual", s("person:worker")), ("name", s("patrol"))]));
     w.step().unwrap();
     let tick = w.tick();
-    let patrols: Vec<&nexus::Event> = w.events().iter().filter(|e| e.event_type == "example:patrol" && e.tick == tick).collect();
+    let patrols: Vec<&nexus::Event> = w.events().iter().filter(|e| e.event_type == "example:patrol" && e.tick == tick).map(|e| &**e).collect();
     assert_eq!(patrols.len(), 1, "one intent per actor per tick");
     assert_eq!(patrols[0].payload.get("target"), Some(&s("person:worker")), "the binding whose precondition holds");
     assert_eq!(w.state().entities["person:worker"].attrs["patrolled"], Value::Bool(true));
