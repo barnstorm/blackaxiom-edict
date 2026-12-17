@@ -124,8 +124,8 @@ fn route(state: &State, from: &str, to: &str, who: Option<&str>, observer: &Obse
         let node = path.last().unwrap().clone();
         if best.get(&node) != Some(&(cost, path.clone())) { continue; }
         if node == to { return Some((cost, path)); }
-        for (_, link) in state.recs("place_links") {
-            if text(link, "from") != node || !link.get("available").and_then(Value::as_bool).unwrap_or(true) || !link_permitted(state, link, observer, who) {
+        for (_, link) in state.recs_saying("place_links", "from", &node) {
+            if !link.get("available").and_then(Value::as_bool).unwrap_or(true) || !link_permitted(state, link, observer, who) {
                 continue;
             }
             let next = text(link, "to");

@@ -686,11 +686,6 @@ fn ancestors(s: &State, place: &str) -> Vec<String> {
 
 /// Least-cost route over directed place links. Ties break by lexicographically smaller path.
 pub fn route(s: &State, from: &str, to: &str) -> Option<(i64, Vec<String>)> {
-    let mut adj: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
-    for (_, l) in s.recs("place_links") {
-        let cost = l.get("cost").and_then(Value::as_int).unwrap_or(1);
-        adj.entry(field_str(l, "from").to_string()).or_default().push((field_str(l, "to").to_string(), cost));
-    }
     let mut best: BTreeMap<String, (i64, Vec<String>)> = BTreeMap::new();
     let mut open: BTreeSet<(i64, Vec<String>)> = BTreeSet::new();
     open.insert((0, vec![from.to_string()]));
@@ -703,12 +698,13 @@ pub fn route(s: &State, from: &str, to: &str) -> Option<(i64, Vec<String>)> {
         if node == to {
             return Some((cost, path));
         }
-        for (next, c) in adj.get(&node).into_iter().flatten() {
+        for (_, link) in s.recs_saying("place_links", "from", &node) {
+            let next = field_str(link, "to");
             let mut np = path.clone();
-            np.push(next.clone());
-            let cand = (cost + c, np);
+            np.push(next.to_string());
+            let cand = (cost + link.get("cost").and_then(Value::as_int).unwrap_or(1), np);
             if best.get(next).map_or(true, |b| cand < *b) {
-                best.insert(next.clone(), cand.clone());
+                best.insert(next.to_string(), cand.clone());
                 open.insert(cand);
             }
         }

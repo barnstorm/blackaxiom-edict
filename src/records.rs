@@ -6,9 +6,9 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 /// The text fields each of these collections is also kept by: who is in a place, who holds a slot of an offer and which
-/// slots someone holds, and what offers an action. Every event at a place asks for the first and every event of an offer
-/// for the others, and reading the whole collection each time costs the square of the population.
-const KEPT_BY: &[(&str, &[&str])] = &[("individuals", &["place_id"]), ("offer_slots", &["offer", "individual"]), ("offers", &["action"])];
+/// slots someone holds, what offers an action, and where the ways out of a place lead. Every event at a place asks for
+/// the first, every event of an offer for the next ones and every journey for the last, and reading the whole collection each time costs the square of the population.
+const KEPT_BY: &[(&str, &[&str])] = &[("individuals", &["place_id"]), ("offer_slots", &["offer", "individual"]), ("offers", &["action"]), ("place_links", &["from"])];
 
 /// Records by id. It reads as a map of them; it is written through its own methods, which keep the other keys.
 #[derive(Clone, Debug, Default)]
