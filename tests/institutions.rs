@@ -1,7 +1,7 @@
 //! Institutional procedures (EDICT §10.3–10.5, §19): appointment and decision authority are validated, the
 //! external procedure's question records its participants and deadline and resolves to a recorded outcome, an
 //! invalid or expired answer changes nothing, and a checkpoint, a restore and a replay preserve a pending
-//! procedure and its outcome. The vote procedures themselves are frozen (D4 (a)) and are not changed here.
+//! procedure and its outcome. The vote procedures themselves are not changed here.
 
 use edict::{Content, World, WorldConfig};
 use nexus::{ErrorCode, Intent, Status, Value};

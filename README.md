@@ -315,8 +315,8 @@ Spec 11.2 step 6 ("Record the cause and actual applied change") and spec 20, for
 
 ## Filling an office by its institution's procedure
 
-Spec 10.3 and 10.5, built as a message with a fixed-order default (AGENTS.md rule 3; decision D5). The vote procedures of
-`core:institution_decide` are frozen (D4) and are not extended.
+Spec 10.3 and 10.5, built as a message with a fixed-order default. The vote procedures of `core:institution_decide`
+were frozen under decision D4 until 2026-12-17; decision D11 (`blackaxiom-nexus/ARCHITECTURE.md`) withdrew the freeze.
 
 - `core:create_office` takes an optional `appointment_procedure`. Without it the institution's charter
   `appointment_procedure` applies (spec 10.1); without that, `auto_appoint` means `automatic`; without
@@ -338,8 +338,8 @@ Spec 10.3 and 10.5, built as a message with a fixed-order default (AGENTS.md rul
 - An appointment record carries `appointment_procedure` and `authorised_by` (the event that authorised it: the
   answer's or command's cause, or the vacation for the default); `office.filled` carries `appointment_procedure` and
   its `cause_event_ids`. With no candidate the office stays vacant and nothing is asked (AT-11).
-- Not built here, by the owner's ruling: quorum, tie resolution, abstention, decision expiry and unavailable-member
-  handling inside the vote procedures (D4); consent, term and maximum occupants of an office (not in the row).
+- Specified and not built (no longer held back by a ruling): quorum, tie resolution, abstention, decision expiry and
+  unavailable-member handling inside the vote procedures; consent, term and maximum occupants of an office.
 
 ## The initial state as data
 

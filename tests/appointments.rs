@@ -3,11 +3,11 @@
 //!
 //! An office names its appointment procedure in `appointment_procedure` (its own, else its institution's
 //! charter's, else `automatic` when `auto_appoint` is set). At the next decision phase (spec 10.3) the engine applies it. The choice of who fills
-//! the office is a message with a fixed-order default and no formula (AGENTS.md rule 3, decision D5): the engine
+//! the office is a message with a fixed-order default and no formula: the engine
 //! computes the eligible candidates in identifier order; `automatic` takes the first (the default); any other
 //! procedure puts the question to the host or a decision provider as an external task (spec 10.5 External, spec 19),
 //! answered with the existing `core:resolve_external_task`. A vote is the host's way of answering: the vote
-//! procedures are frozen (D4) and are not touched here.
+//! procedures are not touched here.
 
 use edict::*;
 use nexus::{Intent, Observer, Provider, Status, Tick, Value};
