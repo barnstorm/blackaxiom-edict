@@ -4,6 +4,7 @@ pub mod abi;
 pub mod benchmark;
 pub mod branch;
 pub mod diagnostics;
+pub mod dims;
 pub mod domain;
 pub mod ext;
 pub mod general;

@@ -1814,6 +1814,7 @@ impl World {
     // ---------------------------------------------------------------- time
 
     pub fn step(&mut self) -> Result<TickResult> {
+        self.state.dims_refresh();
         self.commit_points = 0;
         let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len(), self.rule_traces.len(), self.recorded_decisions.clone());
         let before = (self.state.revision, self.state.next_event_seq);
@@ -1943,15 +1944,9 @@ impl World {
             return true;
         }
         let st = &self.state;
-        let int_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_int);
-        let decaying = st.recs("relationship_dimensions").any(|(_, r)| {
-            let dim = s_of(r, "dimension").to_string();
-            st.rec("dimensions", &format!("dimension:{dim}")).is_some_and(|d| {
-                let initial = int_of(d, "initial").unwrap_or(0);
-                int_of(d, "decay").unwrap_or(0) > 0 && int_of(r, "value").unwrap_or(initial) != initial
-            })
-        });
-        if decaying {
+        // Decay in progress (crate::dims): each moving row takes one step a tick, with its event, so crossing
+        // ticks would keep the value but not the events.
+        if st.dims.stale || !st.dims.moving.is_empty() {
             return true;
         }
         if st.recs("offices").any(|(_, o)| o.get("holder").map_or(true, |h| matches!(h, Value::Null)) && o.get("appointment_procedure").and_then(Value::as_str).is_some()) {
@@ -4068,6 +4063,11 @@ impl World {
     /// and schedule consistency.
     pub fn check_invariants(&self) -> Result<()> {
         self.state.validate_references_with_defs(&self.content.resource_defs)?;
+        // The dimension table and the records are one and the same (EDICT-WP1): every reader of the table must
+        // find what the records hold, so the invariants name the first difference rather than trust the table.
+        self.state
+            .dims_match_records()
+            .map_err(|e| bad(&format!("the relationship-dimension table differs from the records: {e}")))?;
         // Addendum 01: collections, windows and pending operations are well formed, and the content invariants hold.
         crate::general::check_storage(&self.state, &self.content)?;
         self.check_content_invariants()?;
@@ -4092,16 +4092,17 @@ impl World {
                 }
             }
         }
-        // Relationship dimension bounds
-        for (id, rd) in self.state.recs("relationship_dimensions") {
-            let dim_name = rd.get("dimension").and_then(Value::as_str).unwrap_or("");
-            if let Some(d) = self.state.rec("dimensions", &format!("dimension:{dim_name}")) {
-                let lo = d.get("min").and_then(Value::as_int).unwrap_or(i64::MIN);
-                let hi = d.get("max").and_then(Value::as_int).unwrap_or(i64::MAX);
-                let val = rd.get("value").and_then(Value::as_int).unwrap_or(0);
-                if !(lo..=hi).contains(&val) {
-                    return Err(bad(&format!("relationship dimension {id} value {val} outside [{lo}, {hi}]")));
-                }
+        // Relationship dimension bounds, walked from the table against the definitions (EDICT-WP1)
+        for (k, val) in self.state.dims.rows.iter() {
+            let Some(d) = self.state.dims.defs.get(&k.0) else { continue };
+            if !(d.min..=d.max).contains(val) {
+                let dim = self.state.dims.names.text(k.0).map_or("", |s| s.as_str());
+                let from = self.state.dims.names.text(k.1).map_or("", |s| s.as_str());
+                let to = self.state.dims.names.text(k.2).map_or("", |s| s.as_str());
+                return Err(bad(&format!(
+                    "relationship dimension {dim} from {from} toward {to} value {val} outside [{}, {}]",
+                    d.min, d.max
+                )));
             }
         }
         // Ledger conservation for resources declaring `conserved` or `conserved_total` (EDICT 12.2; BA-CAR-001 ED-03.T1).
@@ -4968,13 +4969,12 @@ impl World {
                 }
             }
             nexus::SharedQuery::Relationship { from, to, dimension } => {
-                let val = self
-                    .state
-                    .rec("relationship_dimensions", &format!("dim:{dimension}:{from}>{to}"))
-                    .and_then(|r| r.get("value"))
-                    .and_then(Value::as_int)
-                    .or_else(|| self.state.rec("dimensions", &format!("dimension:{dimension}")).and_then(|d| d.get("initial")).and_then(Value::as_int));
-                val.map(|v| vec![Value::map([("value", v.into())])]).unwrap_or_default()
+                // The value comes from the dimension table (crate::dims): the row held, else the definition's
+                // initial; a dimension never defined holds nothing.
+                match self.state.dim_value(&from, &to, &dimension) {
+                    Value::Int(v) => vec![Value::map([("value", v.into())])],
+                    _ => Vec::new(),
+                }
             }
             nexus::SharedQuery::ObserverKnows { observer_id, predicate } => {
                 if !observer.may_read(&crate::domain::belief_policy(&observer_id)) {
