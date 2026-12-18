@@ -178,6 +178,11 @@ fn entry_commands(spec: &InitialCollection, key: &str, entry: &Value) -> Result<
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InitialRecords {
     collections: BTreeMap<String, Vec<Value>>,
+    /// The keys derivable from the stored entries of each collection (SCALE-1 part A): what
+    /// `insert`'s duplicate check consults instead of deriving every stored key per add. A pure
+    /// function of `collections` -- an entry whose key cannot be derived is stored with no key
+    /// here, exactly as the scan it replaces would not have found it. Never written out.
+    keys: BTreeMap<&'static str, BTreeSet<String>>,
 }
 
 impl InitialRecords {
@@ -208,8 +213,16 @@ impl InitialRecords {
 
     fn insert(&mut self, spec: &'static InitialCollection, key: &str, entry: Value) -> Result<String> {
         entry_commands(spec, key, &entry)?;
-        if self.entries(spec.collection).iter().any(|e| key_of(spec, e).ok().as_deref() == Some(key)) {
-            return Err(located(spec.collection, key, bad(&format!("{key} already exists in {}", spec.collection))));
+        {
+            let keys = self.keys.entry(spec.collection).or_default();
+            if keys.contains(key) {
+                return Err(located(spec.collection, key, bad(&format!("{key} already exists in {}", spec.collection))));
+            }
+            // The set holds what the scan compared: the entries' own derivable keys. An entry whose key
+            // cannot be derived goes into the collection with nothing here, and no later key finds it.
+            if let Ok(derived) = key_of(spec, &entry) {
+                keys.insert(derived);
+            }
         }
         self.collections.entry(spec.collection.to_string()).or_default().push(entry);
         Ok(key.to_string())
