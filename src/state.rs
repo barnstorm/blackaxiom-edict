@@ -590,12 +590,18 @@ impl State {
     /// Everything held from `from` toward others in `dimension`: `(to, value)`, ordered by `to` as text.
     /// A name never seen returns an empty list.
     pub fn dims_from(&self, from: &str, dimension: &str) -> Vec<(String, i64)> {
+        if self.dims.stale {
+            return crate::dims::table_from_records(self).from_rows(from, dimension);
+        }
         self.dims.from_rows(from, dimension)
     }
 
     /// Everything held toward `to` in `dimension`: `(from, value)`, ordered by `from` as text. A name never
     /// seen returns an empty list.
     pub fn dims_toward(&self, to: &str, dimension: &str) -> Vec<(String, i64)> {
+        if self.dims.stale {
+            return crate::dims::table_from_records(self).toward_rows(to, dimension);
+        }
         self.dims.toward_rows(to, dimension)
     }
 
@@ -608,6 +614,36 @@ impl State {
         }
         let fresh = crate::dims::table_from_records(self);
         self.dims.matches(&fresh)
+    }
+
+    /// The value held from `from` toward `to` in `dimension`, by text: from the table, or from the records
+    /// when the table is stale. `None` when the dimension or the pair holds nothing.
+    pub fn dim_held(&self, from: &str, to: &str, dimension: &str) -> Option<i64> {
+        if self.dims.stale {
+            crate::dims::held_from_records(self, from, to, dimension)
+        } else {
+            self.dims.held(from, to, dimension)
+        }
+    }
+
+    /// What a reader of one value sees, by text: the value held, else the definition's initial, else unknown
+    /// when the dimension was never defined -- from the table, or from the records when the table is stale.
+    pub fn dim_value(&self, from: &str, to: &str, dimension: &str) -> Value {
+        if self.dims.stale {
+            crate::dims::value_from_records(self, from, to, dimension)
+        } else {
+            self.dims.read(from, to, dimension)
+        }
+    }
+
+    /// Rebuilds the table from the records when it is stale; otherwise nothing. The first statement of the
+    /// `&mut` doors a write through `collection_mut` could have walked through (`domain::apply`,
+    /// `domain::decay`, `World::step`), so no reader after them answers from a table the records have
+    /// left behind.
+    pub fn dims_refresh(&mut self) {
+        if self.dims.stale {
+            self.dims = crate::dims::table_from_records(self);
+        }
     }
 
     pub fn to_value(&self) -> Value {

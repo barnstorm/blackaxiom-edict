@@ -823,6 +823,7 @@ pub fn apply(
     p: &Value,
     reason: &str,
 ) -> Result<Vec<Pending>> {
+    s.dims_refresh();
     check(cmd, p)?;
     let tick = s.tick;
     if cmd != "core:place_hold" && cmd != "core:release_hold" {
@@ -1599,7 +1600,7 @@ pub fn apply(
             // reads as the dimension's initial value; the edge is created only now that an input requires one.
             // The previous value comes from the dimension table (crate::dims): the row held, else the
             // definition's initial. The record id text is built once, for the record write below.
-            let previous = s.dims.held(&from, &to, &dim).unwrap_or_else(|| d.get("initial").and_then(Value::as_int).unwrap_or(0));
+            let previous = s.dim_held(&from, &to, &dim).unwrap_or_else(|| d.get("initial").and_then(Value::as_int).unwrap_or(0));
             let value = clamp(i_req(p, "value")?, lo, hi);
             let id = id_of(&from, &to, &dim);
             if s.rec("relationship_dimensions", &id).is_some() {
@@ -2178,7 +2179,7 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
 }
 
 /// The record id of one directional dimension edge.
-fn id_of(from: &str, to: &str, dim: &str) -> String {
+pub(crate) fn id_of(from: &str, to: &str, dim: &str) -> String {
     format!("dim:{dim}:{from}>{to}")
 }
 
@@ -2203,6 +2204,7 @@ fn dimension_changed(from: &str, to: &str, dim: &str, previous: i64, value: i64,
 /// Applies relationship-dimension decay toward the initial value, each change with its event; run in the
 /// maintenance phase (spec 11.2: "Apply decay at configured intervals", step 6).
 pub fn decay(s: &mut State) -> Vec<Pending> {
+    s.dims_refresh();
     // The rows that decay, walked in the table's key order -- the order of the records themselves (crate::dims).
     // Each moves one step toward its initial value, written with its id text, and commits its event; no record
     // is read.

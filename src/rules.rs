@@ -289,7 +289,7 @@ impl Expr {
                 let (from, to) = (string(from.eval_at(st, ev, depth + 1)?)?, string(to.eval_at(st, ev, depth + 1)?)?);
                 // The value comes from the dimension table (crate::dims): the row held, else the definition's
                 // initial; a dimension never defined stays unknown.
-                Ok(st.dims.read(&from, &to, name))
+                Ok(st.dim_value(&from, &to, name))
             }
             Expr::Belief { holder, fact } => {
                 let (holder, fact) = (string(holder.eval_at(st, ev, depth + 1)?)?, string(fact.eval_at(st, ev, depth + 1)?)?);

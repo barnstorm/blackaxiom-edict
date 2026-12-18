@@ -254,3 +254,82 @@ pub fn table_from_records(s: &crate::state::State) -> DimTable {
     t.stale = false;
     t
 }
+
+/// The value of one edge, answered from the records alone, for a reader whose table is stale: the record by
+/// its id (`crate::domain::id_of`, the one place the id text is built), else the one definition's initial.
+/// `None` when the dimension or the pair holds nothing.
+pub fn held_from_records(s: &crate::state::State, from: &str, to: &str, dimension: &str) -> Option<i64> {
+    s.rec("relationship_dimensions", &crate::domain::id_of(from, to, dimension))
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_int)
+        .or_else(|| {
+            s.rec("dimensions", &format!("dimension:{dimension}"))
+                .and_then(|d| d.get("initial"))
+                .and_then(Value::as_int)
+        })
+}
+
+/// What a reader of one value sees, answered from the records alone: the value held, else the definition's
+/// initial, else unknown when the dimension was never defined.
+pub fn value_from_records(s: &crate::state::State, from: &str, to: &str, dimension: &str) -> Value {
+    match held_from_records(s, from, to, dimension) {
+        Some(v) => Value::Int(v),
+        None => Value::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::State;
+
+    /// A write of one of the two collections straight through `collection_mut` leaves the table stale; while
+    /// it is so the readers answer from the records, `dims_match_records` refuses, and `dims_refresh`
+    /// brings the table back to the records.
+    #[test]
+    fn a_stale_table_is_never_read() {
+        let mut s = State::new("t", 1);
+        s.put_new(
+            "dimensions",
+            "dimension:d",
+            "dimension",
+            vec![
+                ("name", "d".into()),
+                ("min", Value::Int(-1000)),
+                ("max", Value::Int(1000)),
+                ("initial", Value::Int(0)),
+                ("decay", Value::Int(0)),
+            ],
+        );
+        s.put_new(
+            "relationship_dimensions",
+            "dim:d:a>b",
+            "relationship_dimension",
+            vec![
+                ("from", "a".into()),
+                ("to", "b".into()),
+                ("dimension", "d".into()),
+                ("value", Value::Int(5)),
+            ],
+        );
+        s.collection_mut("relationship_dimensions").insert(
+            "dim:d:c>b".to_string(),
+            Value::map([
+                ("from", "c".into()),
+                ("to", "b".into()),
+                ("dimension", "d".into()),
+                ("value", Value::Int(7)),
+            ]),
+        );
+        assert!(s.dims.stale);
+        assert_eq!(s.dim_value("c", "b", "d"), Value::Int(7));
+        assert_eq!(s.dim_held("c", "b", "d"), Some(7));
+        assert_eq!(s.dims_from("c", "d"), vec![("b".to_string(), 7)]);
+        assert_eq!(s.dims_from("a", "d"), vec![("b".to_string(), 5)]);
+        assert!(s.dims_match_records().is_err());
+        s.dims_refresh();
+        assert!(!s.dims.stale);
+        assert!(s.dims_match_records().is_ok());
+        assert_eq!(s.dim_value("c", "b", "d"), Value::Int(7));
+    }
+}

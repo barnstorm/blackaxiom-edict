@@ -1814,6 +1814,7 @@ impl World {
     // ---------------------------------------------------------------- time
 
     pub fn step(&mut self) -> Result<TickResult> {
+        self.state.dims_refresh();
         self.commit_points = 0;
         let backup = (self.state.clone(), self.journal.len(), self.log.len(), self.modules.clone(), self.traces.len(), self.rule_traces.len(), self.recorded_decisions.clone());
         let before = (self.state.revision, self.state.next_event_seq);
@@ -1945,7 +1946,7 @@ impl World {
         let st = &self.state;
         // Decay in progress (crate::dims): each moving row takes one step a tick, with its event, so crossing
         // ticks would keep the value but not the events.
-        if !st.dims.moving.is_empty() {
+        if st.dims.stale || !st.dims.moving.is_empty() {
             return true;
         }
         if st.recs("offices").any(|(_, o)| o.get("holder").map_or(true, |h| matches!(h, Value::Null)) && o.get("appointment_procedure").and_then(Value::as_str).is_some()) {
@@ -4970,7 +4971,7 @@ impl World {
             nexus::SharedQuery::Relationship { from, to, dimension } => {
                 // The value comes from the dimension table (crate::dims): the row held, else the definition's
                 // initial; a dimension never defined holds nothing.
-                match self.state.dims.read(&from, &to, &dimension) {
+                match self.state.dim_value(&from, &to, &dimension) {
                     Value::Int(v) => vec![Value::map([("value", v.into())])],
                     _ => Vec::new(),
                 }
