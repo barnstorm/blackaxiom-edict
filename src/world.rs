@@ -585,7 +585,7 @@ pub struct World {
     /// The rules each event type triggers, by their position in the content (spec 16.3: reactions in stable
     /// order for each committed event). Built once from the content, which does not change under a world: a tick
     /// that commits hundreds of events no longer scans every rule for each of them.
-    rules_by_event: BTreeMap<String, Vec<usize>>,
+    rules_by_event: RuleIndex,
     /// Checkpoints recorded for historical reconstruction (`record_checkpoint`, `query_at`; BA-CAR-001 ED-04).
     /// Keyed by the checkpoint's tick and whether inputs had already been accepted at that tick when it was taken
     /// (1) or not (0): only one taken before any (0) is the frontier of its tick; one taken after them holds what came
@@ -666,16 +666,21 @@ fn triggers_on(rule: &crate::rules::Rule, event_type: &str) -> bool {
 
 /// Event type -> the positions of the rules it triggers (an event trigger or a state-transition trigger), in
 /// content order.
-fn index_rules(content: &Content) -> BTreeMap<String, Vec<usize>> {
-    let mut index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+/// The rules filed under the key they watch (NEXUS hooks): an event rule and a state-transition rule under the
+/// key of their event type, in content order. Reacting to an event is one lookup of its type's key.
+type RuleIndex = nexus::KeyMap<nexus::hook::HookKey, std::sync::Arc<[usize]>>;
+
+fn index_rules(content: &Content, labels: &nexus::Labels) -> RuleIndex {
+    let mut index: nexus::KeyMap<nexus::hook::HookKey, Vec<usize>> = Default::default();
     for (ri, rule) in content.rules.iter().enumerate() {
         match &rule.trigger_kind {
-            crate::rules::RuleTrigger::Event(t) => index.entry(t.clone()).or_default().push(ri),
-            crate::rules::RuleTrigger::StateTransition { event_type } => index.entry(event_type.clone()).or_default().push(ri),
+            crate::rules::RuleTrigger::Event(t) | crate::rules::RuleTrigger::StateTransition { event_type: t } => {
+                index.entry(nexus::hook::HookKey::event(labels.intern(t))).or_default().push(ri)
+            }
             _ => {}
         }
     }
-    index
+    index.into_iter().map(|(key, rules)| (key, rules.into())).collect()
 }
 
 /// The observer policy of an event only those present saw (NEXUS 8). Its payload lists them in `witnesses`
@@ -699,7 +704,12 @@ fn s_of<'a>(v: &'a Value, k: &str) -> &'a str {
 impl World {
     /// The ids of the rules an event of this type triggers, in content order (what the reaction phase fires for it).
     pub fn rules_triggered_by(&self, event_type: &str) -> Vec<String> {
-        self.rules_by_event.get(event_type).map(|ix| ix.iter().map(|&ri| self.content.rules[ri].id.clone()).collect()).unwrap_or_default()
+        self.rules_watching(event_type).map(|ix| ix.iter().map(|&ri| self.content.rules[ri].id.clone()).collect()).unwrap_or_default()
+    }
+
+    /// The rules filed under the key of the event type `event_type`: found by the type's label.
+    fn rules_watching(&self, event_type: &str) -> Option<&std::sync::Arc<[usize]>> {
+        self.rules_by_event.get(&nexus::hook::HookKey::event(self.state.label(event_type)?))
     }
 
     pub fn create(cfg: WorldConfig, content: Content) -> Result<World> {
@@ -713,7 +723,7 @@ impl World {
         nexus::QualifiedId::parse(&format!("edict:{}", cfg.world_id))?;
         let state = State::new_in(&cfg.world_id, cfg.seed, labels);
         content.compile(&state.labels);
-        let rules_by_event = index_rules(&content);
+        let rules_by_event = index_rules(&content, &state.labels);
         Ok(World {
             cfg,
             content,
@@ -3671,17 +3681,17 @@ impl World {
             let ev = self.event_at(seq as u64).ok_or_else(|| internal("missing event"))?;
             // Only the rules this event type triggers, in content order: the index built from the content, or the
             // reference evaluator's scan of every rule (`WorldConfig::reference_rule_evaluator`; E15).
-            let triggered: Vec<usize> = if self.cfg.reference_rule_evaluator {
+            let triggered: std::sync::Arc<[usize]> = if self.cfg.reference_rule_evaluator {
                 self.content.rules.iter().enumerate().filter(|(_, r)| triggers_on(r, &ev.event_type)).map(|(ri, _)| ri).collect()
             } else {
-                self.rules_by_event.get(&ev.event_type).cloned().unwrap_or_default()
+                self.rules_watching(&ev.event_type).cloned().unwrap_or_default()
             };
             let for_modules = !self.modules.ordered.is_empty() && !ev.event_type.starts_with("module.");
             if triggered.is_empty() && !for_modules {
                 continue;
             }
             let ev = ev.clone();
-            for ri in triggered {
+            for &ri in triggered.iter() {
                 let rule = &self.content.rules[ri];
                 if seen.contains(&(rule.id.clone(), ev.event_id.clone())) {
                     continue;
@@ -4366,7 +4376,7 @@ impl World {
         };
         let mut decision_leases = nexus::LeaseManager::new();
         decision_leases.restore(leases.clone());
-        let rules_by_event = index_rules(&content);
+        let rules_by_event = index_rules(&content, &st.labels);
         // The checkpoint a world is restored from is a recorded frontier of it: a later historical query replays
         // from it with the log after it. What lies before it is not retained here (`query_at_frontier`).
         let after_inputs = log_accepted.iter().any(|&a| a >= restored_tick);
