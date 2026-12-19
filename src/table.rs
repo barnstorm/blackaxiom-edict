@@ -546,15 +546,20 @@ const META_COLS: [(&str, Kind); META] =
     [("id", Kind::Name), ("type", Kind::Name), ("created_tick", Kind::Any), ("updated_tick", Kind::Any), ("revision", Kind::Any), ("extensions", Kind::Any)];
 
 /// What the engine declares of one of its collections: the fields it reads by position, in column order after the
-/// metadata, and the columns it looks rows up by.
+/// metadata, the columns it looks rows up by, and the column that files each row by when it is due.
 pub struct Decl {
     pub name: &'static str,
     pub cols: &'static [(&'static str, Kind)],
     pub indexed: &'static [usize],
+    /// Files the rows of the collection by the tick each is due at, so what is due at a tick is read off the
+    /// front of an index and not found by walking the table: the column that says when, and, when not empty, the
+    /// column whose value says whether the row is still one whose due tick matters, with the values that keep it
+    /// so. Derived, like the value indexes: kept by the writes, never saved, not hashed.
+    pub due: Option<(&'static str, &'static str, &'static [&'static str])>,
 }
 
 macro_rules! table_decls {
-    ($( $tmod:ident = $tname:literal { $( $col:ident = $cname:literal : $kind:ident ),* $(,)? } [ $( $ix:ident ),* ] ; )*) => {
+    ($( $tmod:ident = $tname:literal { $( $col:ident = $cname:literal : $kind:ident ),* $(,)? } [ $( $ix:ident ),* ] $( due ($dt:literal, $ds:literal, [ $( $live:literal ),* ]) )? ; )*) => {
         #[allow(non_camel_case_types, dead_code)]
         #[repr(usize)]
         enum TableNo { $( $tmod ),* }
@@ -569,14 +574,24 @@ macro_rules! table_decls {
                 $( pub const $col: usize = super::META + ColNo::$col as usize; )*
             }
         )*
-        /// The engine's own collections, in table order.
-        pub const DECLS: &[Decl] = &[ $( Decl { name: $tname, cols: &[ $( ($cname, Kind::$kind) ),* ], indexed: &[ $( $tmod::$ix ),* ] } ),* ];
+        /// The engine's own collections, in table order. The due declaration names its columns by field: the tick,
+        /// the status (`""` when the collection has none: every row with a due tick is one whose due tick matters),
+        /// and the statuses that keep a row live.
+        pub const DECLS: &[Decl] = &[ $(
+            Decl { name: $tname, cols: &[ $( ($cname, Kind::$kind) ),* ], indexed: &[ $( $tmod::$ix ),* ],
+                due: due_decl!( $( $dt, $ds, [ $( $live ),* ] )? ) }
+        ),* ];
     };
+}
+
+macro_rules! due_decl {
+    () => { None };
+    ($dt:literal, $ds:literal, [ $( $live:literal ),* ]) => { Some(($dt, $ds, &[ $( $live ),* ])) };
 }
 
 table_decls! {
     individuals = "individuals" { STATUS = "status": Name, PLACE_ID = "place_id": Name, CAPABILITIES = "capabilities": Any } [PLACE_ID];
-    goals = "goals" { INDIVIDUAL = "individual": Name, STATUS = "status": Name, DEADLINE = "deadline_tick": Any, CONDITION = "condition": Any } [STATUS];
+    goals = "goals" { INDIVIDUAL = "individual": Name, STATUS = "status": Name, DEADLINE = "deadline_tick": Any, CONDITION = "condition": Any } [STATUS] due ("deadline_tick", "status", ["active"]);
     offer_slots = "offer_slots" { OFFER = "offer": Name, INDIVIDUAL = "individual": Name } [OFFER, INDIVIDUAL];
     offers = "offers" { ACTION = "action": Name, PLACE = "place": Name } [ACTION];
     place_links = "place_links" { FROM = "from": Name, TO = "to": Name } [FROM];
@@ -588,12 +603,12 @@ table_decls! {
     conditions = "conditions" { MET = "met": Any, SINCE = "since": Any } [];
     rule_cooldowns = "rule_cooldowns" { LAST_TICK = "last_tick": Any } [];
     holds = "holds" { } [];
-    scheduled_actions = "scheduled_actions" { STATUS = "status": Name, DUE_TICK = "due_tick": Any } [];
+    scheduled_actions = "scheduled_actions" { STATUS = "status": Name, DUE_TICK = "due_tick": Any } [STATUS] due ("due_tick", "status", ["running"]);
     deferred_intents = "deferred_intents" { } [];
-    reservations = "reservations" { EXPIRY_TICK = "expiry_tick": Any } [];
-    external_tasks = "external_tasks" { STATUS = "status": Name, EXPIRES_TICK = "expires_tick": Any } [];
-    commitments = "commitments" { STATUS = "status": Name, DUE_TICK = "due_tick": Any } [];
-    pending_deliveries = "pending_deliveries" { STATUS = "status": Name, DELIVERY_TICK = "delivery_tick": Any } [];
+    reservations = "reservations" { EXPIRY_TICK = "expiry_tick": Any } [] due ("expiry_tick", "", []);
+    external_tasks = "external_tasks" { STATUS = "status": Name, EXPIRES_TICK = "expires_tick": Any } [] due ("expires_tick", "status", ["pending", "accepted"]);
+    commitments = "commitments" { STATUS = "status": Name, DUE_TICK = "due_tick": Any } [] due ("due_tick", "status", ["proposed", "accepted"]);
+    pending_deliveries = "pending_deliveries" { STATUS = "status": Name, DELIVERY_TICK = "delivery_tick": Any } [] due ("delivery_tick", "status", ["pending"]);
     offices = "offices" { INSTITUTION = "institution": Name, HOLDER = "holder": Name } [HOLDER];
     memberships = "memberships" { INSTITUTION = "institution": Name, INDIVIDUAL = "individual": Name } [INDIVIDUAL];
     facts = "facts" { SUBJECT = "subject": Name, PREDICATE = "predicate": Name } [];
@@ -604,7 +619,7 @@ table_decls! {
     channels = "channels" { } [];
     collections = "collections" { } [];
     incarnations = "incarnations" { } [];
-    windows = "windows" { } [];
+    windows = "windows" { STATUS = "status": Name, DEADLINE = "deadline_tick": Any } [] due ("deadline_tick", "status", ["open"]);
     pending_ops = "pending_ops" { } [];
 }
 
@@ -699,6 +714,36 @@ impl Index {
     }
 }
 
+/// The rows of one collection filed by the tick each is due at: `(due tick, id)`, a row present only while its
+/// status is one of the declared live ones (every row with a due tick, when the collection declares none). What is
+/// due at a tick is the front of this, and the earliest due tick is its first key. Derived: kept by the writes,
+/// shared with every copy of the table, never saved.
+#[derive(Clone)]
+struct Due {
+    tick: usize,
+    status: Option<usize>,
+    live: &'static [&'static str],
+    by: Sorted<(i64, Label)>,
+}
+
+impl Due {
+    /// Whether a write to column `col` can change this row's entry.
+    fn watches(&self, col: usize) -> bool {
+        self.tick == col || self.status == Some(col)
+    }
+
+    /// The due tick of `row` while it is one whose due tick matters, else nothing.
+    fn key_of(&self, row: &Row, space: &LabelSpace) -> Option<i64> {
+        let tick = row.cell(self.tick).as_int()?;
+        let live = match self.status.map(|col| row.cell(col)) {
+            None => true,
+            Some(Cell::Label(said)) => space.get(*said).is_some_and(|name| self.live.iter().any(|l| *l == name.as_ref() as &str)),
+            Some(_) => false,
+        };
+        live.then_some(tick)
+    }
+}
+
 /// One collection of records.
 #[derive(Clone)]
 pub struct Table {
@@ -706,6 +751,7 @@ pub struct Table {
     schema: Arc<Schema>,
     rows: Keyed<Row>,
     indexes: Vec<Index>,
+    due: Option<Due>,
     /// Whether the collection has been written: one that has is part of the state even when it holds nothing.
     exists: bool,
 }
@@ -715,11 +761,17 @@ impl Table {
     pub fn new(name: &str, labels: &Labels) -> Table {
         let decl = DECLS.iter().find(|d| d.name == name);
         let declared = decl.map_or(&[][..], |d| d.cols);
-        let cols = labels.write(|space| {
+        let cols: Vec<Column> = labels.write(|space| {
             META_COLS.iter().chain(declared).map(|(field, kind)| Column { name: (*field).into(), label: space.intern(field), kind: *kind }).collect()
         });
         let indexes = decl.map_or(&[][..], |d| d.indexed).iter().map(|col| Index { col: *col, by: Trie::new() }).collect();
-        Table { name: name.into(), schema: Arc::new(Schema { cols }), rows: Keyed::default(), indexes, exists: false }
+        let due = decl.and_then(|d| d.due).map(|(tick, status, live)| Due {
+            tick: cols.iter().position(|c| c.name.as_str() == tick).unwrap_or(usize::MAX),
+            status: if status.is_empty() { None } else { cols.iter().position(|c| c.name.as_str() == status) },
+            live,
+            by: Sorted::new(),
+        });
+        Table { name: name.into(), schema: Arc::new(Schema { cols }), rows: Keyed::default(), indexes, due, exists: false }
     }
 
     pub fn name(&self) -> &str {
@@ -860,6 +912,16 @@ impl Table {
             for ix in &mut self.indexes {
                 ix.drop_unless_same(&space, &old, self.rows.get(id).expect("just put"), id);
             }
+            if let Some(d) = &mut self.due {
+                if let Some(t) = d.key_of(&old, &space) {
+                    d.by.remove(&(t, id));
+                }
+            }
+        }
+        if let Some(d) = &mut self.due {
+            if let Some(t) = d.key_of(self.rows.get(id).expect("just put"), &space) {
+                d.by.insert((t, id), ());
+            }
         }
     }
 
@@ -870,12 +932,29 @@ impl Table {
         if *self.rows.get(id)?.cell(col) == cell {
             return Some(cell);
         }
+        let due_old = match (&self.due, self.rows.get(id)) {
+            (Some(d), Some(row)) if d.watches(col) => {
+                let space = labels.read();
+                d.key_of(row, &space)
+            }
+            _ => None,
+        };
         let old = self.rows.get_mut(id)?.set(col, cell);
         if let Some(ix) = self.indexes.iter_mut().find(|ix| ix.col == col) {
             let space = labels.read();
             let new = self.rows.get(id).expect("written above").cell(col).clone();
             ix.drop(&space, &old, id);
             ix.add(&space, &new, id);
+        }
+        if self.due.as_ref().is_some_and(|d| d.watches(col)) {
+            let space = labels.read();
+            let d = self.due.as_mut().expect("watching");
+            if let Some(t) = due_old {
+                d.by.remove(&(t, id));
+            }
+            if let Some(t) = d.key_of(self.rows.get(id).expect("written above"), &space) {
+                d.by.insert((t, id), ());
+            }
         }
         Some(old)
     }
@@ -903,6 +982,11 @@ impl Table {
         for ix in &mut self.indexes {
             ix.drop(&space, old.cell(ix.col), id);
         }
+        if let Some(d) = &mut self.due {
+            if let Some(t) = d.key_of(&old, &space) {
+                d.by.remove(&(t, id));
+            }
+        }
         Some(old)
     }
 
@@ -913,6 +997,23 @@ impl Table {
         for ix in &mut self.indexes {
             ix.by.clear();
         }
+        if let Some(d) = &mut self.due {
+            d.by.clear();
+        }
+    }
+
+    /// The rows due at or before `tick` (their due column at most `tick`, their status one of the live ones), by
+    /// the text of their ids: what the walks that asked every row for this used to find.
+    pub fn due_at(&self, space: &LabelSpace, tick: i64) -> Vec<Label> {
+        let Some(d) = &self.due else { return Vec::new() };
+        let mut ids: Vec<Label> = d.by.keys().take_while(|(t, _)| *t <= tick).map(|(_, id)| *id).collect();
+        ids.sort_by_key(|l| space.rank(*l));
+        ids
+    }
+
+    /// The earliest tick a row of the collection is due at, when one is.
+    pub fn next_due(&self) -> Option<i64> {
+        self.due.as_ref().and_then(|d| d.by.first().map(|((t, _), _)| *t))
     }
 }
 

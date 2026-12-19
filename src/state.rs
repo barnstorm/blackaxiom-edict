@@ -866,6 +866,19 @@ impl State {
         self.table_of(coll).into_iter().flat_map(move |table| table.rows().map(move |row| (row.text(), table.value(row, labels))))
     }
 
+    /// The ids of the rows of the collection at place `t` that are due at or before `tick` (their declared due
+    /// column at most `tick`, their status one of the declared live ones), by the text of their ids: read off the
+    /// table's due index, not by asking every row.
+    pub fn due(&self, t: usize, tick: i64) -> Vec<String> {
+        let space = self.labels.read();
+        self.tables[t].due_at(&space, tick).iter().map(|l| self.name(*l).to_string()).collect()
+    }
+
+    /// The earliest tick a row of the collection at place `t` is due at, when one is.
+    pub fn next_due(&self, t: usize) -> Option<i64> {
+        self.tables[t].next_due()
+    }
+
     /// The records of `coll` whose `field` is the text `said`, in id order.
     pub fn recs_saying(&self, coll: &str, field: &str, said: &str) -> Vec<(&str, &Value)> {
         let Some(table) = self.table_of(coll) else { return Vec::new() };

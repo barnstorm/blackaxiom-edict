@@ -2030,11 +2030,7 @@ fn decide(s: &mut State, p: &Value) -> Result<Vec<Pending>> {
 /// Expire NEXUS reservations at their declared tick, removing the tracking record and ledger hold together.
 pub fn expire_contract_reservations(s: &mut State, resources: &BTreeSet<String>) -> Result<Vec<Pending>> {
     let tick = s.tick;
-    let ids: Vec<String> = s
-        .recs("reservations")
-        .filter(|(_, r)| r.get("expiry_tick").and_then(Value::as_int).map_or(false, |t| t <= tick))
-        .map(|(id, _)| id.to_string())
-        .collect();
+    let ids: Vec<String> = s.due(crate::table::reservations::T, tick);
     let mut out = Vec::new();
     for id in ids {
         let req = nexus::Reservation::from_value(need(s, "reservations", &id)?)?;
@@ -2053,11 +2049,7 @@ pub fn expire_contract_reservations(s: &mut State, resources: &BTreeSet<String>)
 pub fn expire(s: &mut State, resources: &BTreeSet<String>) -> Vec<Pending> {
     let tick = s.tick;
     let mut out = Vec::new();
-    let tasks: Vec<String> = s
-        .recs("external_tasks")
-        .filter(|(_, t)| matches!(field_str(t, "status"), "pending" | "accepted") && t.get("expires_tick").and_then(Value::as_int).map_or(false, |e| e <= tick))
-        .map(|(k, _)| k.to_string())
-        .collect();
+    let tasks: Vec<String> = s.due(crate::table::external_tasks::T, tick);
     for t in tasks {
         if let Some(task) = s.rec("external_tasks", &t).cloned() {
             if let Ok(rel) = release_stored(s, resources, task.get("reservations").unwrap_or(&Value::Null)) {
@@ -2067,7 +2059,8 @@ pub fn expire(s: &mut State, resources: &BTreeSet<String>) -> Vec<Pending> {
         s.update("external_tasks", &t, vec![("status", "expired".into())]);
         out.push(ev("task.expired", vec![t.clone()], Value::map([("id", t.as_str().into())])));
     }
-    let cs: Vec<String> = s.recs("commitments").filter(|(_, c)| open_commitment(field_str(c, "status")) && c.get("due_tick").and_then(Value::as_int).map_or(false, |d| d < tick)).map(|(k, _)| k.to_string()).collect();
+    // A commitment is overdue the tick after its due one: the due rows before this tick.
+    let cs: Vec<String> = s.due(crate::table::commitments::T, tick.saturating_sub(1));
     for c in cs {
         let held = s.rec("commitments", &c).and_then(|x| x.get("reservations")).cloned().unwrap_or(Value::Null);
         if let Ok(rel) = release_stored(s, resources, &held) {
@@ -2083,9 +2076,9 @@ pub fn expire(s: &mut State, resources: &BTreeSet<String>) -> Vec<Pending> {
 pub fn deliver_information(s: &mut State) -> Vec<Pending> {
     let tick = s.tick;
     let due: Vec<(String, Value)> = s
-        .recs("pending_deliveries")
-        .filter(|(_, d)| field_str(d, "status") == "pending" && d.get("delivery_tick").and_then(Value::as_int).map_or(false, |dt| dt <= tick))
-        .map(|(k, v)| (k.to_string(), v.clone()))
+        .due(crate::table::pending_deliveries::T, tick)
+        .into_iter()
+        .filter_map(|id| s.rec("pending_deliveries", &id).cloned().map(|v| (id, v)))
         .collect();
     let mut out = Vec::new();
     for (id, d) in due {

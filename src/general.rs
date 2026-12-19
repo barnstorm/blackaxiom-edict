@@ -1347,7 +1347,7 @@ pub fn close(s: &mut State, content: &Content, wid: &str, status: &str, reason: 
 /// Phase 3 work: windows whose deadline has come expire, and so do their open operations.
 pub fn expire_windows(s: &mut State, content: &Content) -> Result<Vec<Pending>> {
     let tick = s.tick;
-    let due: Vec<String> = s.recs(WINDOWS).filter(|(_, w)| text(w, "status") == "open" && w.get("deadline_tick").and_then(Value::as_int).is_some_and(|d| d <= tick)).map(|(k, _)| k.to_string()).collect();
+    let due: Vec<String> = s.due(crate::table::windows::T, tick);
     let mut out = Vec::new();
     for wid in due {
         out.extend(close(s, content, &wid, "expired", "deadline")?);
@@ -1357,7 +1357,7 @@ pub fn expire_windows(s: &mut State, content: &Content) -> Result<Vec<Pending>> 
 
 /// The earliest deadline of an open window: the next tick at which phase 3 has work for this module.
 pub fn next_deadline(s: &State) -> Option<nexus::Tick> {
-    s.recs(WINDOWS).filter(|(_, w)| text(w, "status") == "open").filter_map(|(_, w)| w.get("deadline_tick").and_then(Value::as_int)).min()
+    s.next_due(crate::table::windows::T)
 }
 
 /// What a window's procedure does next once every eligible actor has passed, if anything.

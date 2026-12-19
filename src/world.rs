@@ -2084,50 +2084,25 @@ impl World {
         if let Some((&t, _)) = self.recorded_decisions.range(now + 1..).next() {
             consider(t);
         }
-        for (_, r) in self.state.recs("reservations") {
-            if let Some(t) = r.get("expiry_tick").and_then(Value::as_int) {
-                consider(t);
+        // The rows filed by their due tick (crate::table): a reservation's expiry, a running scheduled action's
+        // completion, a pending or accepted task's expiry, a delivery, an active goal's deadline.
+        for t in [
+            crate::table::reservations::T,
+            crate::table::scheduled_actions::T,
+            crate::table::external_tasks::T,
+            crate::table::pending_deliveries::T,
+            crate::table::goals::T,
+        ] {
+            if let Some(d) = self.state.next_due(t) {
+                consider(d);
             }
         }
-        // A running scheduled action completes at its due tick (spec 15.4).
-        for (_, r) in self.state.recs("scheduled_actions") {
-            if r.get("status").and_then(Value::as_str) == Some("running") {
-                if let Some(t) = r.get("due_tick").and_then(Value::as_int) {
-                    consider(t);
-                }
-            }
+        // A commitment falls overdue the tick after its due one.
+        if let Some(d) = self.state.next_due(crate::table::commitments::T) {
+            consider(d.saturating_add(1));
         }
         if let Some(interval) = self.cfg.invariant_check_interval.filter(|i| *i > 0) {
             consider(now.saturating_add(interval - now.rem_euclid(interval)));
-        }
-        let int_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_int);
-        for (_, t) in self.state.recs("external_tasks") {
-            if matches!(s_of(t, "status"), "pending" | "accepted") {
-                if let Some(e) = int_of(t, "expires_tick") {
-                    consider(e);
-                }
-            }
-        }
-        for (_, c) in self.state.recs("commitments") {
-            if domain::open_commitment(s_of(c, "status")) {
-                if let Some(d) = int_of(c, "due_tick") {
-                    consider(d.saturating_add(1));
-                }
-            }
-        }
-        for (_, d) in self.state.recs("pending_deliveries") {
-            if s_of(d, "status") == "pending" {
-                if let Some(dt) = int_of(d, "delivery_tick") {
-                    consider(dt);
-                }
-            }
-        }
-        for (_, g) in self.state.recs("goals") {
-            if s_of(g, "status") == "active" {
-                if let Some(dl) = int_of(g, "deadline_tick") {
-                    consider(dl);
-                }
-            }
         }
         for r in &self.content.rules {
             if let crate::rules::RuleTrigger::Scheduled { every } = &r.trigger_kind {
@@ -3341,7 +3316,8 @@ impl World {
     /// participant is no longer active is interrupted by its policy, and each one that is due completes, or fails
     /// with its failure effects when the validation does not hold any more.
     fn resolve_scheduled_actions(&mut self) -> Result<usize> {
-        let running: Vec<Value> = self.state.recs("scheduled_actions").filter(|(_, r)| r.get("status").and_then(Value::as_str) == Some("running")).map(|(_, r)| r.clone()).collect();
+        // The running ones, read off the status index in the order of their ids (crate::table).
+        let running: Vec<Value> = self.state.recs_saying("scheduled_actions", "status", "running").into_iter().map(|(_, r)| r.clone()).collect();
         let mut count = 0;
         for record in running {
             let Some(act) = self.content.actions.iter().find(|a| Some(a.id.as_str()) == record.get("action_id").and_then(Value::as_str)).cloned() else { continue };
