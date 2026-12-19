@@ -351,7 +351,7 @@ impl<'a> Collector<'a> {
             let at = format!("setup/{}", i.operation_id);
             self.name(SymbolKind::Action, &i.action_type, &at);
             // A setup command may name a content action; its parameters are then those of the action's command.
-            let command = self.content.actions.iter().find(|a| a.id == i.action_type).map_or(i.action_type.as_str(), |a| a.command.as_str());
+            let command = self.content.action(&i.action_type).map_or(i.action_type.as_str(), |a| a.command.as_str());
             self.command_parameters(command, &i.parameters, &at);
         }
     }

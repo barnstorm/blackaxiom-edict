@@ -1053,7 +1053,7 @@ impl World {
         })
         .into_iter()
         .collect();
-        let outcome = crate::general::revalidate(&mut self.state, &self.content, id).and_then(|_| match self.content.actions.iter().find(|a| a.id == action).cloned() {
+        let outcome = crate::general::revalidate(&mut self.state, &self.content, id).and_then(|_| match self.content.action(&action).cloned() {
             Some(mut act) => {
                 std::sync::Arc::make_mut(&mut act).required_capabilities.clear();
                 let ai = AutonomousIntent { intent_id: id.to_string(), actor_id: actor.clone(), action_id: action.clone(), parameters: params.clone(), priority: 0, due_tick: self.state.tick };
@@ -1738,7 +1738,7 @@ impl World {
         self.lease_fence(intent)?;
         // A host command names a core command, or a content action (spec 14.2): the host reporting what happened
         // in its own simulation (a raid's outcome) through a game-defined action, checked and applied atomically.
-        let is_action = self.content.actions.iter().any(|a| a.id == intent.action_type);
+        let is_action = self.content.action(&intent.action_type).is_some();
         if !is_action {
             if !COMMAND_TYPES.contains(&intent.action_type.as_str()) && intent.action_type != EMIT {
                 return Err(bad(&format!("unknown command type {:?}", intent.action_type)));
@@ -2360,7 +2360,7 @@ impl World {
                 Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is denied {}", ai.actor_id, ai.action_id)))
             } else if let Err(e) = &causes {
                 Err(e.clone())
-            } else if let Some(act) = self.content.actions.iter().find(|a| a.id == ai.action_id).cloned() {
+            } else if let Some(act) = self.content.action(&ai.action_id).cloned() {
                 // Spec 14.2-14.3: an intent may name a content action definition. Its eligibility and precondition
                 // are checked against authoritative state now, after every earlier intent this tick, so an intent
                 // whose conditions an earlier one removed is rejected; by its execution mode it executes now,
@@ -2376,7 +2376,7 @@ impl World {
             // Spec 15.3: a later intent whose conditions an earlier one removed this tick is deferred to the next
             // tick when its action says so; it is still queued and leaves no receipt until it resolves.
             let deferred_now = matches!(&outcome, Err(e) if e.code == ErrorCode::PreconditionFailed)
-                && self.content.actions.iter().any(|a| a.id == ai.action_id && a.on_rival == crate::rules::RivalPolicy::Defer)
+                && self.content.action(&ai.action_id).is_some_and(|a| a.on_rival == crate::rules::RivalPolicy::Defer)
                 && self.state.rec("individuals", &ai.actor_id).and_then(|r| r.get("status")).and_then(Value::as_str) == Some("active");
             if deferred_now {
                 self.state.collection_mut("deferred_intents").insert(ai.intent_id.clone(), std::sync::Arc::new(autonomous_to_value(&ai)));
@@ -2509,7 +2509,7 @@ impl World {
         } else {
             Ok(())
         };
-        let action = self.content.actions.iter().find(|a| a.id == intent.action_type).cloned();
+        let action = self.content.action(&intent.action_type).cloned();
         let outcome = if let Some(e) = tracking_error {
             Err(e)
         } else {
@@ -3404,7 +3404,7 @@ impl World {
         let running: Vec<Value> = self.state.recs_saying("scheduled_actions", "status", "running").into_iter().map(|(_, r)| r.clone()).collect();
         let mut count = 0;
         for record in running {
-            let Some(act) = self.content.actions.iter().find(|a| Some(a.id.as_str()) == record.get("action_id").and_then(Value::as_str)).cloned() else { continue };
+            let Some(act) = record.get("action_id").and_then(Value::as_str).and_then(|id| self.content.action(id)).cloned() else { continue };
             let ai = Self::scheduled_intent(&record, "complete");
             let interrupted = record
                 .get("participants")
@@ -3457,7 +3457,7 @@ impl World {
             return Err(NexusError::new(ErrorCode::InvalidTransition, format!("scheduled action {id} is {}", record.get("status").and_then(Value::as_str).unwrap_or(""))));
         }
         let action_id = record.get("action_id").and_then(Value::as_str).unwrap_or("");
-        let act = self.content.actions.iter().find(|a| a.id == action_id).cloned().ok_or_else(|| state::unknown(action_id))?;
+        let act = self.content.action(action_id).cloned().ok_or_else(|| state::unknown(action_id))?;
         let ai = Self::scheduled_intent(&record, "cancelled");
         let mut ops = self.lifecycle_effects(&act, &ai, &act.cancellation_effects)?;
         ops.push(Op::Domain { command: CANCEL_SCHEDULED_ACTION.into(), params: Value::map([("id", id.into())]) });
@@ -3561,7 +3561,7 @@ impl World {
     /// task completes.
     fn external_action_outcome_ops(&self, task: &Value, result: &Value) -> Result<Vec<Op>> {
         let Some(action_id) = task.get("action_id").and_then(Value::as_str) else { return Ok(vec![]) };
-        let Some(act) = self.content.actions.iter().find(|a| a.id == action_id) else { return Ok(vec![]) };
+        let Some(act) = self.content.action(action_id) else { return Ok(vec![]) };
         let parameters = task.get("request").and_then(|r| r.get("parameters")).cloned().unwrap_or(Value::Map(BTreeMap::new().into()));
         let ai = AutonomousIntent { intent_id: task.get("request").and_then(|r| r.get("intent_id")).and_then(Value::as_str).unwrap_or("").to_string(), actor_id: task.get("subject").and_then(Value::as_str).unwrap_or("").to_string(), action_id: act.id.clone(), parameters, priority: 0, due_tick: self.state.tick };
         let (ops, outcome) = Self::content_action_ops_phase_in(&mut self.state.clone(), &self.instance_id(), &act, &ai, ActionPhase::Complete)?;
@@ -3711,7 +3711,7 @@ impl World {
                 let actor = if actor.is_empty() { self.state.name(who).to_string() } else { actor };
                 intents.push(AutonomousIntent {
                     // A target binding is part of the identity of an intent (spec 14.4); an action without targets keeps its id.
-                    intent_id: if self.content.actions.iter().any(|a| a.id == act_id && a.targets.is_some()) { format!("auto:{tick}:{actor}:{act_id}:{}", nexus::json::hash(&params).chars().take(8).collect::<String>()) } else { format!("auto:{tick}:{actor}:{act_id}") },
+                    intent_id: if self.content.action(&act_id).is_some_and(|a| a.targets.is_some()) { format!("auto:{tick}:{actor}:{act_id}:{}", nexus::json::hash(&params).chars().take(8).collect::<String>()) } else { format!("auto:{tick}:{actor}:{act_id}") },
                     actor_id: actor,
                     action_id: act_id,
                     parameters: params,
@@ -5379,7 +5379,7 @@ impl Provider for World {
                 }
             }
             let mut scratch = self.state.clone();
-            let ops = if let Some(act) = self.content.actions.iter().find(|a| a.id == intent.action_type) {
+            let ops = if let Some(act) = self.content.action(&intent.action_type) {
                 let mut act = act.clone();
                 std::sync::Arc::make_mut(&mut act).required_capabilities.clear();
                 let ai = AutonomousIntent {

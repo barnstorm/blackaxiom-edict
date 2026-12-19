@@ -508,7 +508,7 @@ pub fn validate(content: &Content) -> Result<()> {
     for p in &content.procedures {
         for s in &p.steps {
             for o in &s.operations {
-                let known = content.actions.iter().any(|a| a.id == o.action) || crate::ops::COMMAND_TYPES.contains(&o.action.as_str()) || o.action == crate::ops::EMIT;
+                let known = content.action(&o.action).is_some() || crate::ops::COMMAND_TYPES.contains(&o.action.as_str()) || o.action == crate::ops::EMIT;
                 if !known {
                     return Err(NexusError::new(ErrorCode::UnknownReference, format!("procedure {}: step {} permits {}, which is no content action or command", p.id, s.id, o.action)));
                 }

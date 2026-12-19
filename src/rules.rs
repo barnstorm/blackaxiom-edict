@@ -873,6 +873,13 @@ impl Content {
         Content::default()
     }
 
+    /// The action definition \`id\` names, found by halving the list, which is in id order: not by asking every
+    /// definition. \`None\` when no action of that id is declared.
+    pub fn action(&self, id: &str) -> Option<&std::sync::Arc<ActionDef>> {
+        let at = self.actions.partition_point(|a| a.id.as_str() < id);
+        self.actions.get(at).filter(|a| a.id == id)
+    }
+
     pub fn add_resource(&mut self, id: &str) -> Result<()> {
         QualifiedId::parse(id)?;
         self.resources.insert(id.to_string());
