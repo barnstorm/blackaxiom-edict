@@ -1,6 +1,7 @@
 [package]
 name = "blackaxiom-edict"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 description = "EDICT: authoritative persistent world simulation (state, ledger, rules, events, persistence, deterministic replay)"
 
