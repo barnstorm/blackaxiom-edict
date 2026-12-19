@@ -129,7 +129,7 @@ pub const CORE_EVENTS: &[EventSpec] = &[
     EventSpec {
         event_type: "entity.attribute_set",
         summary: "An attribute changed",
-        fields: &[("entity", "entity"), ("key", "string"), ("value", "value"), ("previous", "value")],
+        fields: &[("entity", "entity"), ("key", "string"), ("value", "value"), ("previous", "value"), ("changes", "change_list")],
     },
     EventSpec { event_type: "entity.archived", summary: "An entity was archived", fields: &[("id", "entity")] },
     EventSpec { event_type: "account.created", summary: "An account was opened", fields: &[("id", "account"), ("owner", "entity")] },

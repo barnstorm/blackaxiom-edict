@@ -185,8 +185,17 @@ fn catalog_matches_committed_events() {
             let actual: BTreeSet<&str> = ev.payload.as_map().unwrap().keys().map(|k| k.as_str()).collect();
             // `resource.transferred` omits the balances when it reports an archive move.
             let archive_move = ev.payload.get("reason").is_some() && ev.event_type == "resource.transferred";
+            // `entity.attribute_set` carries its change list (NEXUS `CHANGES_KEY`) only when the value actually
+            // changed (195c1f2): the catalog declares the field, and this comparison lets a declared field the
+            // event may leave out be absent. Whatever an event does carry must be declared, and every other
+            // declared field must be there.
+            let optional = ev.event_type == "entity.attribute_set" && !actual.contains("changes");
             if !archive_move {
-                assert_eq!(actual, declared, "{} payload differs from the catalog", ev.event_type);
+                let mut expected = declared.clone();
+                if optional {
+                    expected.remove("changes");
+                }
+                assert_eq!(actual, expected, "{} payload differs from the catalog", ev.event_type);
             }
         }
     }
