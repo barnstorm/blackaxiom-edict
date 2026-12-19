@@ -6,7 +6,7 @@ fn reports(w: &World) -> Vec<(i64, String)> {
 }
 
 fn settlement3_food(w: &World) -> i64 {
-    [3usize, 6, 9, 12].iter().map(|n| w.state().accounts[&scenario::account(*n)].balance(scenario::FOOD)).sum()
+    [3usize, 6, 9, 12].iter().map(|n| w.state().balance(&scenario::account(*n), scenario::FOOD)).sum()
 }
 
 #[test]
@@ -21,7 +21,7 @@ fn deliveries_follow_supply_cost_and_capacity() {
     assert!(settlement3_food(&w) > 0);
     assert_eq!(w.events().iter().filter(|e| e.event_type == "module.effect_failed").count(), 0);
     // currency moved from recipient to supplier
-    assert!(w.state().accounts[&scenario::account(2)].balance(scenario::CURRENCY) > 0);
+    assert!(w.state().balance(&scenario::account(2), scenario::CURRENCY) > 0);
 }
 
 #[test]

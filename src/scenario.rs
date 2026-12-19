@@ -160,7 +160,7 @@ impl Module for Exchange {
         // Needs: settlements without a producer that are running low on food and have nothing inbound.
         for place in ["place:s1", "place:s2", "place:s3"] {
             let has_producer = SUPPLIERS.iter().any(|(n, _, _)| place_of(*n) == place);
-            let recipients: Vec<String> = ctx.records("individuals").iter().filter(|(id, r)| field(r, "place_id") == place && !producers.contains(id)).map(|(id, _)| (*id).clone()).collect();
+            let recipients: Vec<String> = ctx.records("individuals").iter().filter(|(id, r)| field(r, "place_id") == place && !producers.iter().any(|p| p == id)).map(|(id, _)| id.to_string()).collect();
             let Some(recipient) = recipients.first().cloned() else { continue };
             if has_producer || Self::stock(ctx, place) >= LOW_STOCK || self.deliveries.iter().any(|d| recipients.contains(&d.recipient)) {
                 continue;

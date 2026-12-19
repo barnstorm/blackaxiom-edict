@@ -48,7 +48,7 @@ impl T {
         self.w.state().rec("offices", office).unwrap().get("holder").unwrap().clone()
     }
     fn task_of(&self, kind: &str) -> (String, Value) {
-        self.w.state().recs("external_tasks").map(|(id, x)| (id.clone(), x.clone())).find(|(_, x)| x.get("kind") == Some(&s(kind))).expect(kind)
+        self.w.state().recs("external_tasks").map(|(id, x)| (id.to_string(), x.clone())).find(|(_, x)| x.get("kind") == Some(&s(kind))).expect(kind)
     }
 }
 
@@ -361,7 +361,7 @@ fn ed_r03_t2_t3_deactivation_and_terminal_commitments_release_reservations() {
     t.run("core:create_external_task", m(vec![("id", s("task:accepted")), ("kind", s("duel:errand")), ("subject", s("person:1")), ("reservations", reserve())]));
     t.run("core:accept_external_task", m(vec![("task", s("task:accepted"))]));
     t.run("core:create_commitment", m(vec![("id", s("com:1")), ("debtor", s("person:1")), ("creditor", s("person:2")), ("resource", s("example:food")), ("quantity", 1.into()), ("reservations", reserve())]));
-    let available = |t: &T| t.w.state().accounts["acct:1"].available("example:food");
+    let available = |t: &T| t.w.state().available("acct:1", "example:food");
     assert_eq!(available(&t), 2, "three holds of two");
     assert_eq!(t.run("core:deactivate_individual", m(vec![("individual", s("person:1"))])), Status::Completed);
     assert_eq!(available(&t), 8, "every hold is given back");
@@ -382,18 +382,18 @@ fn ed_r03_t2_t3_deactivation_and_terminal_commitments_release_reservations() {
     t.run("core:produce", m(vec![("account", s("acct:person:2")), ("resource", s("example:food")), ("quantity", 8.into())]));
     let held = m(vec![("account", s("acct:person:1")), ("resource", s("example:food")), ("quantity", 3.into())]);
     t.run("core:create_commitment", m(vec![("id", s("com:a")), ("debtor", s("person:1")), ("creditor", s("person:2")), ("resource", s("example:food")), ("quantity", 2.into()), ("reservations", Value::List(vec![held.clone()]))]));
-    assert_eq!(t.w.state().accounts["acct:person:1"].available("example:food"), 5);
+    assert_eq!(t.w.state().available("acct:person:1", "example:food"), 5);
     t.run("core:transition_commitment", m(vec![("commitment", s("com:a")), ("to", s("accepted"))]));
-    assert_eq!(t.w.state().accounts["acct:person:1"].available("example:food"), 5, "accepted keeps the hold");
+    assert_eq!(t.w.state().available("acct:person:1", "example:food"), 5, "accepted keeps the hold");
     t.run("core:settle_commitment", m(vec![("commitment", s("com:a")), ("from_account", s("acct:person:1")), ("to_account", s("acct:person:2"))]));
-    assert_eq!(t.w.state().accounts["acct:person:1"].available("example:food"), 6, "fulfilled: the hold is released after the transfer");
+    assert_eq!(t.w.state().available("acct:person:1", "example:food"), 6, "fulfilled: the hold is released after the transfer");
     t.run("core:create_commitment", m(vec![("id", s("com:b")), ("debtor", s("person:1")), ("creditor", s("person:2")), ("resource", s("example:food")), ("quantity", 1.into()), ("reservations", Value::List(vec![held.clone()]))]));
     t.run("core:transition_commitment", m(vec![("commitment", s("com:b")), ("to", s("cancelled"))]));
-    assert_eq!(t.w.state().accounts["acct:person:1"].available("example:food"), 6, "cancelled: the hold is released");
+    assert_eq!(t.w.state().available("acct:person:1", "example:food"), 6, "cancelled: the hold is released");
     t.run("core:create_commitment", m(vec![("id", s("com:c")), ("debtor", s("person:1")), ("creditor", s("person:2")), ("resource", s("example:food")), ("quantity", 1.into()), ("due_tick", 1.into()), ("reservations", Value::List(vec![held]))]));
     t.w.step().unwrap();
     assert_eq!(t.w.state().rec("commitments", "com:c").unwrap().get("status"), Some(&s("expired")));
-    assert_eq!(t.w.state().accounts["acct:person:1"].available("example:food"), 6, "expired: the hold is released");
+    assert_eq!(t.w.state().available("acct:person:1", "example:food"), 6, "expired: the hold is released");
     t.w.check_invariants().unwrap();
 }
 

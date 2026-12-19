@@ -76,7 +76,7 @@ fn fingerprint(w: &World) -> (Tick, String, String, String, Vec<(String, u64, u6
 }
 
 fn ore(w: &World) -> i64 {
-    w.state().accounts["account:mine"].balance("example:ore")
+    w.state().balance("account:mine", "example:ore")
 }
 
 struct Counting(Arc<AtomicUsize>);

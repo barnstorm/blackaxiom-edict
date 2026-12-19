@@ -133,7 +133,7 @@ fn window_field(w: &World, id: &str, f: &str) -> Value {
 }
 
 fn spark(w: &World, acct: &str) -> i64 {
-    w.state().accounts[acct].balance("duel:spark")
+    w.state().balance(acct, "duel:spark")
 }
 
 fn event_types_since(w: &World, first: usize) -> Vec<String> {
@@ -298,7 +298,7 @@ fn entering_a_renewing_collection_retires_the_incarnation_a_reference_names() {
     assert_eq!(w.incarnation_of("creature:x"), 2);
     assert_eq!(w.validate_incarnation("creature:x", 1).unwrap_err().code, ErrorCode::InvalidTransition);
     // The persistent record and its history remain.
-    assert!(w.state().entities["creature:x"].active);
+    assert!(w.state().entity("creature:x").unwrap().active);
     let renewed = w.events().iter().find(|e| e.event_type == "incarnation.renewed").unwrap();
     assert_eq!(renewed.payload.get("incarnation"), Some(&Value::Int(2)));
     assert_eq!(renewed.correlation_id.as_deref(), Some("mv"));
@@ -406,7 +406,7 @@ fn a_priority_window_resolves_a_stack_of_operations_at_boundaries_that_share_a_t
     r3.receipts.iter().for_each(ok);
     assert_eq!(op_status(&w, "op:counter"), "completed");
     assert_eq!(op_status(&w, "op:strike"), "cancelled");
-    assert_eq!(w.state().entities["creature:x"].attrs["endurance"], Value::Int(3), "the cancelled strike did nothing");
+    assert_eq!(w.state().attr_of("creature:x", "endurance"), Value::Int(3), "the cancelled strike did nothing");
     assert_eq!((spark(&w, "acct:a"), spark(&w, "acct:b")), (3, 4));
     assert_eq!(r3.steps, 1);
 
@@ -580,7 +580,7 @@ fn a_procedure_saved_with_a_pending_stack_restores_and_replays_to_the_same_end()
     }
     assert_eq!(op_status(&whole, "op:s2"), "completed");
     assert_eq!(op_status(&whole, "op:s1"), "completed");
-    assert_eq!(whole.state().entities["creature:y"].attrs["endurance"], Value::Int(2));
+    assert_eq!(whole.state().attr_of("creature:y", "endurance"), Value::Int(2));
 
     let mut resumed = World::restore(p.config(), p.content.clone(), saved.as_ref().unwrap()).unwrap();
     assert_eq!(resumed.read_pending_operations(&Observer::unrestricted("host")).len(), 2);
@@ -624,7 +624,7 @@ fn a_pending_operation_is_revalidated_when_it_resolves() {
     assert_eq!(op_status(&w, "op:s"), "failed");
     let failed = w.events().iter().find(|e| e.event_type == "operation.failed").unwrap();
     assert_eq!(failed.payload.get("code"), Some(&s("INVALID_TRANSITION")));
-    assert_eq!(w.state().entities["creature:x"].attrs["endurance"], Value::Int(3));
+    assert_eq!(w.state().attr_of("creature:x", "endurance"), Value::Int(3));
     assert_eq!(spark(&w, "acct:a"), 3, "a failed resolution refunds nothing automatically (E5.2)");
 }
 
@@ -635,7 +635,7 @@ fn a_boundary_accepts_only_procedure_requests_and_needs_a_procedure() {
     let mut w = package().instantiate(false).unwrap();
     let r = w.resolve_boundary(&[cmd("x", "core:set_attr", Value::map([("entity", s("creature:x")), ("key", s("endurance")), ("value", 9.into())]))], None).unwrap();
     assert_eq!((r.receipts[0].status, r.receipts[0].code), (Status::Rejected, Some(ErrorCode::InvalidSchema)));
-    assert_eq!(w.state().entities["creature:x"].attrs["endurance"], Value::Int(3));
+    assert_eq!(w.state().attr_of("creature:x", "endurance"), Value::Int(3));
     // An actor acts for itself: a request whose actor_ref names another is refused.
     let mut forged = pass("f", "win:1", "player:a");
     forged.actor_ref = Some("player:b".into());
@@ -669,7 +669,7 @@ fn an_active_restriction_refuses_a_graph_request_by_every_route() {
     };
     let direct_strike = |n: &str, actor: &str| graph(cmd(n, "duel:strike", Value::map([("target", s("creature:x")), ("amount", 1.into())])), actor);
     let set = |n: &str, actor: &str| graph(cmd(n, "core:set_attr", Value::map([("entity", s("creature:y")), ("key", s("endurance")), ("value", 4.into())])), actor);
-    let endurance = |w: &World, e: &str| w.state().entities[e].attrs["endurance"].clone();
+    let endurance = |w: &World, e: &str| w.state().attr_of(e, "endurance").clone();
     for i in [rule("rule:truce", "duel:strike", None), rule("rule:bound", "core:set_attr", Some("player:a"))] {
         w.submit_command(&i).unwrap();
     }
@@ -793,14 +793,14 @@ fn a_content_invariant_refuses_the_transaction_that_would_break_it() {
     assert_eq!((r.status, r.code), (Status::Failed, Some(ErrorCode::InvalidTransition)), "{}", r.message);
     assert!(r.message.contains("duel:endurance_cap") && r.message.contains("creature:x"), "{}", r.message);
     ok(&w.command_status("fine").unwrap());
-    assert_eq!(w.state().entities["creature:x"].attrs["endurance"], Value::Int(3));
+    assert_eq!(w.state().attr_of("creature:x", "endurance"), Value::Int(3));
     assert_eq!(w.events()[events..].iter().filter(|e| e.event_type == "entity.attribute_set").count(), 1);
     w.check_invariants().unwrap();
     // A pending operation whose resolution would break it fails; the boundary goes on.
     w.resolve_boundary(&[open("win:1", "duel:priority"), strike("op:s", "win:1", "player:a", "acct:a", "creature:x", -20, None)], None).unwrap();
     w.resolve_boundary(&[pass("p1", "win:1", "player:a"), pass("p2", "win:1", "player:b")], None).unwrap();
     assert_eq!(op_status(&w, "op:s"), "failed");
-    assert_eq!(w.state().entities["creature:x"].attrs["endurance"], Value::Int(3));
+    assert_eq!(w.state().attr_of("creature:x", "endurance"), Value::Int(3));
 }
 
 // ------------------------------------------------------------------------------------------------ loading
@@ -1001,11 +1001,11 @@ fn an_expiring_cost_is_paid_from_the_oldest_credit_and_its_refund_is_a_fresh_cre
     let bid = cmd("bid:a", "core:submit_operation", Value::map([("id", s("bid:a")), ("window", s("win:s")), ("actor", s("player:a")), ("operation", s("duel:bid")), ("account", s("acct:a")), ("parameters", Value::map([("amount", 7.into())]))]));
     w.resolve_boundary(&[open("win:s", "duel:sealed"), bid], None).unwrap().receipts.iter().for_each(ok);
     assert_eq!(spark(&w, "acct:a"), 4);
-    assert_eq!(w.state().accounts["acct:a"].expiring["duel:spark"], vec![(credited + 20, 4)]);
+    assert_eq!(w.state().expiring("acct:a", "duel:spark"), vec![(credited + 20, 4)]);
     w.advance_to(opened_at + 5, None).unwrap();
     assert_eq!(op_status(&w, "bid:a"), "expired");
     assert_eq!(spark(&w, "acct:a"), 5, "the cost came back");
-    assert_eq!(w.state().accounts["acct:a"].expiring["duel:spark"], vec![(credited + 20, 4), (opened_at + 25, 1)]);
+    assert_eq!(w.state().expiring("acct:a", "duel:spark"), vec![(credited + 20, 4), (opened_at + 25, 1)]);
     w.advance_to(credited + 20, None).unwrap();
     assert_eq!((spark(&w, "acct:a"), spark(&w, "acct:b")), (1, 0));
     w.advance_to(opened_at + 25, None).unwrap();
@@ -1042,8 +1042,8 @@ fn reserved_package() -> WorldPackage {
 
 /// (balance, reserved, available) of an account's spark.
 fn sparks(w: &World, acct: &str) -> (i64, i64, i64) {
-    let a = &w.state().accounts[acct];
-    (a.balance("duel:spark"), a.reserved.get("duel:spark").copied().unwrap_or(0), a.available("duel:spark"))
+    let st = w.state();
+    (st.balance(acct, "duel:spark"), st.reserved(acct, "duel:spark").unwrap_or(0), st.available(acct, "duel:spark"))
 }
 
 /// Addendum 01 E7.1: "Each operation shall contain ... cost and reservation disposition"; E5.2 stage 4: "Compute
@@ -1096,7 +1096,7 @@ fn a_reserved_cost_is_held_at_acceptance_settled_at_resolution_and_released_on_c
         let res = world.resolve_boundary(&[pass("rp1", "win:r", "player:a"), pass("rp2", "win:r", "player:b")], None).unwrap();
         res.receipts.iter().for_each(ok);
         assert_eq!(op_status(world, "op:r1"), "completed");
-        assert_eq!(world.state().entities["creature:x"].attrs["endurance"], Value::Int(2), "the strike resolved");
+        assert_eq!(world.state().attr_of("creature:x", "endurance"), Value::Int(2), "the strike resolved");
         assert_eq!(sparks(world, "acct:a"), (3, 0, 3), "two consumed from the reservation; nothing left reserved");
         world.check_invariants().unwrap();
 
@@ -1108,7 +1108,7 @@ fn a_reserved_cost_is_held_at_acceptance_settled_at_resolution_and_released_on_c
         assert_eq!(window_field(world, "win:r", "status"), s("expired"));
         assert_eq!(op_status(world, "op:r4"), "expired");
         assert_eq!(sparks(world, "acct:a"), (3, 0, 3), "op:r4's reservation was released when its window expired");
-        assert_eq!(world.state().entities["creature:y"].attrs["endurance"], Value::Int(5), "the expired strike did nothing");
+        assert_eq!(world.state().attr_of("creature:y", "endurance"), Value::Int(5), "the expired strike did nothing");
         world.check_invariants().unwrap();
     }
     assert_eq!(restored.state_hash(), w.state_hash(), "the restored world settled and released the same way");
@@ -1166,7 +1166,7 @@ fn a_reserved_cost_is_released_when_its_operation_fails_at_resolution() {
         let released = world.events()[before..].iter().find(|e| e.event_type == "resource.released").expect("the release is committed");
         assert_eq!(released.payload.get("quantity"), Some(&Value::Int(2)));
         assert!(!world.events()[before..].iter().any(|e| e.event_type == "resource.consumed"), "nothing was settled from the reservation");
-        assert_eq!(world.state().entities["creature:x"].attrs["endurance"], Value::Int(3), "nothing of the strike was applied");
+        assert_eq!(world.state().attr_of("creature:x", "endurance"), Value::Int(3), "nothing of the strike was applied");
         world.check_invariants().unwrap();
     }
     assert_eq!((restored.state_hash(), restored.journal_hash()), (w.state_hash(), w.journal_hash()), "the restored world failed and released it the same way");

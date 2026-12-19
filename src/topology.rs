@@ -73,7 +73,7 @@ fn location(state: &State, wanted: Option<String>, within: Option<String>, obser
             let hazards = if p.get("hazards").is_some() { strings(p, "hazards") } else { strings(&Value::Map(policies.clone().into()), "hazards") };
             let affordances = if p.get("affordances").is_some() { strings(p, "affordances") } else { strings(&Value::Map(policies.clone().into()), "affordances") };
             TopologyLocation {
-                id: id.clone(),
+                id: id.to_string(),
                 name: p.get("name").and_then(Value::as_str).map(str::to_string),
                 place_type: p.get("place_type").and_then(Value::as_str).map(str::to_string),
                 within: p.get("parent").and_then(Value::as_str).map(str::to_string),
@@ -147,7 +147,7 @@ fn proximity(state: &State, origin: String, max_distance: Option<i64>, limit: Op
     let mut items: Vec<_> = state.recs("places")
         .filter(|(id, _)| place(state, id, observer).is_some())
         .filter_map(|(id, _)| route(state, &origin, id, who.as_deref(), observer).map(|(distance, _)| TopologyProximity {
-            location: id.clone(), distance, unit: Some("link_cost".into()), duration: None, risk: None,
+            location: id.to_string(), distance, unit: Some("link_cost".into()), duration: None, risk: None,
         }))
         .filter(|p| max_distance.map_or(true, |m| p.distance <= m))
         .collect();
@@ -182,7 +182,7 @@ fn opportunities(state: &State, location: Option<String>, action: Option<String>
         let capacity = offer.get("capacity").and_then(Value::as_int);
         let taken = state.recs_saying("offer_slots", "offer", id).len() as i64;
         out.push(TopologyOpportunity {
-            id: id.clone(),
+            id: id.to_string(),
             location: place_id,
             available: offer.get("open").and_then(Value::as_bool).unwrap_or(true) && capacity.map_or(true, |c| taken < c),
             action: offer.get("action").and_then(Value::as_str).map(str::to_string),
@@ -193,19 +193,23 @@ fn opportunities(state: &State, location: Option<String>, action: Option<String>
             tags: strings(offer, "tags"),
         }.to_value());
     }
-    for account in state.accounts.values() {
-        let owner = account.owner.clone();
+    let space = state.labels.read();
+    for account in state.accounts.iter() {
+        let owner = space.name(account.owner).to_string();
         if !observer.unrestricted && observer.id != owner { continue; }
         let Some(individual) = state.rec("individuals", &owner) else { continue };
         let place_id = text(individual, "place_id");
         if place_id.is_empty() || place(state, &place_id, observer).is_none() || location.as_deref().map_or(false, |l| l != place_id) {
             continue;
         }
-        for resource_id in account.balances.keys() {
+        let mut held: Vec<nexus::Label> = account.lines.iter().filter(|l| l.balance.is_some()).map(|l| l.resource).collect();
+        held.sort_by(|a, b| space.cmp_text(*a, *b));
+        for held in held {
+            let resource_id = &space.name(held).to_string();
             if resource.as_deref().map_or(false, |r| r != resource_id) { continue; }
-            let available = account.available(resource_id);
+            let available = account.available(held);
             out.push(TopologyOpportunity {
-                id: format!("account:{}:{resource_id}", account.id),
+                id: format!("account:{}:{resource_id}", space.name(account.id)),
                 location: place_id.clone(),
                 available: available > 0,
                 action: action.clone(),

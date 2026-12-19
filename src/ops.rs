@@ -1,7 +1,8 @@
 //! Typed state-changing operations. Commands and rule effects both reduce to `Op`.
 
-use crate::state::{bad, unknown, Account, Entity, Relationship, State};
-use nexus::{ErrorCode, NexusError, QualifiedId, Result, Value};
+use crate::state::{bad, unknown, Account, Attrs, Entity, Relationship, State};
+use crate::table::plain;
+use nexus::{ErrorCode, Label, NexusError, QualifiedId, Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const COMMAND_TYPES: &[&str] = &[
@@ -227,18 +228,20 @@ fn invalid_transition(m: String) -> NexusError {
     NexusError::new(ErrorCode::InvalidTransition, m)
 }
 
-fn active_entity<'a>(s: &'a State, id: &str) -> Result<&'a Entity> {
-    let e = s.entities.get(id).ok_or_else(|| unknown(id))?;
+/// The label of the active entity `id`.
+fn active_entity(s: &State, id: &str) -> Result<Label> {
+    let label = s.label(id).ok_or_else(|| unknown(id))?;
+    let e = s.entities.get(label).ok_or_else(|| unknown(id))?;
     if e.active {
-        Ok(e)
+        Ok(label)
     } else {
         Err(invalid_transition(format!("{id} is archived")))
     }
 }
 
 fn active_account<'a>(s: &'a State, id: &str) -> Result<&'a Account> {
-    let a = s.accounts.get(id).ok_or_else(|| unknown(id))?;
-    if !a.active || !s.entities.get(&a.owner).map_or(false, |e| e.active) {
+    let a = s.account(id).ok_or_else(|| unknown(id))?;
+    if !a.active || !s.entities.get(a.owner).map_or(false, |e| e.active) {
         return Err(invalid_transition(format!("{id} is archived")));
     }
     Ok(a)
@@ -265,15 +268,18 @@ pub fn expire_resources(s: &mut State) -> Vec<Pending> {
     let tick = s.tick;
     let mut out = Vec::new();
     // Only the accounts that hold a credit with an expiry are written (and so copied from the tick's backup).
-    let holders: Vec<String> = s.accounts.iter().filter(|(_, a)| !a.expiring.is_empty()).map(|(id, _)| id.clone()).collect();
+    let holders: Vec<Label> = s.accounts.iter().filter(|a| a.lines.iter().any(|l| !l.expiring.is_empty())).map(|a| a.id).collect();
     for id in holders {
-        let Some(a) = s.accounts.get_mut(&id) else { continue };
-        let types: Vec<String> = a.expiring.keys().cloned().collect();
+        let labels = s.labels.clone();
+        let Some(a) = s.accounts.get_mut(id) else { continue };
+        let space = labels.read();
+        let mut types: Vec<Label> = a.lines.iter().filter(|l| !l.expiring.is_empty()).map(|l| l.resource).collect();
+        types.sort_by(|x, y| space.cmp_text(*x, *y));
         for r in types {
-            let quantity = a.expire_due(&r, tick);
+            let quantity = a.expire_due(r, tick);
             if quantity > 0 {
                 touch(a, tick);
-                out.push(pending("resource.expired", &[&a.id], ledger_payload(&a.id, &r, quantity, a.balance(&r))));
+                out.push(pending("resource.expired", &[space.name(id)], ledger_payload(space.name(id), space.name(r), quantity, a.balance(r))));
             }
         }
     }
@@ -331,6 +337,9 @@ pub fn apply_in(s: &mut State, content: &crate::rules::Content, op: &Op, reason:
 /// Applies one operation on behalf of `reason`, the change's cause as its events record it (spec 11.2 step 6,
 /// 12.2): a command, an actor's intent, a rule or a module ([`crate::domain::REASON_COMMAND`] and its siblings).
 /// Each operation validates fully before mutating, so a failure leaves the state untouched.
+///
+/// An operation names things by their text, as the command that asked for it did. Each name is turned into its
+/// label once, here, and the rows are found and written by label.
 pub fn apply_from(
     s: &mut State,
     resources: &BTreeSet<String>,
@@ -347,11 +356,15 @@ pub fn apply_from(
     }
     match op {
         Op::CreateEntity { id, etype, attrs } => {
-            let id = fresh_id(s, "entity", id, |s, i| s.entities.contains_key(i))?;
-            s.entities.insert(
-                id.clone(),
-                Entity { id: id.clone(), etype: etype.clone(), attrs: attrs.clone(), active: true, created_tick: tick, updated_tick: tick, revision: 1 },
-            );
+            let id = fresh_id(s, "entity", id, |s, i| s.entity(i).is_some())?;
+            let labels = s.labels.clone();
+            labels.write(|space| {
+                let label = space.intern(&id);
+                let mut cells: Attrs = attrs.iter().map(|(k, v)| (space.intern(k), plain(v))).collect();
+                cells.sort_by_key(|(k, _)| *k);
+                let e = Entity { id: label, etype: space.intern(etype), attrs: cells, active: true, created_tick: tick, updated_tick: tick, revision: 1 };
+                s.entities.insert(space, label, e);
+            });
             Ok(vec![pending(
                 "entity.created",
                 &[&id],
@@ -359,33 +372,34 @@ pub fn apply_from(
             )])
         }
         Op::SetAttr { entity, key, value } => {
-            active_entity(s, entity)?;
-            let e = s.entities.get_mut(entity).unwrap();
-            let previous = e.attrs.insert(key.into(), value.clone());
+            let label = active_entity(s, entity)?;
+            let key_label = s.intern(key);
+            let e = s.entities.get_mut(label).expect("found above");
+            let previous = e.set_attr(key_label, plain(value));
             e.updated_tick = tick;
             e.revision += 1;
+            let previous = previous.value_or_unknown(&s.labels.read());
             Ok(vec![pending(
                 "entity.attribute_set",
                 &[entity],
-                Value::map([
-                    ("entity", entity.as_str().into()),
-                    ("key", key.as_str().into()),
-                    ("value", value.clone()),
-                    ("previous", previous.unwrap_or(Value::Unknown)),
-                ]),
+                Value::map([("entity", entity.as_str().into()), ("key", key.as_str().into()), ("value", value.clone()), ("previous", previous)]),
             )])
         }
         Op::ArchiveEntity { entity, transfer_to } => {
-            active_entity(s, entity)?;
-            let owned: Vec<String> = s.accounts.values().filter(|a| a.active && &a.owner == entity).map(|a| a.id.clone()).collect();
-            let mut moves: Vec<(String, String, i64)> = Vec::new();
-            for aid in &owned {
-                let a = &s.accounts[aid];
-                if a.reserved.values().any(|q| *q > 0) {
-                    return Err(precondition(format!("{aid} has active reservations")));
-                }
-                for (r, q) in a.balances.iter().filter(|(_, q)| **q > 0) {
-                    moves.push((aid.clone(), r.clone(), *q));
+            let label = active_entity(s, entity)?;
+            let owned: Vec<Label> = s.accounts.iter().filter(|a| a.active && a.owner == label).map(|a| a.id).collect();
+            let mut moves: Vec<(Label, Label, i64)> = Vec::new();
+            {
+                let space = s.labels.read();
+                for aid in &owned {
+                    let a = s.accounts.get(*aid).expect("listed above");
+                    if a.lines.iter().any(|l| l.reserved.unwrap_or(0) > 0) {
+                        return Err(precondition(format!("{} has active reservations", space.name(*aid))));
+                    }
+                    // The balances move in the order of the resources' names.
+                    let mut held: Vec<(Label, i64)> = a.lines.iter().filter_map(|l| Some((l.resource, l.balance.filter(|q| *q > 0)?))).collect();
+                    held.sort_by(|x, y| space.cmp_text(x.0, y.0));
+                    moves.extend(held.into_iter().map(|(r, q)| (*aid, r, q)));
                 }
             }
             let dest = match (moves.is_empty(), transfer_to) {
@@ -393,29 +407,30 @@ pub fn apply_from(
                 (false, None) => return Err(precondition(format!("{entity} holds resources; transfer_to is required"))),
                 (false, Some(t)) => {
                     let ta = active_account(s, t)?;
-                    if &ta.owner == entity {
+                    if ta.owner == label {
                         return Err(precondition("transfer_to must belong to another entity".into()));
                     }
-                    Some(t.clone())
+                    Some((ta.id, t.clone()))
                 }
             };
             let mut events = Vec::new();
-            if let Some(dest) = dest {
+            if let Some((dest, dest_text)) = dest {
                 for (aid, r, q) in moves {
-                    let to = s.accounts.get_mut(&dest).unwrap();
-                    let nb = to.balance(&r).checked_add(q).ok_or_else(|| precondition("balance overflow".into()))?;
-                    to.set_balance(&r, nb, tick, expiry(defs, &r));
+                    let (aid_text, r_text) = (s.name(aid), s.name(r));
+                    let to = s.accounts.get_mut(dest).expect("active above");
+                    let nb = to.balance(r).checked_add(q).ok_or_else(|| precondition("balance overflow".into()))?;
+                    to.set_balance(r, nb, tick, expiry(defs, &r_text));
                     touch(to, tick);
-                    let from = s.accounts.get_mut(&aid).unwrap();
-                    from.set_balance(&r, 0, tick, expiry(defs, &r));
+                    let from = s.accounts.get_mut(aid).expect("listed above");
+                    from.set_balance(r, 0, tick, expiry(defs, &r_text));
                     touch(from, tick);
                     events.push(pending(
                         "resource.transferred",
-                        &[&aid, &dest],
+                        &[&*aid_text, dest_text.as_str()],
                         Value::map([
-                            ("from", aid.as_str().into()),
-                            ("to", dest.as_str().into()),
-                            ("resource", r.as_str().into()),
+                            ("from", (&*aid_text).into()),
+                            ("to", dest_text.as_str().into()),
+                            ("resource", (&*r_text).into()),
                             ("quantity", q.into()),
                             ("reason", "archive".into()),
                         ]),
@@ -423,20 +438,22 @@ pub fn apply_from(
                 }
             }
             for aid in owned {
-                let a = s.accounts.get_mut(&aid).unwrap();
+                let a = s.accounts.get_mut(aid).expect("listed above");
                 a.active = false;
                 touch(a, tick);
             }
-            let rels: Vec<String> = s.relationships.values().filter(|r| &r.from == entity || &r.to == entity).map(|r| r.id.clone()).collect();
+            let rels: Vec<Label> = s.relationships.iter().filter(|r| r.from == label || r.to == label).map(|r| r.id).collect();
+            let labels = s.labels.clone();
+            let space = labels.read();
             for rid in rels {
-                let r = s.relationships.remove(&rid).unwrap();
+                let r = s.relationships.remove(&space, rid).expect("listed above");
                 events.push(pending(
                     "relationship.removed",
-                    &[&rid, &r.from, &r.to],
-                    Value::map([("id", rid.as_str().into()), ("kind", r.kind.as_str().into()), ("reason", "archive".into())]),
+                    &[space.name(rid), space.name(r.from), space.name(r.to)],
+                    Value::map([("id", space.name(rid).into()), ("kind", space.name(r.kind).into()), ("reason", "archive".into())]),
                 ));
             }
-            let e = s.entities.get_mut(entity).unwrap();
+            let e = s.entities.get_mut(label).expect("active above");
             e.active = false;
             e.updated_tick = tick;
             e.revision += 1;
@@ -444,56 +461,48 @@ pub fn apply_from(
             Ok(events)
         }
         Op::CreateAccount { id, owner } => {
-            active_entity(s, owner)?;
-            let id = fresh_id(s, "account", id, |s, i| s.accounts.contains_key(i))?;
-            s.accounts.insert(
-                id.clone(),
-                Account {
-                    id: id.clone(),
-                    owner: owner.clone(),
-                    balances: BTreeMap::new(),
-                    reserved: BTreeMap::new(),
-                    active: true,
-                    expiring: BTreeMap::new(),
-                    created_tick: tick,
-                    updated_tick: tick,
-                    revision: 1,
-                },
-            );
+            let owner_label = active_entity(s, owner)?;
+            let id = fresh_id(s, "account", id, |s, i| s.account(i).is_some())?;
+            let labels = s.labels.clone();
+            labels.write(|space| {
+                let label = space.intern(&id);
+                let a = Account { id: label, owner: owner_label, lines: Vec::new(), active: true, created_tick: tick, updated_tick: tick, revision: 1 };
+                s.accounts.insert(space, label, a);
+            });
             Ok(vec![pending("account.created", &[&id, owner], Value::map([("id", id.as_str().into()), ("owner", owner.as_str().into())]))])
         }
         Op::Produce { account, resource, quantity } => {
             known_resource(resources, resource)?;
-            let nb = active_account(s, account)?
-                .balance(resource)
-                .checked_add(*quantity)
-                .ok_or_else(|| precondition("balance overflow".into()))?;
+            let res = s.intern(resource);
+            let a = active_account(s, account)?;
+            let id = a.id;
+            let nb = a.balance(res).checked_add(*quantity).ok_or_else(|| precondition("balance overflow".into()))?;
             if let Some(cap) = defs.get(resource).and_then(|d| d.max_per_account) {
                 if nb > cap {
                     return Err(precondition(format!("{account} would exceed capacity {cap} for {resource}")));
                 }
             }
-            let a = s.accounts.get_mut(account).unwrap();
-            a.set_balance(resource, nb, tick, expiry(defs, resource));
+            let a = s.accounts.get_mut(id).expect("active above");
+            a.set_balance(res, nb, tick, expiry(defs, resource));
             touch(a, tick);
             Ok(vec![pending("resource.produced", &[account], ledger_payload(account, resource, *quantity, nb))])
         }
         Op::Consume { account, resource, quantity } => {
             known_resource(resources, resource)?;
+            let res = s.intern(resource);
             let a = active_account(s, account)?;
+            let id = a.id;
             let allow_debt = defs.get(resource).map_or(false, |d| d.allow_debt);
-            if !allow_debt && a.available(resource) < *quantity {
-                return Err(insufficient(account, resource, *quantity, a.available(resource)));
+            if !allow_debt && a.available(res) < *quantity {
+                return Err(insufficient(account, resource, *quantity, a.available(res)));
             }
-            let nb = a.balance(resource).checked_sub(*quantity).ok_or_else(|| precondition("balance underflow".into()))?;
-            let a = s.accounts.get_mut(account).unwrap();
-            a.set_balance(resource, nb, tick, expiry(defs, resource));
+            let nb = a.balance(res).checked_sub(*quantity).ok_or_else(|| precondition("balance underflow".into()))?;
+            let a = s.accounts.get_mut(id).expect("active above");
+            a.set_balance(res, nb, tick, expiry(defs, resource));
             touch(a, tick);
             Ok(vec![pending("resource.consumed", &[account], ledger_payload(account, resource, *quantity, nb))])
         }
-        Op::Transfer { from, to, resource, quantity } => {
-            Ok(vec![apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, tick)?])
-        }
+        Op::Transfer { from, to, resource, quantity } => Ok(vec![apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, tick)?]),
         Op::TransferLegs(legs) => {
             let backup = s.accounts.clone();
             let mut out = Vec::with_capacity(legs.len());
@@ -510,36 +519,44 @@ pub fn apply_from(
         }
         Op::Reserve { account, resource, quantity } => {
             known_resource(resources, resource)?;
+            let res = s.intern(resource);
             let a = active_account(s, account)?;
-            if a.available(resource) < *quantity {
-                return Err(insufficient(account, resource, *quantity, a.available(resource)));
+            let id = a.id;
+            if a.available(res) < *quantity {
+                return Err(insufficient(account, resource, *quantity, a.available(res)));
             }
-            let nr = a.reserved.get(resource).copied().unwrap_or(0) + quantity;
-            let a = s.accounts.get_mut(account).unwrap();
-            a.reserved.insert(resource.clone(), nr);
+            let nr = a.reserved(res) + quantity;
+            let a = s.accounts.get_mut(id).expect("active above");
+            a.set_reserved(res, nr);
             touch(a, tick);
             Ok(vec![pending("resource.reserved", &[account], ledger_payload(account, resource, *quantity, nr))])
         }
         Op::Release { account, resource, quantity } => {
             known_resource(resources, resource)?;
+            let res = s.intern(resource);
             let a = active_account(s, account)?;
-            let held = a.reserved.get(resource).copied().unwrap_or(0);
+            let id = a.id;
+            let held = a.reserved(res);
             if held < *quantity {
                 return Err(precondition(format!("{account} reserves only {held} {resource}")));
             }
-            let a = s.accounts.get_mut(account).unwrap();
-            a.reserved.insert(resource.clone(), held - quantity);
+            let a = s.accounts.get_mut(id).expect("active above");
+            a.set_reserved(res, held - quantity);
             touch(a, tick);
             Ok(vec![pending("resource.released", &[account], ledger_payload(account, resource, *quantity, held - quantity))])
         }
         Op::Relate { id, kind, from, to, attrs } => {
-            active_entity(s, from)?;
-            active_entity(s, to)?;
-            let id = fresh_id(s, "relationship", id, |s, i| s.relationships.contains_key(i))?;
-            s.relationships.insert(
-                id.clone(),
-                Relationship { id: id.clone(), kind: kind.clone(), from: from.clone(), to: to.clone(), attrs: attrs.clone(), created_tick: tick },
-            );
+            let from_label = active_entity(s, from)?;
+            let to_label = active_entity(s, to)?;
+            let id = fresh_id(s, "relationship", id, |s, i| s.relationship(i).is_some())?;
+            let labels = s.labels.clone();
+            labels.write(|space| {
+                let label = space.intern(&id);
+                let mut cells: Attrs = attrs.iter().map(|(k, v)| (space.intern(k), plain(v))).collect();
+                cells.sort_by_key(|(k, _)| *k);
+                let r = Relationship { id: label, kind: space.intern(kind), from: from_label, to: to_label, attrs: cells, created_tick: tick };
+                s.relationships.insert(space, label, r);
+            });
             Ok(vec![pending(
                 "relationship.created",
                 &[&id, from, to],
@@ -547,21 +564,21 @@ pub fn apply_from(
             )])
         }
         Op::Unrelate { id } => {
-            let r = s.relationships.remove(id).ok_or_else(|| unknown(id))?;
+            let label = s.label(id).filter(|l| s.relationships.contains(*l)).ok_or_else(|| unknown(id))?;
+            let labels = s.labels.clone();
+            let space = labels.read();
+            let r = s.relationships.remove(&space, label).expect("found above");
             Ok(vec![pending(
                 "relationship.removed",
-                &[id, &r.from, &r.to],
-                Value::map([("id", id.as_str().into()), ("kind", r.kind.as_str().into()), ("reason", "unrelate".into())]),
+                &[id, space.name(r.from), space.name(r.to)],
+                Value::map([("id", id.as_str().into()), ("kind", space.name(r.kind).into()), ("reason", "unrelate".into())]),
             )])
         }
         Op::Domain { command, params } => crate::domain::apply(s, resources, defs, command, params, reason),
         Op::General { command, .. } => Err(NexusError::new(ErrorCode::Internal, format!("{command} reads the content's definitions: apply it with ops::apply_in"))),
-        Op::Emit { event_type, payload, subjects, visibility } => Ok(vec![Pending {
-            event_type: event_type.clone(),
-            subjects: subjects.clone(),
-            payload: payload.clone(),
-            visibility: visibility.clone(),
-        }]),
+        Op::Emit { event_type, payload, subjects, visibility } => {
+            Ok(vec![Pending { event_type: event_type.clone(), subjects: subjects.clone(), payload: payload.clone(), visibility: visibility.clone() }])
+        }
     }
 }
 
@@ -579,24 +596,26 @@ fn apply_transfer_leg(
     if from == to {
         return Err(precondition("transfer endpoints must differ".into()));
     }
+    let res = s.intern(resource);
     let f = active_account(s, from)?;
     let t = active_account(s, to)?;
+    let (fid, tid) = (f.id, t.id);
     let allow_debt = defs.get(resource).map_or(false, |d| d.allow_debt);
-    if !allow_debt && f.available(resource) < quantity {
-        return Err(insufficient(from, resource, quantity, f.available(resource)));
+    if !allow_debt && f.available(res) < quantity {
+        return Err(insufficient(from, resource, quantity, f.available(res)));
     }
-    let tb = t.balance(resource).checked_add(quantity).ok_or_else(|| precondition("balance overflow".into()))?;
+    let tb = t.balance(res).checked_add(quantity).ok_or_else(|| precondition("balance overflow".into()))?;
     if let Some(cap) = defs.get(resource).and_then(|d| d.max_per_account) {
         if tb > cap {
             return Err(precondition(format!("{to} would exceed capacity {cap} for {resource}")));
         }
     }
-    let fb = f.balance(resource).checked_sub(quantity).ok_or_else(|| precondition("balance underflow".into()))?;
-    let fa = s.accounts.get_mut(from).unwrap();
-    fa.set_balance(resource, fb, tick, expiry(defs, resource));
+    let fb = f.balance(res).checked_sub(quantity).ok_or_else(|| precondition("balance underflow".into()))?;
+    let fa = s.accounts.get_mut(fid).expect("active above");
+    fa.set_balance(res, fb, tick, expiry(defs, resource));
     touch(fa, tick);
-    let ta = s.accounts.get_mut(to).unwrap();
-    ta.set_balance(resource, tb, tick, expiry(defs, resource));
+    let ta = s.accounts.get_mut(tid).expect("active above");
+    ta.set_balance(res, tb, tick, expiry(defs, resource));
     touch(ta, tick);
     Ok(pending(
         "resource.transferred",
@@ -613,10 +632,5 @@ fn apply_transfer_leg(
 }
 
 fn ledger_payload(account: &str, resource: &str, quantity: i64, balance: i64) -> Value {
-    Value::map([
-        ("account", account.into()),
-        ("resource", resource.into()),
-        ("quantity", quantity.into()),
-        ("balance", balance.into()),
-    ])
+    Value::map([("account", account.into()), ("resource", resource.into()), ("quantity", quantity.into()), ("balance", balance.into())])
 }

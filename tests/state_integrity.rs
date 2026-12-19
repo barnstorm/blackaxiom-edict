@@ -212,11 +212,11 @@ fn ed_r04_t3_belief_batch_link_and_archive_failures_restore_every_earlier_write(
     w.step().unwrap();
     assert_eq!(w.command_status("archive").unwrap().status, Status::Failed);
     assert_eq!(
-        w.state().accounts["acct:a1"].balance("example:food"),
+        w.state().balance("acct:a1", "example:food"),
         1,
         "the first transfer leg was rolled back"
     );
-    assert_eq!(w.state().accounts["acct:dest"].balance("example:food"), 0);
+    assert_eq!(w.state().balance("acct:dest", "example:food"), 0);
 }
 
 #[derive(Clone)]
@@ -412,7 +412,7 @@ fn ed_r04_t5_restore_uses_resource_definitions_and_checks_invariants_without_par
     }
     let restored = World::restore(WorldConfig::new("restore", 9), c.clone(), &reseal(&cp)).unwrap();
     assert_eq!(
-        restored.state().accounts["acct:a"].balance("example:debt"),
+        restored.state().balance("acct:a", "example:debt"),
         -3
     );
 
@@ -518,7 +518,7 @@ fn sys_r01_every_supported_checkpoint_version_migrates_and_unsupported_versions_
         c.add_resource("example:food").unwrap();
         let mut w = World::restore(WorldConfig::new("legacy", 5), c, &cp).unwrap();
         assert_eq!(w.tick(), 2);
-        assert_eq!(w.state().accounts["account:a"].balance("example:food"), 7);
+        assert_eq!(w.state().balance("account:a", "example:food"), 7);
         assert!(w.command_log().is_empty());
         w.submit_command(&cmd(
             &format!("v{version}:produce"),
@@ -532,7 +532,7 @@ fn sys_r01_every_supported_checkpoint_version_migrates_and_unsupported_versions_
         .unwrap();
         w.step().unwrap();
         assert_eq!(
-            w.state().accounts["account:a"].balance("example:food"),
+            w.state().balance("account:a", "example:food"),
             10,
             "v{version} semantics continue"
         );
@@ -664,7 +664,7 @@ fn ed_r03_t3_reservations_have_no_phantom_record_release_only_on_success_and_exp
         "expiry removed the tracking record"
     );
     assert_eq!(
-        w.state().accounts["acct:a"].available("example:food"),
+        w.state().available("acct:a", "example:food"),
         5,
         "expiry released the ledger hold"
     );
@@ -738,7 +738,7 @@ fn ed_r03_t3_reservation_fencing_uses_the_account_owner_not_the_account_id() {
     assert_eq!(accepted.status, Status::Queued, "{}", accepted.message);
     w.step().unwrap();
     assert_eq!(
-        w.state().accounts["acct:a"].available("example:food"),
+        w.state().available("acct:a", "example:food"),
         3,
         "the reservation under the lease's epoch was taken"
     );
@@ -748,7 +748,7 @@ fn ed_r03_t3_reservation_fencing_uses_the_account_owner_not_the_account_id() {
         "a release under another epoch is refused"
     );
     assert_eq!(
-        w.state().accounts["acct:a"].available("example:food"),
+        w.state().available("acct:a", "example:food"),
         3,
         "and the hold stands"
     );
@@ -758,7 +758,7 @@ fn ed_r03_t3_reservation_fencing_uses_the_account_owner_not_the_account_id() {
     );
     w.step().unwrap();
     assert_eq!(
-        w.state().accounts["acct:a"].available("example:food"),
+        w.state().available("acct:a", "example:food"),
         5,
         "released under the epoch that acquired it"
     );
@@ -776,7 +776,7 @@ fn ed_r04_t1_sparse_advancement_stops_for_reservation_expiry() {
             "sparse={sparse}"
         );
         assert_eq!(
-            w.state().accounts["acct:a"].available("example:food"),
+            w.state().available("acct:a", "example:food"),
             5,
             "sparse={sparse}"
         );

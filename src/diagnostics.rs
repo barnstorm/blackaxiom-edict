@@ -16,9 +16,11 @@ pub fn counters(w: &World) -> Value {
         }
     }
     let mut totals: BTreeMap<String, i64> = BTreeMap::new();
-    for a in st.accounts.values() {
-        for (r, q) in &a.balances {
-            *totals.entry(r.clone()).or_insert(0) += q;
+    for a in st.accounts.iter() {
+        for l in &a.lines {
+            if let Some(q) = l.balance {
+                *totals.entry(st.name(l.resource).to_string()).or_insert(0) += q;
+            }
         }
     }
     let active = st.recs("individuals").filter(|(_, r)| r.get("status").and_then(Value::as_str) == Some("active")).count();

@@ -105,7 +105,7 @@ fn i07_a_module_reading_through_the_contract_has_its_intent_committed_in_the_sam
     w.step().unwrap();
     assert_eq!(w.tick(), 2);
     assert_eq!(w.command_status("hook:eat:1").unwrap().status, nexus::Status::Completed, "{:?}", w.command_status("hook:eat:1"));
-    assert_eq!(w.state().accounts["acct:1"].balance("example:food"), 3, "the hook's intent resolved in the tick it was collected");
+    assert_eq!(w.state().balance("acct:1", "example:food"), 3, "the hook's intent resolved in the tick it was collected");
     assert!(w.events().iter().any(|e| e.event_type == "resource.consumed" && e.tick == 2), "committed at tick 2, the tick of the decision");
     assert_eq!(*write.borrow(), Some(ErrorCode::Unsupported), "a phase view refuses writes (and submit cannot even be called on it)");
     let seen = seen.borrow();
@@ -123,7 +123,7 @@ fn a_scoped_decision_observer_sees_only_what_it_may_read() {
     let seen = seen.borrow();
     assert_eq!(seen[0].get("available").and_then(Value::as_int), Some(5), "the balance is readable through the contract");
     assert!(seen[1].get("attrs").and_then(Value::as_map).map_or(true, |m| !m.contains_key("private.secret")), "a scoped observer does not see a private attribute: {:?}", seen[1]);
-    assert_eq!(w.state().accounts["acct:1"].balance("example:food"), 3, "and the module still acted on what it could see");
+    assert_eq!(w.state().balance("acct:1", "example:food"), 3, "and the module still acted on what it could see");
 }
 /// ED-A020: one decision authority per actor, registered; when another holds an actor's scope, EDICT's reference module
 /// stands down for that actor only and the registered authority decides through the hook.

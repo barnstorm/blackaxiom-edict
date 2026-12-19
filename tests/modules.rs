@@ -86,7 +86,7 @@ fn modules_react_through_the_transaction_manager_and_persist() {
     assert_eq!(pong.cause_event_ids.len(), 1);
     // an effect outside the manifest is reported and not committed
     assert!(evs.iter().any(|e| e.event_type == "module.effect_failed"));
-    assert!(w.state().entities.get("agent:sneaky").is_none());
+    assert!(w.state().entity("agent:sneaky").is_none());
 
     // module state is part of the checkpoint and is restored into a freshly loaded module
     let cp = w.export_checkpoint();

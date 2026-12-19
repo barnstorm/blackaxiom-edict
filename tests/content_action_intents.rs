@@ -68,8 +68,8 @@ fn a_content_action_runs_when_its_precondition_holds_and_a_later_rival_is_refuse
     let mut w = world(Hook { by_tick: vec![(2, vec![intent("intent:a", "person:a", "store:1"), intent("intent:b", "person:b", "store:1")])] });
     w.step().unwrap();
     assert_eq!(w.command_status("intent:a").unwrap().status, Status::Completed);
-    assert_eq!(w.state().entities["store:1"].attrs["guarded"], Value::Bool(true), "the action's own effect");
-    assert_eq!(w.state().entities["store:1"].attrs["held_by"], s("person:a"), "a content rule reacted to the action");
+    assert_eq!(w.state().attr_of("store:1", "guarded"), Value::Bool(true), "the action's own effect");
+    assert_eq!(w.state().attr_of("store:1", "held_by"), s("person:a"), "a content rule reacted to the action");
     let seized = w.events().iter().find(|e| e.event_type == "example:seize").expect("the action's event");
     assert_eq!(seized.payload.get("target"), Some(&s("store:1")));
     assert_eq!(seized.payload.get("actor_id"), Some(&s("person:a")));
@@ -97,8 +97,8 @@ fn a_host_command_may_name_a_content_action() {
     assert_eq!(w.command_status("host:seize:1").unwrap().status, Status::Completed);
     let second = w.command_status("host:seize:2").unwrap();
     assert_eq!(second.status, Status::Failed);
-    assert_eq!(w.state().entities["store:1"].attrs.get("guarded"), Some(&Value::Bool(true)));
-    assert_eq!(w.state().entities["store:1"].attrs.get("held_by"), Some(&s("host:test")), "the issuer acts; rules react as usual");
+    assert_eq!(w.state().attr("store:1", "guarded").as_ref(), Some(&Value::Bool(true)));
+    assert_eq!(w.state().attr("store:1", "held_by").as_ref(), Some(&s("host:test")), "the issuer acts; rules react as usual");
     let unknown = w.submit_command(&cmd("host:x", "example:nothing", Value::Map(Default::default())));
     assert!(unknown.map_or(true, |r| r.status == Status::Rejected), "unknown actions are still refused");
 }

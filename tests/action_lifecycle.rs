@@ -120,31 +120,31 @@ fn ed_r03_t1_action_fields_are_validated_at_load_and_consumed_at_execution() {
     w.submit_command(&Intent { actor_ref: Some("person:worker".into()), ..cmd("h3", "example:guarded", Value::map([])) }).unwrap();
     w.step().unwrap();
     assert_eq!(w.command_status("h3").unwrap().code, Some(ErrorCode::NotAuthorised));
-    assert!(w.state().entities["person:worker"].attrs.get("guarded").is_none());
+    assert!(w.state().attr("person:worker", "guarded").as_ref().is_none());
     run(&mut w, "g", "core:grant_authority", Value::map([("id", s("grant:yard")), ("grantor", s("host:test")), ("subject", s("person:worker")), ("action", s("example:guarded")), ("effect", s("allow")), ("scope", s("example:yard"))]));
     w.submit_command(&Intent { actor_ref: Some("person:worker".into()), ..cmd("h4", "example:guarded", Value::map([])) }).unwrap();
     w.step().unwrap();
     assert_eq!(w.command_status("h4").unwrap().status, Status::Completed, "{}", w.command_status("h4").unwrap().message);
-    assert_eq!(w.state().entities["person:worker"].attrs["guarded"], Value::Bool(true));
+    assert_eq!(w.state().attr_of("person:worker", "guarded"), Value::Bool(true));
     // Reservations are checked and released, costs consumed; a cost beyond the balance fails the action.
-    let wood = |w: &World| (w.state().accounts["acct:worker"].balance("example:wood"), w.state().accounts["acct:worker"].available("example:wood"));
+    let wood = |w: &World| (w.state().balance("acct:worker", "example:wood"), w.state().available("acct:worker", "example:wood"));
     assert_eq!(wood(&w), (10, 10));
     w.submit_command(&Intent { actor_ref: Some("person:worker".into()), ..cmd("h5", "example:build", Value::map([("target", s("site:a"))])) }).unwrap();
     w.step().unwrap();
     assert_eq!(w.command_status("h5").unwrap().status, Status::Completed, "{}", w.command_status("h5").unwrap().message);
     assert_eq!(w.command_status("h5").unwrap().details.get("outcome"), Some(&s("default")));
     assert_eq!(wood(&w), (9, 9), "one wood consumed, the reservation released");
-    assert_eq!(w.state().entities["site:a"].attrs["built"], Value::Bool(true));
+    assert_eq!(w.state().attr_of("site:a", "built"), Value::Bool(true));
     // Outcome alternatives: the first whose condition holds names the outcome and supplies the effects.
     w.submit_command(&Intent { actor_ref: Some("person:worker".into()), ..cmd("h6", "example:report", Value::map([])) }).unwrap();
     w.step().unwrap();
     assert_eq!(w.command_status("h6").unwrap().details.get("outcome"), Some(&s("ready")));
-    assert_eq!(w.state().entities["site:b"].attrs["reported"], s("ready"));
+    assert_eq!(w.state().attr_of("site:b", "reported"), s("ready"));
     run(&mut w, "notready", "core:set_attr", Value::map([("entity", s("site:b")), ("key", s("ready")), ("value", false.into())]));
     w.submit_command(&Intent { actor_ref: Some("person:worker".into()), ..cmd("h7", "example:report", Value::map([])) }).unwrap();
     w.step().unwrap();
     assert_eq!(w.command_status("h7").unwrap().details.get("outcome"), Some(&s("otherwise")));
-    assert_eq!(w.state().entities["site:b"].attrs["reported"], s("otherwise"));
+    assert_eq!(w.state().attr_of("site:b", "reported"), s("otherwise"));
     w.check_invariants().unwrap();
 }
 
@@ -165,7 +165,7 @@ fn ed_r03_t1_target_selection_enumerates_bindings_in_canonical_order_within_the_
     run(&mut w, "g", "core:set_goal", Value::map([("individual", s("person:worker")), ("name", s("patrol"))]));
     w.step().unwrap();
     assert!(!w.events().iter().any(|e| e.event_type == "example:patrol"), "the first binding alone is not ready");
-    assert!(w.state().entities["person:worker"].attrs.get("patrolled").is_none());
+    assert!(w.state().attr("person:worker", "patrolled").as_ref().is_none());
     let wider = actions.replace("\"limit\":1", "\"limit\":2");
     let mut w = world(&wider, Some(Hook { by_tick: vec![], seen }), false);
     run(&mut w, "extra", "core:create_individual", Value::map([("id", s("person:extra")), ("display_name", s("Extra")), ("capabilities", Value::List(vec![s("builder")])), ("attributes", Value::map([("ready", false.into())]))]));
@@ -176,8 +176,8 @@ fn ed_r03_t1_target_selection_enumerates_bindings_in_canonical_order_within_the_
     let patrols: Vec<&nexus::Event> = w.events().iter().filter(|e| e.event_type == "example:patrol" && e.tick == tick).map(|e| &**e).collect();
     assert_eq!(patrols.len(), 1, "one intent per actor per tick");
     assert_eq!(patrols[0].payload.get("target"), Some(&s("person:worker")), "the binding whose precondition holds");
-    assert_eq!(w.state().entities["person:worker"].attrs["patrolled"], Value::Bool(true));
-    assert!(w.state().entities["person:extra"].attrs.get("patrolled").is_none());
+    assert_eq!(w.state().attr_of("person:worker", "patrolled"), Value::Bool(true));
+    assert!(w.state().attr("person:extra", "patrolled").as_ref().is_none());
 }
 
 const SCHEDULED: &str = r#"[{"id":"example:build","command":"core:emit","execution_mode":"scheduled","duration_ticks":3,"goal_contribution":500,"required_capabilities":["builder"],
@@ -206,7 +206,7 @@ fn started(sparse: bool) -> World {
 }
 
 fn wood(w: &World) -> (i64, i64) {
-    (w.state().accounts["acct:worker"].balance("example:wood"), w.state().accounts["acct:worker"].available("example:wood"))
+    (w.state().balance("acct:worker", "example:wood"), w.state().available("acct:worker", "example:wood"))
 }
 
 fn record(w: &World) -> Value {
@@ -229,7 +229,7 @@ fn ed_r04_t1_scheduled_actions_reserve_at_start_and_end_at_their_due_tick_by_the
     assert_eq!((r.get("action_id").cloned(), r.get("participants").cloned(), r.get("start_tick").cloned(), r.get("due_tick").cloned(), r.get("remaining_work").cloned(), r.get("interruption_policy").cloned(), r.get("status").cloned()), (Some(s("example:build")), Some(Value::List(vec![s("person:worker")])), Some(Value::Int(start_tick)), Some(Value::Int(due_tick)), Some(Value::Int(3)), Some(s("cancel")), Some(s("running"))));
     assert_eq!(r.get("reservations"), Some(&Value::List(vec![Value::map([("account", s("acct:worker")), ("resource", s("example:wood")), ("quantity", 2.into())])])));
     assert!(dense.events().iter().any(|e| e.event_type == "action.scheduled" && e.tick == start_tick && e.payload.get("due_tick") == Some(&Value::Int(due_tick))));
-    assert_eq!(dense.state().entities["site:a"].attrs["built"], Value::Bool(false));
+    assert_eq!(dense.state().attr_of("site:a", "built"), Value::Bool(false));
     // Not due at the two ticks after the start: the hold stands.
     dense.step().unwrap();
     dense.step().unwrap();
@@ -238,7 +238,7 @@ fn ed_r04_t1_scheduled_actions_reserve_at_start_and_end_at_their_due_tick_by_the
     dense.step().unwrap();
     assert_eq!(dense.tick(), due_tick);
     assert_eq!(wood(&dense), (9, 9), "one wood consumed at completion, the hold released");
-    assert_eq!(dense.state().entities["site:a"].attrs["built"], Value::Bool(true));
+    assert_eq!(dense.state().attr_of("site:a", "built"), Value::Bool(true));
     let r = record(&dense);
     assert_eq!((r.get("status").cloned(), r.get("remaining_work").cloned(), r.get("outcome").cloned(), r.get("end_tick").cloned()), (Some(s("completed")), Some(Value::Int(0)), Some(s("default")), Some(Value::Int(due_tick))));
     let done = dense.events().iter().find(|e| e.event_type == "action.completed").unwrap();
@@ -257,8 +257,8 @@ fn ed_r04_t1_scheduled_actions_reserve_at_start_and_end_at_their_due_tick_by_the
     assert_eq!(run(&mut w, "off", "core:deactivate_individual", Value::map([("individual", s("person:worker"))])), Status::Completed);
     assert_eq!(w.tick(), start_tick + 1);
     assert_eq!(wood(&w), (10, 10), "the hold is released when the action is interrupted");
-    assert_eq!(w.state().entities["site:a"].attrs["stopped"], Value::Bool(true), "the interruption effects");
-    assert_eq!(w.state().entities["site:a"].attrs["built"], Value::Bool(false), "nothing was built");
+    assert_eq!(w.state().attr_of("site:a", "stopped"), Value::Bool(true), "the interruption effects");
+    assert_eq!(w.state().attr_of("site:a", "built"), Value::Bool(false), "nothing was built");
     let r = record(&w);
     assert_eq!((r.get("status").cloned(), r.get("remaining_work").cloned()), (Some(s("cancelled")), Some(Value::Int(0))));
     assert!(w.events().iter().any(|e| e.event_type == "action.interrupted" && e.tick == start_tick + 1));
@@ -271,7 +271,7 @@ fn ed_r04_t1_scheduled_actions_reserve_at_start_and_end_at_their_due_tick_by_the
     w.step().unwrap();
     assert_eq!(record(&w).get("interruption_policy"), Some(&s("complete")));
     assert_eq!(run(&mut w, "off", "core:deactivate_individual", Value::map([("individual", s("person:worker"))])), Status::Completed);
-    assert_eq!(w.state().entities["site:a"].attrs["built"], Value::Bool(true), "completed by policy");
+    assert_eq!(w.state().attr_of("site:a", "built"), Value::Bool(true), "completed by policy");
     assert_eq!(wood(&w), (9, 9));
     assert_eq!(record(&w).get("status"), Some(&s("completed")));
     assert!(w.events().iter().any(|e| e.event_type == "action.interrupted" && e.payload.get("policy") == Some(&s("complete")) && e.payload.get("outcome") == Some(&s("default"))));
@@ -283,8 +283,8 @@ fn ed_r04_t1_scheduled_actions_reserve_at_start_and_end_at_their_due_tick_by_the
     w.step().unwrap();
     assert_eq!(w.tick(), due_tick);
     assert_eq!(wood(&w), (10, 10), "the hold is released; no cost is paid");
-    assert_eq!(w.state().entities["site:a"].attrs["retry"], Value::Bool(true), "the failure effects");
-    assert_eq!(w.state().entities["site:a"].attrs["built"], Value::Bool(false));
+    assert_eq!(w.state().attr_of("site:a", "retry"), Value::Bool(true), "the failure effects");
+    assert_eq!(w.state().attr_of("site:a", "built"), Value::Bool(false));
     let r = record(&w);
     assert_eq!((r.get("status").cloned(), r.get("code").cloned()), (Some(s("failed")), Some(s("PRECONDITION_FAILED"))));
     assert!(w.events().iter().any(|e| e.event_type == "action.failed" && e.tick == due_tick));
@@ -295,7 +295,7 @@ fn ed_r04_t1_scheduled_actions_reserve_at_start_and_end_at_their_due_tick_by_the
     let id = record(&w).get("id").cloned().unwrap();
     assert_eq!(run(&mut w, "cancel", "core:cancel_scheduled_action", Value::map([("id", id.clone())])), Status::Completed);
     assert_eq!(wood(&w), (10, 10));
-    assert_eq!(w.state().entities["site:a"].attrs["cancelled"], Value::Bool(true));
+    assert_eq!(w.state().attr_of("site:a", "cancelled"), Value::Bool(true));
     assert_eq!(record(&w).get("status"), Some(&s("cancelled")));
     assert!(w.events().iter().any(|e| e.event_type == "action.cancelled"));
     assert_eq!(run(&mut w, "again", "core:cancel_scheduled_action", Value::map([("id", id.clone())])), Status::Failed);
@@ -388,29 +388,29 @@ fn ed_r03_t2_external_actions_are_tasks_whose_result_applies_the_chosen_outcome(
       "outcomes":[{"name":"delivered","when":{"attr":{"entity":{"event_field":"target"},"key":"ready"}},"effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"delivered","value":{"lit":true}}}]},
                  {"name":"refused","effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"refused","value":{"lit":true}}}]}]}]"#;
     let mut w = world(actions, None, false);
-    let wood = |w: &World| (w.state().accounts["acct:worker"].balance("example:wood"), w.state().accounts["acct:worker"].available("example:wood"));
+    let wood = |w: &World| (w.state().balance("acct:worker", "example:wood"), w.state().available("acct:worker", "example:wood"));
     w.submit_command(&Intent { actor_ref: Some("person:worker".into()), ..cmd("d:1", "example:deliver", Value::map([("target", s("site:a"))])) }).unwrap();
     w.step().unwrap();
     assert_eq!(w.command_status("d:1").unwrap().status, Status::Completed, "{}", w.command_status("d:1").unwrap().message);
-    let (task, record) = w.state().recs("external_tasks").map(|(id, t)| (id.clone(), t.clone())).next().expect("the action became a task");
+    let (task, record) = w.state().recs("external_tasks").map(|(id, t)| (id.to_string(), t.clone())).next().expect("the action became a task");
     assert_eq!((record.get("kind").cloned(), record.get("action_id").cloned(), record.get("subject").cloned(), record.get("participants").cloned(), record.get("status").cloned()), (Some(s("example:deliver")), Some(s("example:deliver")), Some(s("person:worker")), Some(Value::List(vec![s("person:worker")])), Some(s("pending"))));
     assert_eq!(wood(&w), (10, 7), "the task holds the action's reservations; no cost is paid yet");
-    assert!(w.state().entities["site:a"].attrs.get("delivered").is_none());
+    assert!(w.state().attr("site:a", "delivered").as_ref().is_none());
     assert_eq!(run(&mut w, "r:bad", "core:resolve_external_task", Value::map([("task", s(&task)), ("idempotency_key", s("k:bad")), ("result", Value::map([("outcome", s("refused"))]))])), Status::Failed);
     assert_eq!(w.state().rec("external_tasks", &task).unwrap().get("status"), Some(&s("pending")));
     assert_eq!(wood(&w), (10, 7));
     assert_eq!(run(&mut w, "r:ok", "core:resolve_external_task", Value::map([("task", s(&task)), ("idempotency_key", s("k:ok")), ("result", Value::map([("outcome", s("delivered"))]))])), Status::Completed, "{}", w.command_status("r:ok").unwrap().message);
-    assert_eq!(w.state().entities["site:a"].attrs["delivered"], Value::Bool(true));
-    assert!(w.state().entities["site:a"].attrs.get("refused").is_none());
+    assert_eq!(w.state().attr_of("site:a", "delivered"), Value::Bool(true));
+    assert!(w.state().attr("site:a", "refused").as_ref().is_none());
     assert_eq!(wood(&w), (8, 8), "two wood consumed, the task's hold released");
     assert_eq!(w.state().rec("external_tasks", &task).unwrap().get("status"), Some(&s("completed")));
     w.submit_command(&Intent { actor_ref: Some("person:worker".into()), ..cmd("d:2", "example:deliver", Value::map([("target", s("site:b"))])) }).unwrap();
     w.step().unwrap();
     assert_eq!(run(&mut w, "unready", "core:set_attr", Value::map([("entity", s("site:b")), ("key", s("ready")), ("value", false.into())])), Status::Completed);
-    let (task2, _) = w.state().recs("external_tasks").map(|(id, t)| (id.clone(), t.clone())).find(|(_, t)| t.get("status") == Some(&s("pending"))).expect("the second task");
+    let (task2, _) = w.state().recs("external_tasks").map(|(id, t)| (id.to_string(), t.clone())).find(|(_, t)| t.get("status") == Some(&s("pending"))).expect("the second task");
     assert_eq!(run(&mut w, "r:refused", "core:resolve_external_task", Value::map([("task", s(&task2)), ("idempotency_key", s("k:2")), ("result", Value::map([("outcome", s("refused"))]))])), Status::Completed);
-    assert_eq!(w.state().entities["site:b"].attrs["refused"], Value::Bool(true));
-    assert!(w.state().entities["site:b"].attrs.get("delivered").is_none());
+    assert_eq!(w.state().attr_of("site:b", "refused"), Value::Bool(true));
+    assert!(w.state().attr("site:b", "delivered").as_ref().is_none());
     assert_eq!(wood(&w), (6, 6));
     w.check_invariants().unwrap();
 }
@@ -447,23 +447,23 @@ fn ed_r03_t2_a_rival_intent_is_rejected_or_deferred_by_its_action() {
     let mut w = setup(false);
     w.step().unwrap();
     assert_eq!(w.command_status("i:claim").unwrap().status, Status::Completed, "the higher score resolves first");
-    assert_eq!(w.state().entities["site:a"].attrs["free"], Value::Bool(false));
+    assert_eq!(w.state().attr_of("site:a", "free"), Value::Bool(false));
     let later = w.command_status("i:use").unwrap();
     assert_eq!((later.status.clone(), later.code), (Status::Failed, Some(ErrorCode::PreconditionFailed)), "rejected");
-    assert!(w.state().entities["site:a"].attrs.get("used").is_none());
+    assert!(w.state().attr("site:a", "used").as_ref().is_none());
     w.step().unwrap();
-    assert!(w.state().entities["site:a"].attrs.get("used").is_none(), "a rejected intent is not retried");
+    assert!(w.state().attr("site:a", "used").as_ref().is_none(), "a rejected intent is not retried");
     // Deferred by its action: the later intent waits, and resolves when the condition holds again.
     let mut w = setup(true);
     w.step().unwrap();
-    assert_eq!(w.state().entities["site:a"].attrs["free"], Value::Bool(false));
+    assert_eq!(w.state().attr_of("site:a", "free"), Value::Bool(false));
     assert_eq!(w.command_status("i:later").unwrap_err().code, ErrorCode::UnknownReference, "a deferred intent leaves no receipt yet");
     assert_eq!(w.state().recs("deferred_intents").count(), 1, "it is queued for the next tick");
     w.step().unwrap();
-    assert!(w.state().entities["site:a"].attrs.get("used_later").is_none(), "the condition still does not hold: still deferred");
+    assert!(w.state().attr("site:a", "used_later").as_ref().is_none(), "the condition still does not hold: still deferred");
     assert_eq!(w.state().recs("deferred_intents").count(), 1);
     assert_eq!(run(&mut w, "again", "core:set_attr", Value::map([("entity", s("site:a")), ("key", s("free")), ("value", true.into())])), Status::Completed);
-    assert_eq!(w.state().entities["site:a"].attrs["used_later"], Value::Bool(true), "resolved at the tick after the condition returned");
+    assert_eq!(w.state().attr_of("site:a", "used_later"), Value::Bool(true), "resolved at the tick after the condition returned");
     assert_eq!(w.command_status("i:later").unwrap().status, Status::Completed);
     assert_eq!(w.state().recs("deferred_intents").count(), 0);
     w.check_invariants().unwrap();

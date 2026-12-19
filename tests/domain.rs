@@ -196,7 +196,7 @@ fn failed_domain_commands_leave_no_partial_state() {
     assert_eq!(run(&mut w, "core:relocate_individual", Value::map([("individual", s("person:1")), ("place", s("place:none"))])), Status::Failed);
     assert_eq!(run(&mut w, "core:add_member", Value::map([("institution", s("inst:none")), ("individual", s("person:1"))])), Status::Failed);
     // receipts differ; compare the domain portion only
-    let strip = |h: &World| json::encode(&Value::Map(h.state().records.iter().map(|(k, m)| (k.into(), Value::Map(m.iter().map(|(i, r)| (i.into(), r.clone())).collect()))).collect()));
+    let strip = |h: &World| json::encode(&h.state().records_value());
     let mut w2 = world();
     individual(&mut w2, "person:1", None);
     assert_eq!(strip(&w), strip(&w2));
@@ -235,7 +235,7 @@ fn version_one_checkpoints_migrate() {
     let mut c = Content::new();
     c.add_resource("example:food").unwrap();
     let mut w = World::restore(WorldConfig::new("legacy", 5), c, &cp).unwrap();
-    assert_eq!(w.state().accounts["account:a"].balance("example:food"), 7);
+    assert_eq!(w.state().balance("account:a", "example:food"), 7);
     // a migrated world continues to work, and re-exports at the current version
     assert_eq!(run(&mut w, "core:create_place", Value::map([("name", s("p"))])), Status::Completed);
     assert_eq!(w.export_checkpoint().get("format_version"), Some(&Value::Int(4)));

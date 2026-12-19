@@ -75,10 +75,10 @@ fn a_multi_leg_transfer_is_all_or_none() {
     assert_eq!(w.submit_command(&cmd("swap:1", "core:transfer", good_swap)).unwrap().status, Status::Queued);
     w.step().unwrap();
     assert_eq!(w.command_status("swap:1").unwrap().status, Status::Completed);
-    assert_eq!(w.state().accounts["acct:a"].balance("example:gold"), 6);
-    assert_eq!(w.state().accounts["acct:b"].balance("example:gold"), 4);
-    assert_eq!(w.state().accounts["acct:b"].balance("example:grain"), 2);
-    assert_eq!(w.state().accounts["acct:c"].balance("example:grain"), 3);
+    assert_eq!(w.state().balance("acct:a", "example:gold"), 6);
+    assert_eq!(w.state().balance("acct:b", "example:gold"), 4);
+    assert_eq!(w.state().balance("acct:b", "example:grain"), 2);
+    assert_eq!(w.state().balance("acct:c", "example:grain"), 3);
     w.check_invariants().unwrap();
 
     let events_before = w.events().len();
@@ -96,10 +96,10 @@ fn a_multi_leg_transfer_is_all_or_none() {
     w.step().unwrap();
     assert_eq!(w.command_status("swap:2").unwrap().status, Status::Failed);
     // All balances unchanged; no partial transfer event committed.
-    assert_eq!(w.state().accounts["acct:a"].balance("example:gold"), 6);
-    assert_eq!(w.state().accounts["acct:b"].balance("example:gold"), 4);
-    assert_eq!(w.state().accounts["acct:b"].balance("example:grain"), 2);
-    assert_eq!(w.state().accounts["acct:c"].balance("example:grain"), 3);
+    assert_eq!(w.state().balance("acct:a", "example:gold"), 6);
+    assert_eq!(w.state().balance("acct:b", "example:gold"), 4);
+    assert_eq!(w.state().balance("acct:b", "example:grain"), 2);
+    assert_eq!(w.state().balance("acct:c", "example:grain"), 3);
     assert_eq!(
         w.events()[events_before..].iter().filter(|e| e.event_type == "resource.transferred").count(),
         0,
@@ -185,7 +185,7 @@ fn gold_world() -> World {
 }
 
 fn gold(w: &World) -> (i64, i64, i64) {
-    let b = |a: &str| w.state().accounts[a].balance("example:gold");
+    let b = |a: &str| w.state().balance(a, "example:gold");
     (b("acct:a"), b("acct:b"), b("acct:c"))
 }
 
@@ -214,7 +214,7 @@ fn concurrent_claims_cannot_spend_the_same_quantity_twice() {
     let refused = w.command_status("claim:3").unwrap();
     assert_eq!((refused.status, refused.code), (Status::Failed, Some(nexus::ErrorCode::InsufficientResource)), "{}", refused.message);
     assert_eq!(gold(&w), (4, 4, 2), "only the first claim moved anything");
-    assert_eq!(w.state().accounts["acct:a"].available("example:gold"), 1, "4 left, 3 of them held");
+    assert_eq!(w.state().available("acct:a", "example:gold"), 1, "4 left, 3 of them held");
     assert_eq!(w.events()[events_before..].iter().filter(|e| e.event_type == "resource.transferred").count(), 2, "the two legs of the first claim and nothing of the others");
     w.check_invariants().unwrap();
     // A replay of the first claim's id is answered from its receipt and moves nothing.
@@ -307,7 +307,7 @@ fn token_world() -> World {
 }
 
 fn tokens(w: &World) -> (i64, i64) {
-    (w.state().accounts["acct:a"].balance("cons:token"), w.state().accounts["acct:b"].balance("cons:token"))
+    (w.state().balance("acct:a", "cons:token"), w.state().balance("acct:b", "cons:token"))
 }
 
 fn token_events(w: &World) -> usize {

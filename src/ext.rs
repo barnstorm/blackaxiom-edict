@@ -178,9 +178,7 @@ pub fn validate_derived_dependencies(rules: &[ActiveRule]) -> Result<()> {
 fn rule_source_active(s: &State, rule: &ActiveRule) -> bool {
     match &rule.source_entity {
         None => true,
-        Some(src) => s.entities.get(src).map_or(false, |e| {
-            e.active && e.attrs.get("status").and_then(Value::as_str).map_or(true, |st| st == "active")
-        }),
+        Some(src) => s.entity(src).map_or(false, |e| e.active && s.attr(src, "status").as_ref().and_then(Value::as_str).map_or(true, |st| st == "active")),
     }
 }
 
@@ -321,7 +319,7 @@ pub fn resolve_proposed_event(s: &State, mut prop: ProposedEvent, rules: &[Activ
 pub fn apply_simultaneous_attr_writes(s: &mut State, writes: &[(String, String, Value)]) -> Result<()> {
     let mut seen: BTreeMap<(&str, &str), &Value> = BTreeMap::new();
     for (ent, key, val) in writes {
-        if !s.entities.contains_key(ent) {
+        if s.entity(ent).is_none() {
             return Err(unknown(ent));
         }
         if let Some(prev) = seen.insert((ent.as_str(), key.as_str()), val) {
@@ -335,8 +333,9 @@ pub fn apply_simultaneous_attr_writes(s: &mut State, writes: &[(String, String, 
     }
     let tick = s.tick;
     for (ent, key, val) in writes {
-        let e = s.entities.get_mut(ent).unwrap();
-        e.attrs.insert(key.into(), val.clone());
+        let (label, key) = (s.intern(ent), s.intern(key));
+        let e = s.entities.get_mut(label).unwrap();
+        e.set_attr(key, crate::table::plain(val));
         e.updated_tick = tick;
         e.revision += 1;
     }
@@ -542,7 +541,7 @@ impl LightweightModel {
     /// could have with the model's own stream (E10.3). What is supposed is kept apart from what was read, and is
     /// never an observation of the world. Returns what was supposed, in key order.
     pub fn sample(&mut self) -> Result<Vec<(String, Value)>> {
-        let open: Vec<(String, Vec<Value>)> = self.spec.unknowns.iter().filter(|(k, _)| !self.facts.contains_key(k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let open: Vec<(String, Vec<Value>)> = self.spec.unknowns.iter().filter(|(k, _)| !self.facts.contains_key(k.as_str())).map(|(k, v)| (k.to_string(), v.clone())).collect();
         if open.is_empty() {
             return Err(NexusError::new(ErrorCode::Unsupported, "the model declares nothing the observer cannot read"));
         }

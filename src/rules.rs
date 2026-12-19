@@ -258,19 +258,19 @@ impl Expr {
             }
             Expr::Attr(e, key) => {
                 let id = string(e.eval_at(st, ev, depth + 1)?)?;
-                let ent = st.entities.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
-                Ok(ent.attrs.get(key.as_str()).cloned().unwrap_or(Value::Unknown))
+                let ent = st.entity(&id).ok_or_else(|| crate::state::unknown(&id))?;
+                Ok(st.label(key).map_or(Value::Unknown, |k| ent.attr(k).value_or_unknown(&st.labels.read())))
             }
             Expr::Derived(e, field) => {
                 let id = string(e.eval_at(st, ev, depth + 1)?)?;
-                let ent = st.entities.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
-                let Some(base) = ent.attrs.get(field.as_str()).and_then(Value::as_int) else { return Ok(Value::Unknown) };
+                let ent = st.entity(&id).ok_or_else(|| crate::state::unknown(&id))?;
+                let Some(base) = st.label(field).and_then(|k| ent.attr(k).as_int()) else { return Ok(Value::Unknown) };
                 Ok(Value::Int(crate::ext::compute_derived(st, &id, field, base, &crate::general::active_rules(st))))
             }
             Expr::Balance(e, res) => {
                 let id = string(e.eval_at(st, ev, depth + 1)?)?;
-                let a = st.accounts.get(&id).ok_or_else(|| crate::state::unknown(&id))?;
-                Ok(Value::Int(a.balance(res)))
+                let a = st.account(&id).ok_or_else(|| crate::state::unknown(&id))?;
+                Ok(Value::Int(st.label(res).map_or(0, |r| a.balance(r))))
             }
             Expr::Rand(stream, bound) => Ok(Value::Int(st.stream(stream).below(*bound as u64) as i64)),
             Expr::MapOf(m) => {
@@ -312,7 +312,7 @@ impl Expr {
                     }
                     if want.iter().all(|(p, v)| field_at(rec, p) == Some(v)) {
                         if *first {
-                            return Ok(id.as_str().into());
+                            return Ok(id.into());
                         }
                         count += 1;
                     }

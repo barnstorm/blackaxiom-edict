@@ -1,10 +1,11 @@
 //! Authoritative world state records and their canonical value forms.
 
-use crate::records::Records;
+use crate::table::{self, plain, Keyed, Kind, Sorted, Table, DECLS};
 use nexus::message::{req, req_int, req_str};
-use nexus::{ErrorCode, Intent, NexusError, Receipt, Result, SharedMap, Tick, Value};
+use nexus::{Cell, ErrorCode, Intent, Label, LabelSpace, Labels, NexusError, Receipt, Result, Tick, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The checkpoint envelope's format. 3 adds `decision_leases` (Addendum 01 E12.3: "decision authority epochs"); a
 /// version 1 or 2 checkpoint restores with none. 4 names a completed external task `completed` (spec 19), where
@@ -46,28 +47,82 @@ impl Phase {
     }
 }
 
+/// A name with a cell beside it, kept in the order of the names' numbers: an entity's attributes, a relationship's.
+/// Found by halving, with no text compared.
+pub type Attrs = Vec<(Label, Cell)>;
+
+fn attr<'a>(attrs: &'a Attrs, key: Label) -> &'a Cell {
+    static ABSENT: Cell = Cell::Absent;
+    attrs.binary_search_by_key(&key, |(k, _)| *k).map_or(&ABSENT, |at| &attrs[at].1)
+}
+
+fn set_attr(attrs: &mut Attrs, key: Label, cell: Cell) -> Cell {
+    match attrs.binary_search_by_key(&key, |(k, _)| *k) {
+        Ok(at) => std::mem::replace(&mut attrs[at].1, cell),
+        Err(at) => {
+            attrs.insert(at, (key, cell));
+            Cell::Absent
+        }
+    }
+}
+
+fn attrs_of(m: &BTreeMap<nexus::Text, Value>, space: &mut LabelSpace) -> Attrs {
+    let mut attrs: Attrs = m.iter().map(|(k, v)| (space.intern(k), plain(v))).collect();
+    attrs.sort_by_key(|(k, _)| *k);
+    attrs
+}
+
+fn attrs_value(attrs: &Attrs, space: &LabelSpace) -> Value {
+    Value::Map(attrs.iter().filter_map(|(k, c)| Some((space.name(*k).into(), c.to_value(space)?))).collect())
+}
+
+/// An entity: a row of the entity table. Its attributes are cells beside the labels of their names; a text among
+/// them is kept as text (no entity type declares which of its attributes hold names).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entity {
-    pub id: String,
-    pub etype: String,
-    pub attrs: BTreeMap<nexus::Text, Value>,
+    pub id: Label,
+    pub etype: Label,
+    pub attrs: Attrs,
     pub active: bool,
     pub created_tick: Tick,
     pub updated_tick: Tick,
     pub revision: u64,
 }
 
+impl Entity {
+    /// The attribute `key`: absent when the entity has none of that name.
+    pub fn attr(&self, key: Label) -> &Cell {
+        attr(&self.attrs, key)
+    }
+
+    /// Writes the attribute and returns what it held.
+    pub fn set_attr(&mut self, key: Label, cell: Cell) -> Cell {
+        set_attr(&mut self.attrs, key, cell)
+    }
+}
+
+/// What an account holds of one resource type.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Account {
-    pub id: String,
-    pub owner: String,
-    pub balances: BTreeMap<String, i64>,
-    pub reserved: BTreeMap<String, i64>,
-    /// The credits of each resource type with `expiry_ticks` that have not yet been spent or expired, as
+pub struct Line {
+    pub resource: Label,
+    /// `None` until the balance is first written: an account's record names only the resources it has held.
+    pub balance: Option<i64>,
+    /// `None` until a quantity is first reserved.
+    pub reserved: Option<i64>,
+    /// The credits of a resource type with `expiry_ticks` that have not yet been spent or expired, as
     /// `(expires_tick, quantity)` in the order they expire (EDICT 12.1 "optional expiry rules"). A credit expires
     /// `expiry_ticks` after the tick it was made; a debit takes the credit that expires first. The quantities add up
     /// to the balance when it is positive, and to nothing otherwise. Empty for a type without expiry.
-    pub expiring: BTreeMap<String, Vec<(Tick, i64)>>,
+    pub expiring: Vec<(Tick, i64)>,
+}
+
+/// An account: a row of the account table, with a line for each resource type it has held, found by the label of
+/// the resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub id: Label,
+    pub owner: Label,
+    pub lines: Vec<Line>,
     pub active: bool,
     pub created_tick: Tick,
     pub updated_tick: Tick,
@@ -75,22 +130,51 @@ pub struct Account {
 }
 
 impl Account {
-    pub fn balance(&self, resource: &str) -> i64 {
-        self.balances.get(resource).copied().unwrap_or(0)
+    fn line(&self, resource: Label) -> Option<&Line> {
+        self.lines.binary_search_by_key(&resource, |l| l.resource).ok().map(|at| &self.lines[at])
     }
 
-    pub fn available(&self, resource: &str) -> i64 {
-        self.balance(resource) - self.reserved.get(resource).copied().unwrap_or(0)
+    fn line_mut(&mut self, resource: Label) -> &mut Line {
+        let at = match self.lines.binary_search_by_key(&resource, |l| l.resource) {
+            Ok(at) => at,
+            Err(at) => {
+                self.lines.insert(at, Line { resource, balance: None, reserved: None, expiring: Vec::new() });
+                at
+            }
+        };
+        &mut self.lines[at]
+    }
+
+    pub fn balance(&self, resource: Label) -> i64 {
+        self.line(resource).and_then(|l| l.balance).unwrap_or(0)
+    }
+
+    pub fn reserved(&self, resource: Label) -> i64 {
+        self.line(resource).and_then(|l| l.reserved).unwrap_or(0)
+    }
+
+    pub fn available(&self, resource: Label) -> i64 {
+        self.line(resource).map_or(0, |l| l.balance.unwrap_or(0) - l.reserved.unwrap_or(0))
+    }
+
+    pub fn set_reserved(&mut self, resource: Label, quantity: i64) {
+        self.line_mut(resource).reserved = Some(quantity);
+    }
+
+    /// The credits of `resource` that have not expired, in the order they expire.
+    pub fn expiring(&self, resource: Label) -> &[(Tick, i64)] {
+        self.line(resource).map_or(&[], |l| &l.expiring)
     }
 
     /// Sets `resource`'s balance at `tick`. For a type that expires `expiry` ticks after a credit, an increase of
     /// the positive balance is a credit expiring at `tick + expiry`, and a decrease takes the credits that expire
     /// first (EDICT 12.1). A credit to a balance in debt pays the debt first; only what it leaves above zero can
     /// expire. For a type without expiry (`None`) only the balance changes.
-    pub fn set_balance(&mut self, resource: &str, balance: i64, tick: Tick, expiry: Option<Tick>) {
-        self.balances.insert(resource.to_string(), balance);
+    pub fn set_balance(&mut self, resource: Label, balance: i64, tick: Tick, expiry: Option<Tick>) {
+        let line = self.line_mut(resource);
+        line.balance = Some(balance);
         let Some(expiry) = expiry else { return };
-        let credits = self.expiring.entry(resource.to_string()).or_default();
+        let credits = &mut line.expiring;
         let held: i64 = credits.iter().map(|(_, q)| q).sum();
         let target = balance.max(0);
         if target < held {
@@ -103,26 +187,20 @@ impl Account {
                 _ => credits.insert(at, (due, target - held)),
             }
         }
-        if credits.is_empty() {
-            self.expiring.remove(resource);
-        }
     }
 
     /// Removes, at `tick`, the quantity of `resource` whose credits have expired by then, and returns it. A reserved
     /// quantity does not expire while it is reserved: at most the available quantity is removed, and an expired
     /// credit held by a reservation stays due until the reservation is released.
-    pub fn expire_due(&mut self, resource: &str, tick: Tick) -> i64 {
+    pub fn expire_due(&mut self, resource: Label, tick: Tick) -> i64 {
         let available = self.available(resource).max(0);
-        let Some(credits) = self.expiring.get_mut(resource) else { return 0 };
-        let due: i64 = credits.iter().take_while(|(t, _)| *t <= tick).map(|(_, q)| q).sum();
+        let Ok(at) = self.lines.binary_search_by_key(&resource, |l| l.resource) else { return 0 };
+        let line = &mut self.lines[at];
+        let due: i64 = line.expiring.iter().take_while(|(t, _)| *t <= tick).map(|(_, q)| q).sum();
         let quantity = due.min(available);
         if quantity > 0 {
-            take_oldest(credits, quantity);
-            if credits.is_empty() {
-                self.expiring.remove(resource);
-            }
-            let b = self.balance(resource) - quantity;
-            self.balances.insert(resource.to_string(), b);
+            take_oldest(&mut line.expiring, quantity);
+            line.balance = Some(line.balance.unwrap_or(0) - quantity);
         }
         quantity
     }
@@ -130,11 +208,11 @@ impl Account {
     /// The tick after `now` at which some credit of this account can next expire: the earliest credit's expiry, or
     /// the next tick for an expired credit that is no longer held by a reservation. `None` when nothing can.
     pub fn next_expiry(&self, now: Tick) -> Option<Tick> {
-        self.expiring
+        self.lines
             .iter()
-            .filter_map(|(r, credits)| match credits.first() {
+            .filter_map(|l| match l.expiring.first() {
                 Some((t, _)) if *t > now => Some(*t),
-                Some(_) if self.available(r) > 0 => Some(now + 1),
+                Some(_) if l.balance.unwrap_or(0) - l.reserved.unwrap_or(0) > 0 => Some(now + 1),
                 _ => None,
             })
             .min()
@@ -154,13 +232,14 @@ fn take_oldest(credits: &mut Vec<(Tick, i64)>, mut quantity: i64) {
     }
 }
 
+/// A directed association between two entities: a row of the relationship table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Relationship {
-    pub id: String,
-    pub kind: String,
-    pub from: String,
-    pub to: String,
-    pub attrs: BTreeMap<nexus::Text, Value>,
+    pub id: Label,
+    pub kind: Label,
+    pub from: Label,
+    pub to: Label,
+    pub attrs: Attrs,
     pub created_tick: Tick,
 }
 
@@ -233,7 +312,7 @@ impl ReceiptEntry {
 }
 
 /// One segment of the receipt index: an id and its receipt, or `None` where a newer segment withdrew it.
-pub type ReceiptSegment = BTreeMap<String, Option<std::sync::Arc<ReceiptEntry>>>;
+pub type ReceiptSegment = BTreeMap<String, Option<Arc<ReceiptEntry>>>;
 
 /// How many recent writes the receipt index keeps in its own head before it seals them into a shared segment.
 const RECEIPT_HEAD: usize = 256;
@@ -247,8 +326,9 @@ const RECEIPT_SEGMENT_MAX: usize = 65_536;
 /// receipt"): every operation id the world has answered, with its payload hash and its receipt. It behaves as a map
 /// from id to [`StoredReceipt`] in id order, and is stored so that a copy costs what the last few writes cost, not
 /// what the world's age does (BA-CAR-001 ED-01, ED-04.T3): sealed segments, immutable and shared by every copy (the
-/// backup a tick or a transaction takes, a checkpoint the world records), and a small head of recent writes, a
-/// [`SharedMap`], of which a write copies only the path to what it writes.
+/// backup a tick or a transaction takes, a checkpoint the world records), and a small head of recent writes, runs
+/// of ids in order ([`Sorted`]) of which a write copies only the run it writes.
+/// An operation id is text a host made up, and it is looked up as text: this is an edge, where a command arrives.
 /// A write goes to the head. A full head is sealed into a segment, and a segment no larger than the one sealed after
 /// it is merged with it into a new segment (the old ones stay with whatever copy shares them) up to a largest size,
 /// so a world with n receipts has O(n / 65,536 + log n) segments and each receipt is copied a bounded number of times
@@ -256,16 +336,20 @@ const RECEIPT_SEGMENT_MAX: usize = 65_536;
 /// then the segments from the newest. A receipt withdrawn while an older segment holds it is shadowed by an empty
 /// entry, dropped when it reaches the oldest segment. Each receipt keeps its canonical JSON once made, so the state
 /// hash ([`State::hash`]) streams it instead of encoding every receipt again.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Receipts {
-    sealed: Vec<std::sync::Arc<ReceiptSegment>>,
-    head: SharedMap<String, Option<std::sync::Arc<ReceiptEntry>>>,
+    sealed: Vec<Arc<ReceiptSegment>>,
+    head: Sorted<Arc<str>, Option<Arc<ReceiptEntry>>>,
     len: usize,
 }
 
+fn sought(id: &str) -> impl Fn(&Arc<str>) -> std::cmp::Ordering + '_ {
+    move |k| (**k).cmp(id)
+}
+
 impl Receipts {
-    fn entry(&self, id: &str) -> Option<&Option<std::sync::Arc<ReceiptEntry>>> {
-        self.head.get(id).or_else(|| self.sealed.iter().rev().find_map(|seg| seg.get(id)))
+    fn entry(&self, id: &str) -> Option<&Option<Arc<ReceiptEntry>>> {
+        self.head.get_with(sought(id)).or_else(|| self.sealed.iter().rev().find_map(|seg| seg.get(id)))
     }
 
     pub fn get(&self, id: &str) -> Option<&StoredReceipt> {
@@ -278,11 +362,11 @@ impl Receipts {
 
     /// The receipt of `id`, writable: copied into the head first when a shared segment holds it.
     pub fn get_mut(&mut self, id: &str) -> Option<&mut StoredReceipt> {
-        if !self.head.contains_key(id) {
+        if self.head.get_with(sought(id)).is_none() {
             let found = self.sealed.iter().rev().find_map(|seg| seg.get(id)).cloned().flatten()?;
-            self.head.insert(id.into(), Some(found));
+            self.head.insert_with(id.into(), Some(found), sought(id));
         }
-        let entry = std::sync::Arc::make_mut(self.head.get_mut(id)?.as_mut()?);
+        let entry = Arc::make_mut(self.head.get_mut_with(sought(id))?.as_mut()?);
         entry.json = std::sync::OnceLock::new();
         Some(&mut entry.receipt)
     }
@@ -291,7 +375,7 @@ impl Receipts {
         if !self.contains_key(&id) {
             self.len += 1;
         }
-        self.head.insert(id, Some(std::sync::Arc::new(ReceiptEntry::new(receipt))));
+        self.head.insert_with(id.as_str().into(), Some(Arc::new(ReceiptEntry::new(receipt))), sought(&id));
         self.seal();
     }
 
@@ -300,10 +384,10 @@ impl Receipts {
         let held = self.get(id).cloned()?;
         self.len -= 1;
         if self.sealed.iter().any(|seg| seg.contains_key(id)) {
-            self.head.insert(id.into(), None);
+            self.head.insert_with(id.into(), None, sought(id));
             self.seal();
         } else {
-            self.head.remove(id);
+            self.head.remove_with(sought(id));
         }
         Some(held)
     }
@@ -320,7 +404,7 @@ impl Receipts {
         if self.head.len() < RECEIPT_HEAD {
             return;
         }
-        self.sealed.push(std::sync::Arc::new(self.head.iter().map(|(k, v)| (k.clone(), v.clone())).collect()));
+        self.sealed.push(Arc::new(self.head.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()));
         self.head.clear();
         while self.sealed.len() >= 2 && {
             let (older, newer) = (self.sealed[self.sealed.len() - 2].len(), self.sealed[self.sealed.len() - 1].len());
@@ -329,27 +413,27 @@ impl Receipts {
             let newer = self.sealed.pop().unwrap();
             let older = self.sealed.pop().unwrap();
             let mut merged: ReceiptSegment = (*older).clone();
-            merged.extend(newer.iter().map(|(k, v)| (k.clone(), v.clone())));
+            merged.extend(newer.iter().map(|(k, v)| (k.to_string(), v.clone())));
             if self.sealed.is_empty() {
                 merged.retain(|_, v| v.is_some());
             }
-            self.sealed.push(std::sync::Arc::new(merged));
+            self.sealed.push(Arc::new(merged));
         }
     }
 
     /// Calls `f` for every receipt in id order: a merge of the segments and the head, the newest holder of an id
     /// winning, a withdrawn id skipped.
-    fn walk<'a>(&'a self, mut f: impl FnMut(&'a String, &'a ReceiptEntry)) {
-        type Source<'a> = Box<dyn Iterator<Item = (&'a String, &'a Option<std::sync::Arc<ReceiptEntry>>)> + 'a>;
+    fn walk<'a>(&'a self, mut f: impl FnMut(&'a str, &'a ReceiptEntry)) {
+        type Source<'a> = Box<dyn Iterator<Item = (&'a str, &'a Option<Arc<ReceiptEntry>>)> + 'a>;
         let mut sources: Vec<std::iter::Peekable<Source<'a>>> = self
             .sealed
             .iter()
-            .map(|s| Box::new(s.iter()) as Source<'a>)
-            .chain(std::iter::once(Box::new(self.head.iter()) as Source<'a>))
+            .map(|s| Box::new(s.iter().map(|(k, v)| (k.as_str(), v))) as Source<'a>)
+            .chain(std::iter::once(Box::new(self.head.iter().map(|(k, v)| (&**k, v))) as Source<'a>))
             .map(Iterator::peekable)
             .collect();
         loop {
-            let mut least: Option<&'a String> = None;
+            let mut least: Option<&'a str> = None;
             for src in sources.iter_mut() {
                 if let Some((k, _)) = src.peek() {
                     if least.map_or(true, |l| *k < l) {
@@ -372,13 +456,13 @@ impl Receipts {
     }
 
     /// Every receipt, in id order.
-    pub fn iter(&self) -> std::vec::IntoIter<(&String, &StoredReceipt)> {
+    pub fn iter(&self) -> std::vec::IntoIter<(&str, &StoredReceipt)> {
         let mut out = Vec::with_capacity(self.len);
         self.walk(|k, e| out.push((k, &e.receipt)));
         out.into_iter()
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &String> {
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.iter().map(|(k, _)| k)
     }
 
@@ -403,27 +487,27 @@ impl Receipts {
 
     /// The segments this index shares with its copies, each once, with the head: what a measure of retained bytes
     /// counts once however many copies share a segment (`World::history_footprint`).
-    pub fn segments(&self) -> impl Iterator<Item = &std::sync::Arc<ReceiptSegment>> {
+    pub fn segments(&self) -> impl Iterator<Item = &Arc<ReceiptSegment>> {
         self.sealed.iter()
     }
 
     /// The canonical JSON bytes of a segment's entries (a withdrawn entry counts as its id).
     pub fn segment_bytes(seg: &ReceiptSegment) -> usize {
-        Self::entry_bytes(seg)
+        Self::entry_bytes(seg.iter().map(|(k, v)| (k.as_str(), v)))
     }
 
-    fn entry_bytes<'a>(entries: impl IntoIterator<Item = (&'a String, &'a Option<std::sync::Arc<ReceiptEntry>>)>) -> usize {
+    fn entry_bytes<'a>(entries: impl IntoIterator<Item = (&'a str, &'a Option<Arc<ReceiptEntry>>)>) -> usize {
         entries.into_iter().map(|(k, v)| v.as_ref().map_or(k.len(), |e| e.json(k).len())).sum()
     }
 
     pub fn head_bytes(&self) -> usize {
-        Self::entry_bytes(&self.head)
+        Self::entry_bytes(self.head.iter().map(|(k, v)| (&**k, v)))
     }
 }
 
 impl<'a> IntoIterator for &'a Receipts {
-    type Item = (&'a String, &'a StoredReceipt);
-    type IntoIter = std::vec::IntoIter<(&'a String, &'a StoredReceipt)>;
+    type Item = (&'a str, &'a StoredReceipt);
+    type IntoIter = std::vec::IntoIter<(&'a str, &'a StoredReceipt)>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
@@ -433,7 +517,8 @@ fn receipt_value(r: &StoredReceipt) -> Value {
     Value::map([("hash", r.payload_hash.as_str().into()), ("receipt", r.receipt.to_value())])
 }
 
-#[derive(Clone, Debug)]
+/// The world's state: its own tables, and the label space their names are numbers of.
+#[derive(Clone)]
 pub struct State {
     pub world_id: String,
     pub tick: Tick,
@@ -442,26 +527,31 @@ pub struct State {
     pub next_id: u64,
     pub next_event_seq: u64,
     pub next_sched: u64,
-    /// The maps that grow with the world are [`SharedMap`]s: a copy of the state shares them whole, and a write copies
-    /// the entry written and the path to it. Every tick and every transaction keeps a copy to roll back to, so what a
-    /// transaction costs is what it writes, not what the world holds (EDICT 17, 26).
-    pub entities: SharedMap<String, Entity>,
-    pub accounts: SharedMap<String, Account>,
-    pub relationships: SharedMap<String, Relationship>,
+    /// The label space (NEXUS): a number for every name this state holds. A copy of the state shares it, and a
+    /// composition gives every engine the same one (`World::create_in`). A name is added and never taken back, so a
+    /// rollback leaves it as it is.
+    pub labels: Labels,
+    /// Entities, accounts and relationships: rows found by the label of their id (`crate::table`). A copy of the
+    /// state shares them whole, and a write copies the row written and the path to it. Every tick and every
+    /// transaction keeps a copy to roll back to, so what a transaction costs is what it writes, not what the world
+    /// holds (EDICT 17, 26).
+    pub entities: Keyed<Entity>,
+    pub accounts: Keyed<Account>,
+    pub relationships: Keyed<Relationship>,
     pub rng: BTreeMap<String, RngStream>,
-    pub scheduled: SharedMap<(Tick, u64), Intent>,
+    /// Commands waiting for their tick: a queue of due work, in the order (tick, sequence) (EDICT 17).
+    pub scheduled: Sorted<(Tick, u64), Arc<Intent>>,
     /// Phase-aware scheduled work ordered by (due_tick, phase, priority, sequence) (spec 17, AT-20).
-    pub phase_work: SharedMap<(Tick, u8, i64, u64), Intent>,
+    pub phase_work: Sorted<(Tick, u8, i64, u64), Arc<Intent>>,
     pub receipts: Receipts,
     /// Committed events whose reactions were deferred by a limit.
     pub deferred: Vec<String>,
-    /// Domain records by collection (individuals, places, institutions, ...), shared like the maps above: a world
-    /// whose beliefs are its actors' (NEXUS §7) holds many times the records, and neither a tick nor a transaction
-    /// may copy them all (EDICT §17: an equivalent recoverable transaction).
-    pub records: SharedMap<String, Records>,
-    /// The index over the two relationship-dimension collections (crate::dims): the values found by number,
+    /// The record collections (individuals, places, institutions, ...): one table each, the engine's own first in
+    /// the order `crate::table::DECLS` declares them, then any other in the order first written.
+    tables: Arc<Vec<Table>>,
+    /// The second key over the two relationship-dimension tables (crate::dims): the values found by label,
     /// from either end, and the rows that decay. Derived, not state: never saved, hashed, exported or compared
-    /// as state; a rollback, which puts back an earlier state whole, puts it back with the records it belongs to.
+    /// as state; a rollback, which puts back an earlier state whole, puts it back with the rows it belongs to.
     pub dims: crate::dims::DimTable,
     /// For each resource the content declares `conserved` or with a `conserved_total`: what its accounts held in all,
     /// and how much of it had expired, at the last commitment (EDICT 12.2; BA-CAR-001 ED-03.T1). Derived, not state:
@@ -471,8 +561,40 @@ pub struct State {
     pub ledger_totals: BTreeMap<String, (i64, i64)>,
 }
 
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("State").field("world_id", &self.world_id).field("tick", &self.tick).field("revision", &self.revision).finish_non_exhaustive()
+    }
+}
+
+/// A record collection, writable: what [`State::collection_mut`] gives.
+pub struct Collection<'a> {
+    table: &'a mut Table,
+    labels: &'a Labels,
+}
+
+impl Collection<'_> {
+    /// Puts the record `id`, given as its text form (a map of its fields), in place of any record of that id.
+    pub fn insert(&mut self, id: String, record: impl std::borrow::Borrow<Value>) {
+        self.table.put(self.labels, &id, record.borrow());
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        self.labels.find(id).is_some_and(|l| self.table.remove(self.labels, l).is_some())
+    }
+
+    pub fn clear(&mut self) {
+        self.table.clear();
+    }
+}
+
 impl State {
     pub fn new(world_id: &str, seed: u64) -> State {
+        Self::new_in(world_id, seed, Labels::default())
+    }
+
+    /// A new state whose names are numbered in `labels`: the space a composition shares between its engines.
+    pub fn new_in(world_id: &str, seed: u64, labels: Labels) -> State {
         State {
             world_id: world_id.into(),
             tick: 0,
@@ -481,17 +603,18 @@ impl State {
             next_id: 1,
             next_event_seq: 1,
             next_sched: 1,
-            entities: SharedMap::new(),
-            accounts: SharedMap::new(),
-            relationships: SharedMap::new(),
+            entities: Keyed::default(),
+            accounts: Keyed::default(),
+            relationships: Keyed::default(),
             rng: BTreeMap::new(),
-            scheduled: SharedMap::new(),
-            phase_work: SharedMap::new(),
+            scheduled: Sorted::new(),
+            phase_work: Sorted::new(),
             receipts: Receipts::default(),
             deferred: Vec::new(),
-            records: SharedMap::new(),
+            tables: Arc::new(DECLS.iter().map(|d| Table::new(d.name, &labels)).collect()),
             dims: Default::default(),
             ledger_totals: BTreeMap::new(),
+            labels,
         }
     }
 
@@ -506,22 +629,163 @@ impl State {
         self.rng.entry(name.to_string()).or_insert_with(|| RngStream::seeded(seed, name))
     }
 
-    pub fn rec(&self, coll: &str, id: &str) -> Option<&Value> {
-        self.records.get(coll).and_then(|c| c.get(id))
+    // ------------------------------------------------------------------------------------ names
+
+    /// The label of `name`, when this state has met it. Adds nothing.
+    pub fn label(&self, name: &str) -> Option<Label> {
+        self.labels.find(name)
     }
 
-    pub fn recs(&self, coll: &str) -> impl Iterator<Item = (&String, &Value)> {
-        self.records.get(coll).into_iter().flat_map(|c| c.iter())
+    /// The label of `name`, given now if it had none.
+    pub fn intern(&self, name: &str) -> Label {
+        self.labels.intern(name)
+    }
+
+    /// The text of `label`.
+    pub fn name(&self, label: Label) -> Arc<str> {
+        self.labels.name(label)
+    }
+
+    // ------------------------------------------------------------------------------------ rows by text (edges)
+
+    pub fn entity(&self, id: &str) -> Option<&Entity> {
+        self.entities.get(self.label(id)?)
+    }
+
+    pub fn account(&self, id: &str) -> Option<&Account> {
+        self.accounts.get(self.label(id)?)
+    }
+
+    pub fn relationship(&self, id: &str) -> Option<&Relationship> {
+        self.relationships.get(self.label(id)?)
+    }
+
+    /// The attribute `key` of the entity `id`, as a value: `None` when the entity or the attribute is not there.
+    pub fn attr(&self, id: &str, key: &str) -> Option<Value> {
+        let space = self.labels.read();
+        self.entities.get(space.find(id)?)?.attr(space.find(key)?).to_value(&space)
+    }
+
+    /// The attribute `key` of the entity `id`. Panics when either is not there: for a test that knows they are.
+    pub fn attr_of(&self, id: &str, key: &str) -> Value {
+        self.attr(id, key).unwrap_or_else(|| panic!("{id} has no attribute {key}"))
+    }
+
+    /// Every attribute of the entity `id`, by name.
+    pub fn attrs(&self, id: &str) -> Option<BTreeMap<nexus::Text, Value>> {
+        let space = self.labels.read();
+        let e = self.entities.get(space.find(id)?)?;
+        Some(e.attrs.iter().filter_map(|(k, c)| Some((space.name(*k).into(), c.to_value(&space)?))).collect())
+    }
+
+    /// What the account `id` holds of `resource`. Panics when there is no such account: for a test that knows it.
+    pub fn balance(&self, id: &str, resource: &str) -> i64 {
+        let a = self.account(id).unwrap_or_else(|| panic!("no account {id}"));
+        self.label(resource).map_or(0, |r| a.balance(r))
+    }
+
+    /// What the account `id` holds of `resource` that is not reserved. Panics when there is no such account.
+    pub fn available(&self, id: &str, resource: &str) -> i64 {
+        let a = self.account(id).unwrap_or_else(|| panic!("no account {id}"));
+        self.label(resource).map_or(0, |r| a.available(r))
+    }
+
+    /// What the account `id` has reserved of `resource`; `None` when it never reserved any (or is not there).
+    pub fn reserved(&self, id: &str, resource: &str) -> Option<i64> {
+        let r = self.label(resource)?;
+        self.account(id)?.lines.iter().find(|l| l.resource == r)?.reserved
+    }
+
+    /// The credits of `resource` in the account `id` that have not expired, in the order they expire.
+    pub fn expiring(&self, id: &str, resource: &str) -> Vec<(Tick, i64)> {
+        match (self.account(id), self.label(resource)) {
+            (Some(a), Some(r)) => a.expiring(r).to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    // ------------------------------------------------------------------------------------ tables
+
+    /// The table of place `t` (`crate::table::<collection>::T` for one of the engine's own).
+    pub fn table(&self, t: usize) -> &Table {
+        &self.tables[t]
+    }
+
+    /// The table of place `t`, writable: this copy's own afterwards.
+    pub fn table_mut(&mut self, t: usize) -> &mut Table {
+        &mut Arc::make_mut(&mut self.tables)[t]
+    }
+
+    /// The place of the collection `coll` among the tables.
+    pub fn table_no(&self, coll: &str) -> Option<usize> {
+        self.tables.iter().position(|t| t.name() == coll)
+    }
+
+    /// The table of the collection `coll`, when the state has one.
+    pub fn table_of(&self, coll: &str) -> Option<&Table> {
+        self.table_no(coll).map(|t| &self.tables[t])
+    }
+
+    fn table_no_or_new(&mut self, coll: &str) -> usize {
+        match self.table_no(coll) {
+            Some(t) => t,
+            None => {
+                let table = Table::new(coll, &self.labels);
+                let tables = Arc::make_mut(&mut self.tables);
+                tables.push(table);
+                tables.len() - 1
+            }
+        }
+    }
+
+    /// Whether the collection `coll` has ever been written: it is then part of the state, whatever it holds.
+    pub fn has_collection(&self, coll: &str) -> bool {
+        self.table_of(coll).is_some_and(Table::exists)
+    }
+
+    /// The collections that have been written, in no particular order.
+    pub fn collections(&self) -> impl Iterator<Item = &Table> {
+        self.tables.iter().filter(|t| t.exists())
+    }
+
+    /// Whether the collection `coll` of this state and of `other` are one and the same rows: neither state has
+    /// written it since one was copied from the other.
+    pub fn collection_shares_with(&self, coll: &str, other: &State) -> bool {
+        match (self.table_of(coll), other.table_of(coll)) {
+            (Some(a), Some(b)) => a.shares_with(b),
+            _ => false,
+        }
+    }
+
+    // ------------------------------------------------------------------------------------ records as text (edges)
+
+    /// The record `id` of the collection `coll`, as its text form.
+    pub fn rec(&self, coll: &str, id: &str) -> Option<&Value> {
+        let table = self.table_of(coll)?;
+        let row = table.get(self.label(id)?)?;
+        Some(table.value(row, &self.labels))
+    }
+
+    /// The records of `coll` with their ids, as their text forms, in the order of the ids.
+    pub fn recs(&self, coll: &str) -> impl Iterator<Item = (&str, &Value)> {
+        let labels = &self.labels;
+        self.table_of(coll).into_iter().flat_map(move |table| table.rows().map(move |row| (row.text(), table.value(row, labels))))
     }
 
     /// The records of `coll` whose `field` is the text `said`, in id order.
-    pub fn recs_saying(&self, coll: &str, field: &str, said: &str) -> Vec<(&String, &Value)> {
-        self.records.get(coll).map(|c| c.saying(field, said)).unwrap_or_default()
+    pub fn recs_saying(&self, coll: &str, field: &str, said: &str) -> Vec<(&str, &Value)> {
+        let Some(table) = self.table_of(coll) else { return Vec::new() };
+        let Some(col) = table.schema().col(field) else { return Vec::new() };
+        let rows = match table.schema().cols[col].kind {
+            Kind::Name => self.label(said).map_or(Vec::new(), |l| table.saying(col, l)),
+            Kind::Any => table.rows().filter(|row| row.cell(col).as_data().and_then(Value::as_str) == Some(said)).collect(),
+        };
+        rows.into_iter().map(|row| (row.text(), table.value(row, &self.labels))).collect()
     }
 
-    /// The collection `coll`, writable, created when it does not exist. Every write to a collection goes through here;
-    /// a write copies the record written and the path to it when a backup (a [`State::clone`]) shares them.
-    pub fn collection_mut(&mut self, coll: &str) -> &mut Records {
+    /// The collection `coll`, writable, created when it does not exist. A write copies the row written and the path
+    /// to it when a backup (a [`State::clone`]) shares them.
+    pub fn collection_mut(&mut self, coll: &str) -> Collection<'_> {
         if coll == "dimensions" || coll == "relationship_dimensions" {
             // Nothing in src/ writes these two collections through this door today: they are written by
             // `put_new` and `update`, which bring the dimension table up to date themselves. A write through
@@ -529,91 +793,84 @@ impl State {
             // and names the difference, instead of holding on to what the records no longer say.
             self.dims.stale = true;
         }
-        self.collection_write(coll)
+        let t = self.table_no_or_new(coll);
+        let table = &mut Arc::make_mut(&mut self.tables)[t];
+        table.touch();
+        Collection { table, labels: &self.labels }
     }
 
-    /// The collection, writable, without marking the dimension table stale: the door `put_new` and `update`
-    /// use, because they bring the table up to date from the record they wrote.
-    fn collection_write(&mut self, coll: &str) -> &mut Records {
-        if !self.records.contains_key(coll) {
-            self.records.insert(coll.to_string(), Records::of(coll));
+    /// Brings the dimension table up to date from the row `id` of table `t`, just written.
+    fn dims_follow(&mut self, t: usize, id: Label) {
+        if t != table::dimensions::T && t != table::relationship_dimensions::T {
+            return;
         }
-        self.records.get_mut(coll).expect("held, or created above")
-    }
-
-    /// The record `id` of collection `coll`, writable: a copy of the record alone when the tick's backup shares it.
-    /// `None` when the record does not exist; nothing is created.
-    pub fn record_mut(&mut self, coll: &str, id: &str) -> Option<&mut Value> {
-        self.collection_mut(coll).get_mut(id)
+        let Some(row) = self.tables[t].get(id) else { return };
+        if t == table::dimensions::T {
+            self.dims.defined(row);
+        } else {
+            self.dims.applied(row, &self.labels);
+        }
     }
 
     /// Inserts a new record carrying the standard metadata (id, type, ticks, revision, extensions).
     pub fn put_new(&mut self, coll: &str, id: &str, rtype: &str, fields: Vec<(&str, Value)>) {
+        let t = self.table_no_or_new(coll);
+        let tick = self.tick;
         let mut m: BTreeMap<nexus::Text, Value> = fields.into_iter().map(|(k, v)| (k.into(), v)).collect();
         m.insert("id".into(), id.into());
         m.insert("type".into(), rtype.into());
-        m.insert("created_tick".into(), self.tick.into());
-        m.insert("updated_tick".into(), self.tick.into());
+        m.insert("created_tick".into(), tick.into());
+        m.insert("updated_tick".into(), tick.into());
         m.insert("revision".into(), 1.into());
         m.entry("extensions".into()).or_insert_with(|| Value::Map(BTreeMap::new().into()));
-        self.collection_write(coll).insert(id.to_string(), Value::Map(m.into()));
-        if coll == "dimensions" || coll == "relationship_dimensions" {
-            let written = self.records.get(coll).and_then(|c| c.get_shared(id));
-            if let Some(r) = written {
-                self.dims.applied(coll, id, &r);
-            }
+        let table = &mut Arc::make_mut(&mut self.tables)[t];
+        table.put(&self.labels, id, &Value::Map(m.into()));
+        if let Some(label) = self.label(id) {
+            self.dims_follow(t, label);
         }
     }
 
     /// Sets fields on an existing record and bumps its revision. A record that does not exist is not created.
-    pub fn update(&mut self, coll: &str, id: &str, fields: Vec<(&str, Value)>) {
+    pub fn update(&mut self, coll: &str, id: &str, mut fields: Vec<(&str, Value)>) {
+        let t = self.table_no_or_new(coll);
         let tick = self.tick;
-        if let Some(Value::Map(m)) = self.collection_write(coll).get_mut_for(id, &fields) {
-            let m = &mut **m;
-            let r = m.get("revision").and_then(Value::as_int).unwrap_or(0);
-            for (k, v) in fields.into_iter().chain([("updated_tick", tick.into()), ("revision", (r + 1).into())]) {
-                // A field that is there keeps its name, which need not be made again.
-                match m.get_mut(k) {
-                    Some(held) => *held = v,
-                    None => drop(m.insert(k.into(), v)),
-                }
-            }
-        }
-        if coll == "dimensions" || coll == "relationship_dimensions" {
-            let written = self.records.get(coll).and_then(|c| c.get_shared(id));
-            if let Some(r) = written {
-                self.dims.applied(coll, id, &r);
-            }
-        }
+        let table = &mut Arc::make_mut(&mut self.tables)[t];
+        table.touch();
+        let Some(label) = self.labels.find(id) else { return };
+        let Some(row) = table.get(label) else { return };
+        let revision = row.int(table::REVISION).unwrap_or(0);
+        fields.push(("updated_tick", tick.into()));
+        fields.push(("revision", (revision + 1).into()));
+        table.write_fields(&self.labels, label, fields);
+        self.dims_follow(t, label);
     }
 
     /// Everything held from `from` toward others in `dimension`: `(to, value)`, ordered by `to` as text.
     /// A name never seen returns an empty list.
     pub fn dims_from(&self, from: &str, dimension: &str) -> Vec<(String, i64)> {
         if self.dims.stale {
-            return crate::dims::table_from_records(self).from_rows(from, dimension);
+            return crate::dims::table_from_records(self).from_rows(from, dimension, &self.labels);
         }
-        self.dims.from_rows(from, dimension)
+        self.dims.from_rows(from, dimension, &self.labels)
     }
 
     /// Everything held toward `to` in `dimension`: `(from, value)`, ordered by `from` as text. A name never
     /// seen returns an empty list.
     pub fn dims_toward(&self, to: &str, dimension: &str) -> Vec<(String, i64)> {
         if self.dims.stale {
-            return crate::dims::table_from_records(self).toward_rows(to, dimension);
+            return crate::dims::table_from_records(self).toward_rows(to, dimension, &self.labels);
         }
-        self.dims.toward_rows(to, dimension)
+        self.dims.toward_rows(to, dimension, &self.labels)
     }
 
     /// The table held and the table the records say are one and the same: the same definitions, the same values
-    /// from either end, the same moving rows, compared by text. Names the first difference, and fails while the
-    /// table is stale.
+    /// from either end, the same moving rows. Names the first difference, and fails while the table is stale.
     pub fn dims_match_records(&self) -> std::result::Result<(), String> {
         if self.dims.stale {
             return Err("the table is stale: the records changed outside the writes the table follows".to_string());
         }
         let fresh = crate::dims::table_from_records(self);
-        self.dims.matches(&fresh)
+        self.dims.matches(&fresh, &self.labels)
     }
 
     /// The value held from `from` toward `to` in `dimension`, by text: from the table, or from the records
@@ -622,7 +879,8 @@ impl State {
         if self.dims.stale {
             crate::dims::held_from_records(self, from, to, dimension)
         } else {
-            self.dims.held(from, to, dimension)
+            let space = self.labels.read();
+            self.dims.held(space.find(from)?, space.find(to)?, space.find(dimension)?)
         }
     }
 
@@ -632,8 +890,23 @@ impl State {
         if self.dims.stale {
             crate::dims::value_from_records(self, from, to, dimension)
         } else {
-            self.dims.read(from, to, dimension)
+            let space = self.labels.read();
+            self.dims.read(space.find(from), space.find(to), space.find(dimension)).value_or_unknown(&space)
         }
+    }
+
+    /// Sets the value of the relationship-dimension row `id` and bumps its revision: the write decay makes, by
+    /// label, with no text in it.
+    pub fn write_dimension(&mut self, id: Label, value: i64) {
+        let t = table::relationship_dimensions::T;
+        let tick = self.tick;
+        let table = &mut Arc::make_mut(&mut self.tables)[t];
+        let Some(row) = table.get(id) else { return };
+        let revision = row.int(table::REVISION).unwrap_or(0);
+        table.write(&self.labels, id, table::relationship_dimensions::VALUE, Cell::Int(value));
+        table.write(&self.labels, id, table::UPDATED, Cell::Int(tick));
+        table.write(&self.labels, id, table::REVISION, Cell::Int(revision + 1));
+        self.dims_follow(t, id);
     }
 
     /// Rebuilds the table from the records when it is stale; otherwise nothing. The first statement of the
@@ -656,6 +929,13 @@ impl State {
         self.value(false)
     }
 
+    /// The record collections as their text form: each collection that has been written, by name, with its records
+    /// by id.
+    pub fn records_value(&self) -> Value {
+        let labels = &self.labels;
+        Value::Map(self.collections().map(|t| (t.name().into(), Value::Map(t.rows().map(|row| (row.text().into(), t.value(row, labels).clone())).collect()))).collect())
+    }
+
     fn value(&self, with_receipts: bool) -> Value {
         let mut m = BTreeMap::new();
         m.insert("world_id".into(), self.world_id.as_str().into());
@@ -665,12 +945,15 @@ impl State {
         m.insert("next_id".into(), (self.next_id as i64).into());
         m.insert("next_event_seq".into(), (self.next_event_seq as i64).into());
         m.insert("next_sched".into(), (self.next_sched as i64).into());
-        m.insert("entities".into(), map_values(&self.entities, entity_value));
-        m.insert("accounts".into(), map_values(&self.accounts, account_value));
-        m.insert("relationships".into(), map_values(&self.relationships, relationship_value));
+        {
+            let space = self.labels.read();
+            m.insert("entities".into(), Value::Map(self.entities.iter().map(|e| (space.name(e.id).into(), entity_value(e, &space))).collect()));
+            m.insert("accounts".into(), Value::Map(self.accounts.iter().map(|a| (space.name(a.id).into(), account_value(a, &space))).collect()));
+            m.insert("relationships".into(), Value::Map(self.relationships.iter().map(|r| (space.name(r.id).into(), relationship_value(r, &space))).collect()));
+        }
         m.insert(
             "rng".into(),
-            map_values(&self.rng, |r| Value::map([("state", (r.state as i64).into()), ("draws", (r.draws as i64).into())])),
+            Value::Map(self.rng.iter().map(|(k, r)| (k.into(), Value::map([("state", (r.state as i64).into()), ("draws", (r.draws as i64).into())]))).collect()),
         );
         m.insert(
             "scheduled".into(),
@@ -704,7 +987,7 @@ impl State {
             m.insert("receipts".into(), Value::Map(self.receipts.iter().map(|(k, r)| (k.into(), receipt_value(r))).collect()));
         }
         m.insert("deferred".into(), Value::List(self.deferred.iter().map(|s| s.as_str().into()).collect()));
-        m.insert("records".into(), Value::Map(self.records.iter().map(|(k, v)| (k.into(), Value::Map(v.iter().map(|(i, r)| (i.into(), r.clone())).collect()))).collect()));
+        m.insert("records".into(), self.records_value());
         Value::Map(m.into())
     }
 
@@ -738,29 +1021,38 @@ impl State {
 
     /// Restores state and checks its resource records against the same definitions the live world uses.
     pub fn from_value_with_defs(v: &Value, defs: &BTreeMap<String, crate::rules::ResourceDef>) -> Result<State> {
-        let u = |k: &str| -> Result<u64> {
-            u64::try_from(req_int(v, k)?).map_err(|_| bad(&format!("{k} out of range")))
-        };
-        let mut s = State::new(&req_str(v, "world_id")?, req_int(v, "seed")? as u64);
+        Self::from_value_in(v, defs, Labels::default())
+    }
+
+    /// As [`Self::from_value_with_defs`], the state's names numbered in `labels`.
+    pub fn from_value_in(v: &Value, defs: &BTreeMap<String, crate::rules::ResourceDef>, labels: Labels) -> Result<State> {
+        let u = |k: &str| -> Result<u64> { u64::try_from(req_int(v, k)?).map_err(|_| bad(&format!("{k} out of range"))) };
+        let mut s = State::new_in(&req_str(v, "world_id")?, req_int(v, "seed")? as u64, labels.clone());
         s.tick = req_int(v, "tick")?;
         s.revision = u("revision")?;
         s.next_id = u("next_id")?;
         s.next_event_seq = u("next_event_seq")?;
         s.next_sched = u("next_sched")?;
-        for (k, x) in map_of(v, "entities")? {
-            s.entities.insert(k.to_string(), entity_from(x)?);
-        }
-        for (k, x) in map_of(v, "accounts")? {
-            s.accounts.insert(k.to_string(), account_from(x)?);
-        }
-        for (k, x) in map_of(v, "relationships")? {
-            s.relationships.insert(k.to_string(), relationship_from(x)?);
-        }
+        labels.write(|space| -> Result<()> {
+            for (k, x) in map_of(v, "entities")? {
+                let e = entity_from(space.intern(k), x, space)?;
+                s.entities.insert(space, e.id, e);
+            }
+            for (k, x) in map_of(v, "accounts")? {
+                let a = account_from(space.intern(k), x, space)?;
+                s.accounts.insert(space, a.id, a);
+            }
+            for (k, x) in map_of(v, "relationships")? {
+                let r = relationship_from(space.intern(k), x, space)?;
+                s.relationships.insert(space, r.id, r);
+            }
+            Ok(())
+        })?;
         for (k, x) in map_of(v, "rng")? {
             s.rng.insert(k.to_string(), RngStream { state: req_int(x, "state")? as u64, draws: req_int(x, "draws")? as u64 });
         }
         for x in list_of(v, "scheduled")? {
-            s.scheduled.insert((req_int(x, "tick")?, req_int(x, "seq")? as u64), Intent::from_value(req(x, "intent")?)?);
+            s.scheduled.insert((req_int(x, "tick")?, req_int(x, "seq")? as u64), Arc::new(Intent::from_value(req(x, "intent")?)?));
         }
         if let Some(pw) = v.get("phase_work") {
             for x in pw.as_list().ok_or_else(|| bad("phase_work must be a list"))? {
@@ -768,28 +1060,30 @@ impl State {
                 let ph = u8::try_from(req_int(x, "phase")?).map_err(|_| bad("phase out of range"))?;
                 let pr = req_int(x, "priority")?;
                 let seq = req_int(x, "seq")? as u64;
-                s.phase_work.insert((t, ph, pr, seq), Intent::from_value(req(x, "intent")?)?);
+                s.phase_work.insert((t, ph, pr, seq), Arc::new(Intent::from_value(req(x, "intent")?)?));
             }
         }
         for (k, x) in map_of(v, "receipts")? {
-            s.receipts.insert(
-                k.to_string(),
-                StoredReceipt { payload_hash: req_str(x, "hash")?, receipt: Receipt::from_value(req(x, "receipt")?)? },
-            );
+            s.receipts.insert(k.to_string(), StoredReceipt { payload_hash: req_str(x, "hash")?, receipt: Receipt::from_value(req(x, "receipt")?)? });
         }
         for x in list_of(v, "deferred")? {
             s.deferred.push(x.as_str().ok_or_else(|| bad("deferred must hold strings"))?.to_string());
         }
         for (k, x) in map_of(v, "records")? {
             let coll = x.as_map().ok_or_else(|| bad("collection must be an object"))?;
-            let records = s.records.get_or_insert_with(k.to_string(), || Records::of(k));
-            coll.iter().for_each(|(i, r)| records.insert(i.to_string(), r.clone()));
+            let t = s.table_no_or_new(k);
+            let table = &mut Arc::make_mut(&mut s.tables)[t];
+            table.touch();
+            for (i, r) in coll {
+                if r.as_map().is_none() {
+                    return Err(bad(&format!("record {i} of {k} must be an object")));
+                }
+                table.put(&labels, i, r);
+            }
         }
-        // A restore fills the records without `put_new`: the table is marked stale and rebuilt before the
+        // A restore fills the tables without `put_new`: the dimension table is built from them before the
         // state is handed out, so no reader of `&self` meets it stale.
-        s.dims.stale = true;
         s.dims = crate::dims::table_from_records(&s);
-        s.dims.stale = false;
         s.validate_references_with_defs(defs)?;
         Ok(s)
     }
@@ -800,46 +1094,49 @@ impl State {
     }
 
     pub fn validate_references_with_defs(&self, defs: &BTreeMap<String, crate::rules::ResourceDef>) -> Result<()> {
-        for a in self.accounts.values() {
-            if !self.entities.contains_key(&a.owner) {
-                return Err(unknown(&a.owner));
+        let name = |l: Label| self.name(l);
+        for a in self.accounts.iter() {
+            if !self.entities.contains(a.owner) {
+                return Err(unknown(&name(a.owner)));
             }
-            if a.reserved.values().any(|q| *q < 0) {
-                return Err(bad("negative reservation"));
-            }
-            for (r, q) in &a.balances {
-                let allow_debt = defs.get(r).map_or(false, |d| d.allow_debt);
-                if !allow_debt && *q < 0 {
+            for l in &a.lines {
+                let r = name(l.resource);
+                let def = defs.get(&*r);
+                let (balance, reserved) = (l.balance.unwrap_or(0), l.reserved.unwrap_or(0));
+                if reserved < 0 {
+                    return Err(bad("negative reservation"));
+                }
+                if !def.map_or(false, |d| d.allow_debt) && balance < 0 {
                     return Err(bad("negative balance"));
                 }
-            }
-            for (r, q) in &a.reserved {
-                if *q > a.balance(r).max(0) {
+                if reserved > balance.max(0) {
                     return Err(bad("reservation exceeds balance"));
                 }
-            }
-            for (r, credits) in &a.expiring {
+                if l.expiring.is_empty() {
+                    continue;
+                }
+                let credits = &l.expiring;
                 if credits.iter().any(|(_, q)| *q <= 0) || credits.windows(2).any(|w| w[0].0 > w[1].0) {
-                    return Err(bad(&format!("expiring credits of {r} in {} must be positive and in the order they expire", a.id)));
+                    return Err(bad(&format!("expiring credits of {r} in {} must be positive and in the order they expire", name(a.id))));
                 }
-                if credits.iter().map(|(_, q)| q).sum::<i64>() != a.balance(r).max(0) {
-                    return Err(bad(&format!("expiring credits of {r} in {} do not add up to its balance {}", a.id, a.balance(r))));
+                if credits.iter().map(|(_, q)| q).sum::<i64>() != balance.max(0) {
+                    return Err(bad(&format!("expiring credits of {r} in {} do not add up to its balance {balance}", name(a.id))));
                 }
-                if defs.get(r).is_some_and(|d| d.expiry_ticks.is_none()) {
-                    return Err(bad(&format!("{} holds expiring credits of {r}, which does not expire", a.id)));
+                if def.is_some_and(|d| d.expiry_ticks.is_none()) {
+                    return Err(bad(&format!("{} holds expiring credits of {r}, which does not expire", name(a.id))));
                 }
             }
         }
-        for r in self.relationships.values() {
-            for e in [&r.from, &r.to] {
+        for r in self.relationships.iter() {
+            for e in [r.from, r.to] {
                 if !self.entities.get(e).map_or(false, |x| x.active) {
-                    return Err(unknown(e));
+                    return Err(unknown(&name(e)));
                 }
             }
         }
         let known = |coll: &str, id: &Value| -> bool { id.as_str().map_or(true, |i| self.rec(coll, i).is_some()) };
         for (id, v) in self.recs("individuals") {
-            if !self.entities.contains_key(id) {
+            if self.entity(id).is_none() {
                 return Err(unknown(id));
             }
             if !v.get("place_id").map_or(true, |p| known("places", p)) {
@@ -883,10 +1180,6 @@ pub fn unknown(id: &str) -> NexusError {
     NexusError::new(ErrorCode::UnknownReference, format!("unknown reference {id}"))
 }
 
-fn map_values<'a, T: 'a>(m: impl IntoIterator<Item = (&'a String, &'a T)>, f: impl Fn(&T) -> Value) -> Value {
-    Value::Map(m.into_iter().map(|(k, v)| (k.into(), f(v))).collect())
-}
-
 fn map_of<'a>(v: &'a Value, k: &str) -> Result<&'a BTreeMap<nexus::Text, Value>> {
     req(v, k)?.as_map().ok_or_else(|| bad(&format!("{k} must be an object")))
 }
@@ -895,19 +1188,12 @@ fn list_of<'a>(v: &'a Value, k: &str) -> Result<&'a [Value]> {
     req(v, k)?.as_list().ok_or_else(|| bad(&format!("{k} must be a list")))
 }
 
-fn ints(m: &BTreeMap<String, i64>) -> Value {
-    Value::Map(m.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect())
-}
-
-fn ints_from(v: &Value, k: &str) -> Result<BTreeMap<String, i64>> {
-    map_of(v, k)?.iter().map(|(k, x)| Ok((k.into(), x.as_int().ok_or_else(|| bad("expected integer"))?))).collect()
-}
-
-fn entity_value(e: &Entity) -> Value {
+/// An entity as its text form (EDICT 6.4, 8.1): what a checkpoint, the state hash and a query's answer hold.
+pub fn entity_value(e: &Entity, space: &LabelSpace) -> Value {
     Value::map([
-        ("id", e.id.as_str().into()),
-        ("type", e.etype.as_str().into()),
-        ("attrs", Value::Map(e.attrs.clone().into())),
+        ("id", space.name(e.id).into()),
+        ("type", space.name(e.etype).into()),
+        ("attrs", attrs_value(&e.attrs, space)),
         ("active", e.active.into()),
         ("created_tick", e.created_tick.into()),
         ("updated_tick", e.updated_tick.into()),
@@ -915,11 +1201,14 @@ fn entity_value(e: &Entity) -> Value {
     ])
 }
 
-fn entity_from(v: &Value) -> Result<Entity> {
+fn entity_from(id: Label, v: &Value, space: &mut LabelSpace) -> Result<Entity> {
+    if req_str(v, "id")? != space.name(id) {
+        return Err(bad("an entity is kept under its own id"));
+    }
     Ok(Entity {
-        id: req_str(v, "id")?,
-        etype: req_str(v, "type")?,
-        attrs: map_of(v, "attrs")?.clone(),
+        id,
+        etype: space.intern(&req_str(v, "type")?),
+        attrs: attrs_of(map_of(v, "attrs")?, space),
         active: req(v, "active")?.as_bool().ok_or_else(|| bad("active must be bool"))?,
         created_tick: req_int(v, "created_tick")?,
         updated_tick: req_int(v, "updated_tick")?,
@@ -927,12 +1216,14 @@ fn entity_from(v: &Value) -> Result<Entity> {
     })
 }
 
-fn account_value(a: &Account) -> Value {
+/// An account as its text form (EDICT 12.1).
+pub fn account_value(a: &Account, space: &LabelSpace) -> Value {
+    let ints = |of: fn(&Line) -> Option<i64>| Value::Map(a.lines.iter().filter_map(|l| Some((space.name(l.resource).into(), Value::Int(of(l)?)))).collect());
     let mut v = Value::map([
-        ("id", a.id.as_str().into()),
-        ("owner", a.owner.as_str().into()),
-        ("balances", ints(&a.balances)),
-        ("reserved", ints(&a.reserved)),
+        ("id", space.name(a.id).into()),
+        ("owner", space.name(a.owner).into()),
+        ("balances", ints(|l| l.balance)),
+        ("reserved", ints(|l| l.reserved)),
         ("active", a.active.into()),
         ("created_tick", a.created_tick.into()),
         ("updated_tick", a.updated_tick.into()),
@@ -940,10 +1231,10 @@ fn account_value(a: &Account) -> Value {
     ]);
     // Only an account holding credits of a type that expires has the field, so the record (and the state hash)
     // of every other account is what it was before expiry existed.
-    if !a.expiring.is_empty() {
-        let credits = a.expiring.iter().map(|(r, l)| {
-            let l = l.iter().map(|(t, q)| Value::map([("expires_tick", (*t).into()), ("quantity", (*q).into())]));
-            (r.into(), Value::List(l.collect()))
+    if a.lines.iter().any(|l| !l.expiring.is_empty()) {
+        let credits = a.lines.iter().filter(|l| !l.expiring.is_empty()).map(|l| {
+            let list = l.expiring.iter().map(|(t, q)| Value::map([("expires_tick", (*t).into()), ("quantity", (*q).into())]));
+            (space.name(l.resource).into(), Value::List(list.collect()))
         });
         if let Value::Map(m) = &mut v {
             m.insert("expiring".into(), Value::Map(credits.collect()));
@@ -952,56 +1243,64 @@ fn account_value(a: &Account) -> Value {
     v
 }
 
-fn expiring_from(v: &Value) -> Result<BTreeMap<String, Vec<(Tick, i64)>>> {
-    let Some(m) = v.get("expiring") else { return Ok(BTreeMap::new()) };
-    let m = m.as_map().ok_or_else(|| bad("expiring must be an object of resource to credits"))?;
-    m.iter()
-        .map(|(r, l)| {
-            let l = l.as_list().ok_or_else(|| bad("expiring credits must be a list"))?;
-            let credits = l.iter().map(|c| Ok((req_int(c, "expires_tick")?, req_int(c, "quantity")?))).collect::<Result<Vec<_>>>()?;
-            Ok((r.into(), credits))
-        })
-        .collect()
-}
-
-fn account_from(v: &Value) -> Result<Account> {
-    Ok(Account {
-        id: req_str(v, "id")?,
-        owner: req_str(v, "owner")?,
-        balances: ints_from(v, "balances")?,
-        reserved: ints_from(v, "reserved")?,
-        expiring: expiring_from(v)?,
+fn account_from(id: Label, v: &Value, space: &mut LabelSpace) -> Result<Account> {
+    if req_str(v, "id")? != space.name(id) {
+        return Err(bad("an account is kept under its own id"));
+    }
+    let mut a = Account {
+        id,
+        owner: space.intern(&req_str(v, "owner")?),
+        lines: Vec::new(),
         active: req(v, "active")?.as_bool().ok_or_else(|| bad("active must be bool"))?,
         created_tick: req_int(v, "created_tick")?,
         updated_tick: req_int(v, "updated_tick")?,
         revision: req_int(v, "revision")? as u64,
-    })
+    };
+    for (r, x) in map_of(v, "balances")? {
+        a.line_mut(space.intern(r)).balance = Some(x.as_int().ok_or_else(|| bad("expected integer"))?);
+    }
+    for (r, x) in map_of(v, "reserved")? {
+        a.line_mut(space.intern(r)).reserved = Some(x.as_int().ok_or_else(|| bad("expected integer"))?);
+    }
+    if let Some(m) = v.get("expiring") {
+        for (r, l) in m.as_map().ok_or_else(|| bad("expiring must be an object of resource to credits"))? {
+            let l = l.as_list().ok_or_else(|| bad("expiring credits must be a list"))?;
+            a.line_mut(space.intern(r)).expiring = l.iter().map(|c| Ok((req_int(c, "expires_tick")?, req_int(c, "quantity")?))).collect::<Result<Vec<_>>>()?;
+        }
+    }
+    Ok(a)
 }
 
-fn relationship_value(r: &Relationship) -> Value {
+/// A relationship as its text form (EDICT 11.1).
+pub fn relationship_value(r: &Relationship, space: &LabelSpace) -> Value {
     Value::map([
-        ("id", r.id.as_str().into()),
-        ("kind", r.kind.as_str().into()),
-        ("from", r.from.as_str().into()),
-        ("to", r.to.as_str().into()),
-        ("attrs", Value::Map(r.attrs.clone().into())),
+        ("id", space.name(r.id).into()),
+        ("kind", space.name(r.kind).into()),
+        ("from", space.name(r.from).into()),
+        ("to", space.name(r.to).into()),
+        ("attrs", attrs_value(&r.attrs, space)),
         ("created_tick", r.created_tick.into()),
     ])
 }
 
-fn relationship_from(v: &Value) -> Result<Relationship> {
+fn relationship_from(id: Label, v: &Value, space: &mut LabelSpace) -> Result<Relationship> {
+    if req_str(v, "id")? != space.name(id) {
+        return Err(bad("a relationship is kept under its own id"));
+    }
     Ok(Relationship {
-        id: req_str(v, "id")?,
-        kind: req_str(v, "kind")?,
-        from: req_str(v, "from")?,
-        to: req_str(v, "to")?,
-        attrs: map_of(v, "attrs")?.clone(),
+        id,
+        kind: space.intern(&req_str(v, "kind")?),
+        from: space.intern(&req_str(v, "from")?),
+        to: space.intern(&req_str(v, "to")?),
+        attrs: attrs_of(map_of(v, "attrs")?, space),
         created_tick: req_int(v, "created_tick")?,
     })
 }
 
-pub fn entity_projection(e: &Entity, privileged: bool) -> Value {
-    let mut v = entity_value(e);
+/// An entity as an observer may read it: its text form, without the attributes named `private.` for one who is
+/// not privileged.
+pub fn entity_projection(e: &Entity, space: &LabelSpace, privileged: bool) -> Value {
+    let mut v = entity_value(e, space);
     if !privileged {
         if let Value::Map(m) = &mut v {
             if let Some(Value::Map(a)) = m.get_mut("attrs") {
@@ -1012,10 +1311,10 @@ pub fn entity_projection(e: &Entity, privileged: bool) -> Value {
     v
 }
 
-pub fn account_projection(a: &Account) -> Value {
-    account_value(a)
+pub fn account_projection(a: &Account, space: &LabelSpace) -> Value {
+    account_value(a, space)
 }
 
-pub fn relationship_projection(r: &Relationship) -> Value {
-    relationship_value(r)
+pub fn relationship_projection(r: &Relationship, space: &LabelSpace) -> Value {
+    relationship_value(r, space)
 }

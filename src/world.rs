@@ -827,7 +827,7 @@ impl World {
                 self.settled = None;
                 self.current_phase = backup.5;
                 self.tick_events = backup.4;
-                let waiting = self.state.recs(crate::general::WINDOWS).filter(|(_, w)| s_of(w, "status") == "open").map(|(k, _)| k.clone()).collect();
+                let waiting = self.state.recs(crate::general::WINDOWS).filter(|(_, w)| s_of(w, "status") == "open").map(|(k, _)| k.to_string()).collect();
                 Ok(BoundaryResult { tick: self.state.tick, revision_before, revision: self.state.revision, receipts, events, steps, complete, waiting })
             }
             Err(e) => {
@@ -889,7 +889,7 @@ impl World {
         let mut steps = 0u64;
         let mut complete = true;
         'settle: loop {
-            let open: Vec<String> = self.state.recs(crate::general::WINDOWS).filter(|(_, w)| s_of(w, "status") == "open").map(|(k, _)| k.clone()).collect();
+            let open: Vec<String> = self.state.recs(crate::general::WINDOWS).filter(|(_, w)| s_of(w, "status") == "open").map(|(k, _)| k.to_string()).collect();
             for wid in open {
                 let next = crate::general::settlement(&self.state, &self.content, &wid)?;
                 if next == crate::general::Settlement::Wait {
@@ -1029,7 +1029,7 @@ impl World {
                 if group.as_ref().is_some_and(|(g, _)| r.group > *g) {
                     break;
                 }
-                let subjects: Vec<String> = self.state.entities.values().filter(|e| e.active && e.etype == r.entity_type).map(|e| e.id.clone()).collect();
+                let subjects: Vec<String> = self.state.label(&r.entity_type).map_or(Vec::new(), |t| self.state.entities.iter().filter(|e| e.active && e.etype == t).map(|e| self.state.name(e.id).to_string()).collect());
                 for who in subjects {
                     let b = crate::general::binding(self.state.tick, "stabilization", Value::map([("entity", who.as_str().into()), ("rule", r.id.as_str().into())]), vec![who.clone()]);
                     if r.condition.eval(&mut self.state, Some(&b)).map_err(|e| NexusError::new(e.code, format!("stabilization {}: {}", r.id, e.message)))? == Value::Bool(true) {
@@ -1268,7 +1268,7 @@ impl World {
         }
         if self.state.rec("individuals", &scope).is_none()
             && self.state.rec("institutions", &scope).is_none()
-            && !self.state.entities.contains_key(&scope)
+            && self.state.entity(&scope).is_none()
         {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("{scope} is not an individual, institution or entity of this world")));
         }
@@ -1626,7 +1626,7 @@ impl World {
                 if !synchronous {
                     let seq = self.state.next_sched;
                     self.state.next_sched += 1;
-                    self.state.scheduled.insert((tick, seq), logged);
+                    self.state.scheduled.insert((tick, seq), std::sync::Arc::new(logged));
                 }
                 self.state.receipts.insert(intent.operation_id.clone(), state::StoredReceipt { payload_hash: hash, receipt: r.clone() });
                 Ok(r)
@@ -1806,7 +1806,7 @@ impl World {
         self.state.next_sched += 1;
         let mut stored = intent;
         stored.effective_tick = Some(effective_tick);
-        self.state.phase_work.insert((effective_tick, phase as u8, priority, seq), stored);
+        self.state.phase_work.insert((effective_tick, phase as u8, priority, seq), std::sync::Arc::new(stored));
         self.state.receipts.insert(r.operation_id.clone(), state::StoredReceipt { payload_hash: hash, receipt: r.clone() });
         Ok(r)
     }
@@ -2054,10 +2054,10 @@ impl World {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
-        if let Some((&(t, _), _)) = self.state.scheduled.range((now + 1, 0)..).next() {
+        if let Some(&((t, _), _)) = self.state.scheduled.from(&(now + 1, 0)).next() {
             consider(t);
         }
-        if let Some((&(t, ..), _)) = self.state.phase_work.range((now + 1, 0, i64::MIN, 0)..).next() {
+        if let Some(&((t, ..), _)) = self.state.phase_work.from(&(now + 1, 0, i64::MIN, 0)).next() {
             consider(t);
         }
         // A replay's recorded decision outputs are due at the tick that collected them.
@@ -2119,7 +2119,7 @@ impl World {
             consider(d);
         }
         // EDICT 12.1: the next tick at which a credited quantity expires (phase 3 removes it).
-        for a in self.state.accounts.values() {
+        for a in self.state.accounts.unordered() {
             if let Some(t) = a.next_expiry(now) {
                 consider(t);
             }
@@ -2132,8 +2132,8 @@ impl World {
         let keys: Vec<(Tick, u8, i64, u64)> = self
             .state
             .phase_work
-            .range(..=(tick, ph, i64::MAX, u64::MAX))
-            .filter(|((t, p, _, _), _)| *t < tick || (*t == tick && *p <= ph))
+            .iter()
+            .take_while(|((t, p, _, _), _)| *t < tick || (*t == tick && *p <= ph))
             .map(|(k, _)| *k)
             .collect();
         let mut count = 0;
@@ -2157,7 +2157,7 @@ impl World {
 
         // Phase 2: due host commands + phase-2 scheduled work.
         self.current_phase = Phase::Commands as u8;
-        let due: Vec<(Tick, u64)> = self.state.scheduled.range(..=(tick, u64::MAX)).map(|(k, _)| *k).collect();
+        let due: Vec<(Tick, u64)> = self.state.scheduled.iter().take_while(|((t, _), _)| *t <= tick).map(|(k, _)| *k).collect();
         let mut executed = 0;
         for key in due {
             let intent = self.state.scheduled.remove(&key).unwrap();
@@ -2489,7 +2489,7 @@ impl World {
                     self.state.collection_mut("reservations").insert(req.reservation_id.clone(), std::sync::Arc::new(req.to_value()));
                 }
                 if let Ok(Some(id)) = reservation_to_release {
-                    if self.state.records.contains_key("reservations") {
+                    if self.state.has_collection("reservations") {
                         self.state.collection_mut("reservations").remove(&id);
                     }
                 }
@@ -2637,8 +2637,10 @@ impl World {
             }
             let (before, expired_before) = state.ledger_totals.get(res).copied().unwrap_or((0, 0));
             let mut after: i64 = 0;
-            for a in state.accounts.values() {
-                after = after.checked_add(a.balance(res)).ok_or_else(|| format!("conservation total overflow for {res}"))?;
+            if let Some(r) = state.label(res) {
+                for a in state.accounts.unordered() {
+                    after = after.checked_add(a.balance(r)).ok_or_else(|| format!("conservation total overflow for {res}"))?;
+                }
             }
             let (mut produced, mut consumed, mut expired) = (0i64, 0i64, 0i64);
             for p in pend {
@@ -2680,7 +2682,7 @@ impl World {
             if !def.conserved && def.conserved_total.is_none() {
                 continue;
             }
-            let held = st.accounts.values().fold(0i64, |n, a| n.saturating_add(a.balance(res)));
+            let held = st.label(res).map_or(0, |r| st.accounts.unordered().fold(0i64, |n, a| n.saturating_add(a.balance(r))));
             let expired = journal
                 .iter()
                 .filter(|e| e.event_type == "resource.expired" && e.payload.get("resource").and_then(Value::as_str) == Some(res.as_str()))
@@ -3415,7 +3417,7 @@ impl World {
         };
         let mut projection = self.state.clone();
         let mut changed = self.state.clone();
-        let concealed_facts: Vec<String> = changed.recs("facts").filter(|(_, f)| !domain::fact_readable(f, observer)).map(|(id, _)| id.clone()).collect();
+        let concealed_facts: Vec<String> = changed.recs("facts").filter(|(_, f)| !domain::fact_readable(f, observer)).map(|(id, _)| id.to_string()).collect();
         for id in concealed_facts {
             let value = flip(changed.rec("facts", &id).and_then(|f| f.get("value")).unwrap_or(&Value::Null));
             changed.update("facts", &id, vec![("value", value)]);
@@ -3423,18 +3425,17 @@ impl World {
         let concealed_beliefs: Vec<String> = changed.recs("beliefs").filter(|(_, b)| {
             let holder = b.get("holder").and_then(Value::as_str).unwrap_or("");
             holder != observer.id && !observer.may_read(&domain::belief_policy(holder))
-        }).map(|(id, _)| id.clone()).collect();
+        }).map(|(id, _)| id.to_string()).collect();
         for id in concealed_beliefs {
             changed.collection_mut("beliefs").remove(&id);
         }
         if !observer.unrestricted {
-            let private: Vec<(String, BTreeMap<nexus::Text, Value>)> = projection.entities.iter().filter(|(_, e)| e.attrs.keys().any(|k| k.starts_with("private."))).map(|(id, e)| (id.clone(), e.attrs.clone())).collect();
-            for (id, attrs) in private {
-                for (k, v) in attrs {
-                    if k.starts_with("private.") {
-                        changed.entities.get_mut(&id).unwrap().attrs.insert(k, flip(&v));
-                    }
-                }
+            let private: Vec<(nexus::Label, nexus::Label, Value)> = {
+                let space = self.state.labels.read();
+                projection.entities.iter().flat_map(|e| e.attrs.iter().filter(|(k, _)| space.name(*k).starts_with("private.")).filter_map(|(k, c)| Some((e.id, *k, c.to_value(&space)?))).collect::<Vec<_>>()).collect()
+            };
+            for (id, k, v) in private {
+                changed.entities.get_mut(id).unwrap().set_attr(k, crate::table::plain(&flip(&v)));
             }
         }
         let caps: Vec<String> = self.state.rec("individuals", actor).and_then(|r| r.get("capabilities")).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -3587,7 +3588,7 @@ impl World {
                         .take(targets.limit)
                         .map(|(id, _)| {
                             let mut p = params.clone();
-                            p.insert(targets.parameter.as_str().into(), id.as_str().into());
+                            p.insert(targets.parameter.as_str().into(), id.into());
                             Value::Map(p.into())
                         })
                         .collect();
@@ -3760,30 +3761,34 @@ impl World {
         match kind.as_str() {
             "entity" => {
                 let id = req_str(query, "id")?;
-                items.push(entity_projection(self.state.entities.get(&id).ok_or_else(|| state::unknown(&id))?, privileged));
+                let e = self.state.entity(&id).ok_or_else(|| state::unknown(&id))?;
+                items.push(entity_projection(e, &self.state.labels.read(), privileged));
             }
             "account" => {
                 let id = req_str(query, "id")?;
-                items.push(account_projection(self.state.accounts.get(&id).ok_or_else(|| state::unknown(&id))?));
+                let a = self.state.account(&id).ok_or_else(|| state::unknown(&id))?;
+                items.push(account_projection(a, &self.state.labels.read()));
             }
             "entities" => {
                 let archived = query.get("include_archived").and_then(Value::as_bool).unwrap_or(false);
-                for e in self.state.entities.values() {
-                    if (e.active || archived) && opt("type").map_or(true, |t| t == e.etype) {
-                        items.push(entity_projection(e, privileged));
+                let space = self.state.labels.read();
+                for e in self.state.entities.iter() {
+                    if (e.active || archived) && opt("type").map_or(true, |t| t == space.name(e.etype)) {
+                        items.push(entity_projection(e, &space, privileged));
                     }
                 }
             }
             "accounts" => {
-                for a in self.state.accounts.values().filter(|a| opt("owner").map_or(true, |o| o == a.owner)) {
-                    items.push(account_projection(a));
+                let space = self.state.labels.read();
+                for a in self.state.accounts.iter().filter(|a| opt("owner").map_or(true, |o| o == space.name(a.owner))) {
+                    items.push(account_projection(a, &space));
                 }
             }
             "balance" => {
                 let id = req_str(query, "account")?;
-                let res = req_str(query, "resource")?;
-                let a = self.state.accounts.get(&id).ok_or_else(|| state::unknown(&id))?;
-                items.push(Value::map([("balance", a.balance(&res).into()), ("available", a.available(&res).into())]));
+                let res = self.state.label(&req_str(query, "resource")?);
+                let a = self.state.account(&id).ok_or_else(|| state::unknown(&id))?;
+                items.push(Value::map([("balance", res.map_or(0, |r| a.balance(r)).into()), ("available", res.map_or(0, |r| a.available(r)).into())]));
             }
             // Addendum 01 E12.1 `read_windows` and `read_pending_operations`, and a collection instance (E3.2), as
             // the observer may read them.
@@ -3803,9 +3808,10 @@ impl World {
             }
             "collection" => items.push(self.read_collection(&req_str(query, "id")?, observer)?),
             "relationships" => {
-                for r in self.state.relationships.values() {
-                    if opt("from").map_or(true, |f| f == r.from) && opt("to").map_or(true, |t| t == r.to) && opt("relation").map_or(true, |k| k == r.kind) {
-                        items.push(relationship_projection(r));
+                let space = self.state.labels.read();
+                for r in self.state.relationships.iter() {
+                    if opt("from").map_or(true, |f| f == space.name(r.from)) && opt("to").map_or(true, |t| t == space.name(r.to)) && opt("relation").map_or(true, |k| k == space.name(r.kind)) {
+                        items.push(relationship_projection(r, &space));
                     }
                 }
             }
@@ -3866,9 +3872,12 @@ impl World {
             }
             "entity_status" => {
                 let id = req_str(query, "id")?;
-                let e = entity_projection(self.state.entities.get(&id).ok_or_else(|| state::unknown(&id))?, privileged);
+                let found = self.state.entity(&id).ok_or_else(|| state::unknown(&id))?;
                 let ind = self.state.rec("individuals", &id).cloned().unwrap_or(Value::Null);
-                let accts: Vec<Value> = self.state.accounts.values().filter(|a| a.owner == id).map(account_projection).collect();
+                let space = self.state.labels.read();
+                let e = entity_projection(found, &space, privileged);
+                let accts: Vec<Value> = self.state.accounts.iter().filter(|a| a.owner == found.id).map(|a| account_projection(a, &space)).collect();
+                drop(space);
                 items.push(Value::map([("entity", e), ("individual", ind), ("accounts", Value::List(accts))]));
             }
             "institution_structure" => {
@@ -3895,9 +3904,12 @@ impl World {
                     let mut totals: BTreeMap<String, i64> = BTreeMap::new();
                     for (id, ind) in self.state.recs("individuals") {
                         if ind.get("place_id").and_then(Value::as_str) == Some(place.as_str()) {
-                            for a in self.state.accounts.values().filter(|a| &a.owner == id && (privileged || observer.id == *id)) {
-                                for (res, qty) in &a.balances {
-                                    *totals.entry(res.clone()).or_insert(0) += qty;
+                            let owner = self.state.label(id);
+                            for a in self.state.accounts.iter().filter(|a| Some(a.owner) == owner && (privileged || observer.id == id)) {
+                                for l in &a.lines {
+                                    if let Some(qty) = l.balance {
+                                        *totals.entry(self.state.name(l.resource).to_string()).or_insert(0) += qty;
+                                    }
                                 }
                             }
                         }
@@ -3936,10 +3948,10 @@ impl World {
                 if !privileged && !observer.may_read("schedule") {
                     return Err(NexusError::new(ErrorCode::NotAuthorised, "observer may not read scheduled_work"));
                 }
-                for ((t, seq), intent) in &self.state.scheduled {
+                for ((t, seq), intent) in self.state.scheduled.iter() {
                     items.push(Value::map([("due_tick", (*t).into()), ("seq", (*seq as i64).into()), ("intent", intent.to_value())]));
                 }
-                for ((t, ph, pr, seq), intent) in &self.state.phase_work {
+                for ((t, ph, pr, seq), intent) in self.state.phase_work.iter() {
                     items.push(Value::map([
                         ("due_tick", (*t).into()),
                         ("phase", (*ph as i64).into()),
@@ -4077,7 +4089,7 @@ impl World {
             if !matches!(st, "active" | "unavailable" | "inactive" | "archived") {
                 return Err(bad(&format!("individual {id} has invalid lifecycle status {st:?}")));
             }
-            if st == "archived" && self.state.entities.get(id).map_or(false, |e| e.active) {
+            if st == "archived" && self.state.entity(id).map_or(false, |e| e.active) {
                 return Err(bad(&format!("archived individual {id} still has active entity")));
             }
         }
@@ -4094,11 +4106,9 @@ impl World {
         }
         // Relationship dimension bounds, walked from the table against the definitions (EDICT-WP1)
         for (k, val) in self.state.dims.rows.iter() {
-            let Some(d) = self.state.dims.defs.get(&k.0) else { continue };
+            let Some(d) = self.state.dims.defs.get(k.0.raw()) else { continue };
             if !(d.min..=d.max).contains(val) {
-                let dim = self.state.dims.names.text(k.0).map_or("", |s| s.as_str());
-                let from = self.state.dims.names.text(k.1).map_or("", |s| s.as_str());
-                let to = self.state.dims.names.text(k.2).map_or("", |s| s.as_str());
+                let (dim, from, to) = (self.state.name(k.0), self.state.name(k.1), self.state.name(k.2));
                 return Err(bad(&format!(
                     "relationship dimension {dim} from {from} toward {to} value {val} outside [{}, {}]",
                     d.min, d.max
@@ -4117,10 +4127,10 @@ impl World {
                 continue;
             }
             let mut actual: i64 = 0;
-            for acct in self.state.accounts.values() {
-                actual = actual
-                    .checked_add(acct.balance(res))
-                    .ok_or_else(|| bad(&format!("conservation total overflow for {res}")))?;
+            if let Some(r) = self.state.label(res) {
+                for acct in self.state.accounts.unordered() {
+                    actual = actual.checked_add(acct.balance(r)).ok_or_else(|| bad(&format!("conservation total overflow for {res}")))?;
+                }
             }
             let LedgerSums { net, consumed, expired } = ledger.get(res).copied().unwrap_or_default();
             // A declared total is conserved as well: the transaction manager holds it to both (`World::ledger_check`).
@@ -4163,12 +4173,12 @@ impl World {
                 return Err(bad(&format!("scheduled action {id} was due at tick {} and still runs", r.get("due_tick").and_then(Value::as_int).unwrap_or(0))));
             }
         }
-        for ((t, _), _) in &self.state.scheduled {
+        for ((t, _), _) in self.state.scheduled.iter() {
             if *t <= self.state.tick {
                 return Err(bad(&format!("scheduled command at tick {t} was not drained at tick {}", self.state.tick)));
             }
         }
-        for ((t, _, _, _), _) in &self.state.phase_work {
+        for ((t, _, _, _), _) in self.state.phase_work.iter() {
             if *t <= self.state.tick {
                 return Err(bad(&format!("phase_work at tick {t} was not drained at tick {}", self.state.tick)));
             }
@@ -4478,7 +4488,7 @@ impl World {
                 self.advance_to(tick, None)?;
                 let id = text("reservation_id");
                 let carried = self.log.iter().any(|x| x.action_type == "core:release" && x.parameters.get("reservation_id").and_then(Value::as_str) == Some(id.as_str()));
-                if !carried && self.state.records.contains_key("reservations") {
+                if !carried && self.state.has_collection("reservations") {
                     self.state.collection_mut("reservations").remove(&id);
                 }
                 return Ok(());
@@ -4932,33 +4942,33 @@ impl World {
                     Some(nexus::Fact::new(s, p, v, self.state.tick, &rev, &authority).to_value())
                 })
                 .collect(),
-            nexus::SharedQuery::EntitiesOfType { entity_type } => self
-                .state
-                .entities
-                .values()
-                .filter(|e| e.etype == entity_type)
-                .map(|e| {
-                    let avail = self
-                        .state
-                        .rec("individuals", &e.id)
-                        .and_then(|ind| ind.get("status").and_then(Value::as_str))
-                        .map_or(e.active, |s| s == "active");
-                    Value::map([("id", e.id.as_str().into()), ("entity_type", e.etype.as_str().into()), ("available", avail.into())])
-                })
-                .collect(),
+            nexus::SharedQuery::EntitiesOfType { entity_type } => match self.state.label(&entity_type) {
+                None => Vec::new(),
+                Some(t) => self
+                    .state
+                    .entities
+                    .iter()
+                    .filter(|e| e.etype == t)
+                    .map(|e| {
+                        let id = self.state.name(e.id);
+                        let avail = self.state.rec("individuals", &id).and_then(|ind| ind.get("status").and_then(Value::as_str)).map_or(e.active, |s| s == "active");
+                        Value::map([("id", (&*id).into()), ("entity_type", entity_type.as_str().into()), ("available", avail.into())])
+                    })
+                    .collect(),
+            },
             nexus::SharedQuery::EntityAvailable { entity_id } => {
                 let avail = if let Some(ind) = self.state.rec("individuals", &entity_id) {
                     ind.get("status").and_then(Value::as_str) == Some("active")
                 } else {
-                    self.state.entities.get(&entity_id).map_or(false, |e| e.active)
+                    self.state.entity(&entity_id).map_or(false, |e| e.active)
                 };
                 vec![Value::map([("available", avail.into())])]
             }
             nexus::SharedQuery::EntityAttr { entity_id, key } => {
                 if key.starts_with("private.") && !observer.unrestricted {
                     Vec::new()
-                } else if let Some(v) = self.state.entities.get(&entity_id).and_then(|e| e.attrs.get(key.as_str())) {
-                    vec![Value::map([("value", v.clone())])]
+                } else if let Some(v) = self.state.attr(&entity_id, key.as_str()) {
+                    vec![Value::map([("value", v)])]
                 } else if let Some(v) = RECORD_COLLECTIONS
                     .iter()
                     .find_map(|c| self.state.rec(c, &entity_id).filter(|r| *c != "facts" || domain::fact_readable(r, observer)).and_then(|r| r.get(&key)).cloned())
@@ -5030,7 +5040,7 @@ impl World {
                 })
                 .map(|(id, g)| {
                     let mut m = std::collections::BTreeMap::new();
-                    m.insert("id".into(), id.as_str().into());
+                    m.insert("id".into(), id.into());
                     m.insert("holder".into(), holder.as_str().into());
                     for k in ["name", "status", "deadline_tick", "priority"] {
                         if let Some(v) = g.get(k) {
@@ -5052,7 +5062,7 @@ impl World {
                         })
                         .map(|(id, b)| {
                             let mut m = std::collections::BTreeMap::new();
-                            m.insert("id".into(), id.as_str().into());
+                            m.insert("id".into(), id.into());
                             for k in ["holder", "subject", "predicate", "value", "confidence", "sources", "fact", "last_channel"] {
                                 if let Some(v) = b.get(k) {
                                     m.insert(k.into(), v.clone());
@@ -5085,7 +5095,7 @@ impl nexus::Advance for World {
 /// release must come from the lease epoch that acquired it (fencing).
 impl nexus::ReservationProvider for World {
     fn acquire_reservation(&mut self, req: nexus::Reservation) -> Result<Receipt> {
-        let actor = self.state.accounts.get(&req.owner).map(|a| a.owner.clone()).ok_or_else(|| state::unknown(&req.owner))?;
+        let actor = self.state.account(&req.owner).map(|a| self.state.name(a.owner).to_string()).ok_or_else(|| state::unknown(&req.owner))?;
         let intent = Intent {
             operation_id: req.reservation_id.clone(),
             issuer_id: RESERVATION_ISSUER.into(),
@@ -5111,7 +5121,7 @@ impl nexus::ReservationProvider for World {
         if req.lease_epoch != lease_epoch {
             return Err(NexusError::new(ErrorCode::NotAuthorised, format!("reservation {reservation_id} was acquired under lease epoch {}; a release under epoch {} is refused", req.lease_epoch, lease_epoch)));
         }
-        let actor = self.state.accounts.get(&req.owner).map(|a| a.owner.clone()).ok_or_else(|| state::unknown(&req.owner))?;
+        let actor = self.state.account(&req.owner).map(|a| self.state.name(a.owner).to_string()).ok_or_else(|| state::unknown(&req.owner))?;
         let intent = Intent {
             operation_id: format!("{reservation_id}:release"),
             issuer_id: RESERVATION_ISSUER.into(),

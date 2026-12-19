@@ -187,7 +187,7 @@ fn ed_at12_a_failed_effect_group_restores_its_random_counters() {
         w.submit_command(&cmd(id, "core:emit", Value::map([("event_type", s(ty)), ("payload", Value::map([]))]))).unwrap();
         w.step().unwrap();
     };
-    let ore = |w: &World| w.state().accounts["acct:pit"].balances.get("res:ore").copied().unwrap_or(0);
+    let ore = |w: &World| w.state().balance("acct:pit", "res:ore");
 
     let mut w = world();
     let before = (w.state().rng.get("ore").cloned(), ore(&w));
@@ -301,7 +301,7 @@ fn nx01_t2_a_command_for_a_leased_actor_needs_the_holders_epoch_at_admission_and
     assert_eq!(w.submit_command(&as_actor("op:holder", "host:view", "agent:gil", Some(lease.epoch), 5)).unwrap().status, Status::Queued);
     w.step().unwrap();
     assert_eq!(w.command_status("op:holder").unwrap().status, Status::Completed);
-    assert_eq!(w.state().accounts["acct:g"].balance("example:food"), 5, "only the holder's command committed");
+    assert_eq!(w.state().balance("acct:g", "example:food"), 5, "only the holder's command committed");
     assert_eq!(w.events().len(), journal + 1);
     for id in ["op:host", "op:narrative", "op:other"] {
         assert_eq!(w.command_status(id).unwrap().status, Status::Rejected);
@@ -323,11 +323,11 @@ fn nx01_t2_a_command_for_a_leased_actor_needs_the_holders_epoch_at_admission_and
     w.advance_to(6, None).unwrap();
     let late = w.command_status("op:late").unwrap();
     assert_eq!((late.status, late.code), (Status::Failed, Some(ErrorCode::NotAuthorised)), "refused at its commit: {}", late.message);
-    assert_eq!(w.state().accounts["acct:g"].balance("example:food"), 5, "the revoked epoch's command committed nothing");
+    assert_eq!(w.state().balance("acct:g", "example:food"), 5, "the revoked epoch's command committed nothing");
     // The new holder's command commits.
     assert_eq!(w.submit_command(&as_actor("op:new", "host:other", "agent:gil", Some(moved.epoch), 2)).unwrap().status, Status::Queued);
     w.advance_to(8, None).unwrap();
-    assert_eq!(w.state().accounts["acct:g"].balance("example:food"), 7);
+    assert_eq!(w.state().balance("acct:g", "example:food"), 7);
 
     // The lease history is an accepted input: the reconstruction of each frontier gives each outcome again.
     let q = Value::map([("kind", s("balance")), ("account", s("acct:g")), ("resource", s("example:food"))]);
@@ -376,7 +376,7 @@ fn leased_forager_world(id: &str) -> World {
 }
 
 fn pantry(w: &World) -> i64 {
-    w.state().accounts["account:pantry"].balance("example:food")
+    w.state().balance("account:pantry", "example:food")
 }
 
 fn for_forager(id: &str, issuer: &str, epoch: Option<u64>, q: i64) -> Intent {
@@ -419,7 +419,7 @@ fn ed_at30_a_restored_checkpoint_keeps_the_decision_leases_their_fence_and_the_s
         world.advance_to(6, None).unwrap();
         let late = world.command_status("op:late").unwrap();
         assert_eq!((late.status, late.code), (Status::Failed, Some(ErrorCode::NotAuthorised)), "{}", late.message);
-        assert_eq!(world.state().accounts["acct:g"].balance("example:food"), 0, "no stale epoch committed");
+        assert_eq!(world.state().balance("acct:g", "example:food"), 0, "no stale epoch committed");
         assert_eq!(pantry(world), 99, "the reference module stood down at every tick");
     }
     assert_eq!((r.state_hash(), r.journal_hash()), (w.state_hash(), w.journal_hash()), "the original and restored worlds agree");
@@ -577,9 +577,9 @@ fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoi
     assert_eq!(w.command_status("op:hang_ok").unwrap().status, Status::Completed);
     assert_eq!(w.command_status("op:ag_prod").unwrap().status, Status::Completed);
     assert_eq!(w.command_status("op:fresh_by_ag").unwrap().status, Status::Completed);
-    assert_eq!(w.state().entities["target:1"].attrs.get("hanged"), Some(&s("person:a")));
-    assert_eq!(w.state().entities["target:2"].attrs.get("hanged"), None);
-    assert_eq!(w.state().accounts["acct:a"].balance("example:food"), 4);
+    assert_eq!(w.state().attr("target:1", "hanged").as_ref(), Some(&s("person:a")));
+    assert_eq!(w.state().attr("target:2", "hanged").as_ref(), None);
+    assert_eq!(w.state().balance("acct:a", "example:food"), 4);
 
     // 5. Revocation error paths and commit-boundary fencing (I-14).
     // Queue op:late_hang for tick 5 under epoch 1 before revoking.
@@ -601,7 +601,7 @@ fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoi
     w.advance_to(5, None).unwrap();
     let late = w.command_status("op:late_hang").unwrap();
     assert_eq!((late.status, late.code), (Status::Failed, Some(ErrorCode::NotAuthorised)), "revoked partition refused at commit boundary: {}", late.message);
-    assert_eq!(w.state().entities["target:2"].attrs.get("hanged"), None, "revoked partition committed nothing");
+    assert_eq!(w.state().attr("target:2", "hanged").as_ref(), None, "revoked partition committed nothing");
 
     // Operation returned to whole-actor authority: agency:1 can now commit example:hang at epoch 1.
     assert_eq!(
@@ -610,7 +610,7 @@ fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoi
     );
     w.step().unwrap(); // tick 6
     assert_eq!(w.command_status("op:ag_reclaimed").unwrap().status, Status::Completed);
-    assert_eq!(w.state().entities["target:2"].attrs.get("hanged"), Some(&s("person:a")));
+    assert_eq!(w.state().attr("target:2", "hanged").as_ref(), Some(&s("person:a")));
 
     // Re-grant bumps partition epoch strictly to 2; mixed-epoch multi-op omits authority_revision and lists details.epochs.
     let r_mixed = w.submit_command(&reg_cmd("reg:mixed", "person:a", "sess:narrative", Some(&["example:hang", "example:fresh"]))).unwrap();
@@ -657,7 +657,7 @@ fn ed_a020_scoped_decision_leases_fence_admission_commit_revocation_and_checkpoi
     let live8_frontier_hash = w.state_hash();
     assert_eq!((w.command_status("op:solo_pre_xfer").unwrap().status, w.command_status("op:solo_pre_xfer").unwrap().code), (Status::Failed, Some(ErrorCode::NotAuthorised)));
     assert_eq!(w.command_status("op:solo_post_xfer").unwrap().status, Status::Completed);
-    assert_eq!(w.state().accounts["acct:solo"].balance("example:food"), 2);
+    assert_eq!(w.state().balance("acct:solo", "example:food"), 2);
     // Revoke the solo scoped partition: stale epoch 2 is refused.
     assert_eq!(w.submit_command(&rev_cmd("rev:solo", "person:solo", "exec:b", Some(&["example:hang"]))).unwrap().status, Status::Completed);
     assert_eq!(
@@ -784,7 +784,7 @@ fn ed_a020_reference_decision_module_stands_down_only_for_leased_operations_and_
         }
         w
     };
-    let shed = |w: &World| w.state().accounts["account:shed"].balance("example:wood");
+    let shed = |w: &World| w.state().balance("account:shed", "example:wood");
 
     let mut w = make_world(false);
     // Tick 1 (unleased): both actors choose the higher-scoring example:forage (score 20 > 10).
@@ -1008,8 +1008,8 @@ fn ed_a017_e7_2_boundary_admission_fences_acting_actor_whether_named_by_actor_re
             let bres = world.resolve_boundary(&[pass_ok], None).unwrap();
             assert_eq!(bres.receipts[0].status, Status::Completed, "{pid}: {}", bres.receipts[0].message);
         }
-        assert_eq!(world.state().entities["target:1"].attrs.get("freshed"), Some(&s("person:a")));
-        assert_eq!(world.state().entities["target:2"].attrs.get("freshed"), Some(&s("person:a")));
+        assert_eq!(world.state().attr("target:1", "freshed").as_ref(), Some(&s("person:a")));
+        assert_eq!(world.state().attr("target:2", "freshed").as_ref(), Some(&s("person:a")));
         assert_eq!(world.state().rec("windows", "win:1").and_then(|w| w.get("status")), Some(&s("closed")));
         world.check_invariants().unwrap();
     }
@@ -1159,8 +1159,8 @@ fn nx01_t2_decision_provider_commands_enforce_authorised_issuers_schema_version_
         world.step().unwrap();
         assert_eq!(world.command_status("ok:hang").unwrap().status, Status::Completed);
         assert_eq!(world.command_status("ok:proc").unwrap().status, Status::Completed);
-        assert_eq!(world.state().entities["target:1"].attrs.get("hanged"), Some(&s("person:a")));
-        assert_eq!(world.state().entities["target:1"].attrs.get("proclaimed"), Some(&s("person:a")));
+        assert_eq!(world.state().attr("target:1", "hanged").as_ref(), Some(&s("person:a")));
+        assert_eq!(world.state().attr("target:1", "proclaimed").as_ref(), Some(&s("person:a")));
         world.check_invariants().unwrap();
     }
 
@@ -1265,7 +1265,7 @@ fn nx01_t2_decision_provider_commands_preserve_idempotency_across_retries_regran
     );
     w.step().unwrap();
     assert_eq!(w.command_status("ok:e2_still_active").unwrap().status, Status::Completed);
-    assert_eq!(w.state().entities["target:1"].attrs.get("hanged"), Some(&s("person:a")));
+    assert_eq!(w.state().attr("target:1", "hanged").as_ref(), Some(&s("person:a")));
 
     // 6. (d) Reusing either register or revoke operation_id with a different payload returns DuplicateConflict with leases unchanged.
     let leases_snap = w.export_checkpoint().get("decision_leases").cloned().unwrap();

@@ -62,7 +62,7 @@ fn package_round_trips_and_loads_to_the_same_world() {
     let (a, b) = (p.instantiate(false).unwrap(), q.instantiate(false).unwrap());
     assert_eq!(a.tick(), 1);
     assert_eq!(a.state_hash(), b.state_hash());
-    assert_eq!(a.state().accounts["account:store:a"].balance("example:widget"), 12);
+    assert_eq!(a.state().balance("account:store:a", "example:widget"), 12);
     a.check_invariants().unwrap();
 }
 
@@ -118,7 +118,7 @@ fn rule_traces_attribute_events_to_rules_without_changing_state() {
     let produced = w.events().iter().find(|e| e.event_id == traces[1].event_ids[0]).unwrap();
     assert_eq!(produced.event_type, "resource.produced");
     assert_eq!(produced.cause_event_ids, vec![traces[1].trigger_event_id.clone()]);
-    assert_eq!(w.state().accounts["account:store:a"].balance("example:widget"), 13);
+    assert_eq!(w.state().balance("account:store:a", "example:widget"), 13);
     // Diagnostics never affect authoritative state or the journal.
     let quiet = run(false);
     assert!(quiet.rule_traces().is_empty());

@@ -70,7 +70,7 @@ fn replay_from_a_checkpoint_and_the_log_after_it_reaches_the_uninterrupted_state
     let replayed = World::replay_from(cfg, c, &cp15, &suffix, 30).unwrap();
     assert_eq!(replayed.state_hash(), w.state_hash());
     assert_eq!(replayed.journal_hash(), w.journal_hash());
-    assert_eq!(replayed.state().accounts["account:a"].balance("example:food"), 13);
+    assert_eq!(replayed.state().balance("account:a", "example:food"), 13);
     replayed.check_invariants().unwrap();
 }
 
@@ -119,7 +119,7 @@ fn query_at_a_recorded_frontier_returns_that_state_with_lineage() {
 
     w.submit_command(&at(cmd("p:20", "core:consume", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 3.into())])), 20)).unwrap();
     w.advance_to(25, None).unwrap();
-    assert_eq!(w.state().accounts["account:a"].balance("example:food"), 7);
+    assert_eq!(w.state().balance("account:a", "example:food"), 7);
 
     let obs = Observer::unrestricted("test:observer");
     let q = Value::map([("kind", "balance".into()), ("account", "account:a".into()), ("resource", "example:food".into())]);
@@ -147,7 +147,7 @@ fn query_at_a_recorded_frontier_returns_that_state_with_lineage() {
     let via_provider = w.query_at(Some(&frontier_at_10), &q, &obs).unwrap();
     assert_eq!(via_provider, res.page);
     assert_eq!(w.state().tick, 25);
-    assert_eq!(w.state().accounts["account:a"].balance("example:food"), 7);
+    assert_eq!(w.state().balance("account:a", "example:food"), 7);
 }
 
 /// A version-1 checkpoint has no `command_log` field; migration supplies an empty command log and the restored
@@ -162,12 +162,12 @@ fn version_one_checkpoint_without_log_migrates_cleanly() {
     c.add_resource("example:food").unwrap();
     let w = World::restore(WorldConfig::new("legacy", 5), c.clone(), &cp).unwrap();
     assert!(w.command_log().is_empty(), "migrated v1 checkpoint has an empty command log");
-    assert_eq!(w.state().accounts["account:a"].balance("example:food"), 7);
+    assert_eq!(w.state().balance("account:a", "example:food"), 7);
 
     // Replay from the v1 checkpoint with a new command after its tick (tick 2).
     let extra = at(cmd("c4", "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 3.into())])), 4);
     let replayed = World::replay_from(WorldConfig::new("legacy", 5), c, &cp, &[extra], 5).unwrap();
-    assert_eq!(replayed.state().accounts["account:a"].balance("example:food"), 10);
+    assert_eq!(replayed.state().balance("account:a", "example:food"), 10);
 }
 
 /// By default, a checkpoint carries only the accepted command log suffix after the checkpoint's cursor; when
@@ -393,7 +393,7 @@ fn a_restored_world_answers_a_frontier_after_its_checkpoint_and_refuses_one_befo
     r.advance_to(22, None).unwrap();
     let (hash_22, frontier_22) = (r.state_hash(), r.frontier());
     r.advance_to(30, None).unwrap();
-    assert_eq!(r.state().accounts["account:a"].balance("example:food"), 8, "4 + 2 + 5 - 3");
+    assert_eq!(r.state().balance("account:a", "example:food"), 8, "4 + 2 + 5 - 3");
 
     let obs = Observer::unrestricted("test:observer");
     let q = Value::map([("kind", "balance".into()), ("account", "account:a".into()), ("resource", "example:food".into())]);
@@ -415,7 +415,7 @@ fn a_restored_world_answers_a_frontier_after_its_checkpoint_and_refuses_one_befo
     let err = r.query_at_frontier(10, &q, &obs).unwrap_err();
     assert_eq!(err.code, nexus::ErrorCode::StaleCursor);
     // The live world did not move.
-    assert_eq!((r.tick(), r.state().accounts["account:a"].balance("example:food")), (30, 8));
+    assert_eq!((r.tick(), r.state().balance("account:a", "example:food")), (30, 8));
 }
 
 /// ED-04.T2: the only retention EDICT applies is the checkpoint's command log, which keeps the suffix after the
@@ -470,7 +470,7 @@ fn the_suffix_log_checkpoint_keeps_causal_references_open_commitments_and_replay
     r.submit_command(&at(cmd("p:20", "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 7.into())])), 20)).unwrap();
     r.advance_to(30, None).unwrap();
     assert_eq!(r.state().rec("commitments", "commitment:1").and_then(|c| c.get("status")), Some(&Value::from("fulfilled")));
-    assert_eq!((r.state().accounts["account:pa"].balance("example:food"), r.state().accounts["account:pb"].balance("example:food")), (9, 3));
+    assert_eq!((r.state().balance("account:pa", "example:food"), r.state().balance("account:pb", "example:food")), (9, 3));
     assert_eq!((r.state_hash(), r.journal_hash()), (w.state_hash(), w.journal_hash()), "the restored world goes on as the uninterrupted one");
     // Replay from the checkpoint with the log after it: the same again.
     let replayed = World::replay_from(cfg.clone(), c.clone(), &cp, &w.command_log_after(15), 30).unwrap();
@@ -509,7 +509,7 @@ fn balance_query() -> Value {
 /// Advances the live world to `t` and returns the frontier it had there: (state hash, revision, balance).
 fn live_at(w: &mut World, t: i64) -> (String, u64, i64) {
     w.advance_to(t, None).unwrap();
-    (w.state_hash(), w.state().revision, w.state().accounts["account:a"].balance("example:food"))
+    (w.state_hash(), w.state().revision, w.state().balance("account:a", "example:food"))
 }
 
 fn reconstructed_at(w: &World, t: i64) -> (String, u64, i64) {
@@ -607,7 +607,7 @@ fn a_decision_hooks_intents_are_recorded_and_reach_the_reconstruction_and_the_re
 
     let replayed = World::replay_from(cfg.clone(), c.clone(), &cp1, &w.command_log_after(1), 6).unwrap();
     assert!(!replayed.has_decision_hook(), "a replay contacts no decider");
-    assert_eq!((replayed.state_hash(), replayed.state().revision, replayed.state().accounts["account:a"].balance("example:food")), live6);
+    assert_eq!((replayed.state_hash(), replayed.state().revision, replayed.state().balance("account:a", "example:food")), live6);
     let replayed = World::replay_from(cfg, c, &cp1, &w.command_log_after(1), 9).unwrap();
     assert_eq!(replayed.state_hash(), live9.0);
     assert_eq!(replayed.command_status("hook:7").unwrap().status, Status::Failed);
@@ -753,7 +753,7 @@ fn forager_world(id: &str) -> World {
 }
 
 fn pantry(w: &World) -> i64 {
-    w.state().accounts["account:pantry"].balance("example:food")
+    w.state().balance("account:pantry", "example:food")
 }
 
 fn for_forager(id: &str, issuer: &str, epoch: Option<u64>, q: i64) -> Intent {
@@ -787,7 +787,7 @@ fn a_lease_granted_before_a_recorded_checkpoint_reaches_the_reconstruction_of_la
     let live4 = w.state_hash();
     w.advance_to(6, None).unwrap();
     assert_eq!(pantry(&w), 99, "the reference module stood down live");
-    assert_eq!(w.state().accounts["acct:g"].balance("example:food"), 2, "only the holder's command committed");
+    assert_eq!(w.state().balance("acct:g", "example:food"), 2, "only the holder's command committed");
 
     let obs = Observer::unrestricted("t");
     let at4 = w.query_at_frontier(4, &pantry_query(), &obs).unwrap();
@@ -824,7 +824,7 @@ fn the_suffix_log_checkpoint_keeps_a_lease_granted_before_it_for_replay_and_rest
         assert_eq!((refused.status, refused.code), (Status::Rejected, Some(nexus::ErrorCode::NotAuthorised)), "{}", refused.message);
         assert_eq!(world.submit_command(&for_forager("op:holder", "host:view", Some(lease.epoch), 2)).unwrap().status, Status::Queued);
         world.advance_to(6, None).unwrap();
-        assert_eq!((pantry(world), world.state().accounts["acct:g"].balance("example:food")), (99, 2));
+        assert_eq!((pantry(world), world.state().balance("acct:g", "example:food")), (99, 2));
     };
     let mut restored = World::restore(w.config().clone(), w.content().clone(), &cp).unwrap();
     inputs(&mut w);

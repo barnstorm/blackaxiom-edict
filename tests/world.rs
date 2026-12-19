@@ -343,8 +343,8 @@ fn a_tick_copies_the_records_its_transactions_write_and_no_others() {
     assert_eq!((w.status("host:pay").unwrap().status, w.status("host:overpay").unwrap().status), (Status::Completed, Status::Failed));
     let now = w.state();
     assert!(now.entities.shares_with(&before.entities) && now.relationships.shares_with(&before.relationships), "neither was written");
-    let copied: Vec<&str> = now.accounts.values().filter(|a| !std::ptr::eq(*a, &before.accounts[a.id.as_str()])).map(|a| a.id.as_str()).collect();
-    let mut written = vec![from.as_str(), to.as_str()];
+    let copied: Vec<String> = now.accounts.iter().filter(|a| !std::ptr::eq(*a, before.accounts.get(a.id).unwrap())).map(|a| now.name(a.id).to_string()).collect();
+    let mut written = vec![from.clone(), to.clone()];
     written.sort();
     assert_eq!(copied, written, "only the two accounts the transfer wrote were copied");
 }
@@ -361,17 +361,17 @@ fn a_tick_backup_shares_what_the_tick_does_not_write_and_a_write_copies_only_wha
     state.put_new("things", "b1", "belief", vec![("holder", s("individual:1"))]);
     state.put_new("notes", "f1", "fact", vec![]);
     let backup = state.clone();
-    assert!(state.records["things"].shares_with(&backup.records["things"]), "shared until written");
-    assert!(state.records["notes"].shares_with(&backup.records["notes"]));
-    state.collection_mut("things").insert("b2".into(), std::sync::Arc::new(nexus::Value::Null));
-    assert!(!state.records["things"].shares_with(&backup.records["things"]), "the written collection is its own");
+    assert!(state.collection_shares_with("things", &backup), "shared until written");
+    assert!(state.collection_shares_with("notes", &backup));
+    state.collection_mut("things").insert("b2".into(), nexus::Value::map([("holder", s("individual:2"))]));
+    assert!(!state.collection_shares_with("things", &backup), "the written collection is its own");
     // Per record: only the record written is copied.
     let at = |s: &State, id: &str| s.rec("things", id).map(|r| r as *const nexus::Value).unwrap();
     let backup2 = state.clone();
     state.update("things", "b1", vec![("note", 1.into())]);
     assert_ne!(at(&state, "b1"), at(&backup2, "b1"), "the record written is a new allocation");
     assert_eq!(at(&state, "b2"), at(&backup2, "b2"), "a record not written is shared");
-    assert!(state.records["notes"].shares_with(&backup.records["notes"]), "an untouched one is still shared");
+    assert!(state.collection_shares_with("notes", &backup), "an untouched one is still shared");
     assert!(backup.rec("things", "b2").is_none() && state.rec("things", "b2").is_some(), "the clone keeps what it saw");
     assert_eq!(backup.recs("things").count(), 1);
     // Every State write goes through the copy: put_new and update on a shared collection leave the clone alone.
@@ -382,7 +382,7 @@ fn a_tick_backup_shares_what_the_tick_does_not_write_and_a_write_copies_only_wha
     assert_eq!(state.rec("things", "b1").and_then(|b| b.get("confidence")), Some(&nexus::Value::Int(5)));
     // Updating a record that does not exist still creates nothing.
     state.update("nowhere", "x", vec![("a", 1.into())]);
-    assert!(state.records.get("nowhere").is_none() || state.records.get("nowhere").unwrap().is_empty());
+    assert_eq!(state.recs("nowhere").count(), 0);
     // The canonical form and the round trip are unchanged by the sharing.
     let again = State::from_value(&state.to_value()).unwrap();
     assert_eq!(again.hash(), state.hash());

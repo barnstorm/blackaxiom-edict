@@ -109,7 +109,7 @@ fn at07_and_at24_concurrent_intents_and_diagnostics_invariance() {
     assert_eq!(w_on.decision_traces()[1].intent_id, "intent:low");
     assert_eq!(w_on.decision_traces()[1].outcome, "rejected");
     // Balance is non-negative (1 left)
-    assert_eq!(w_on.state().accounts["acct:shared"].balance("example:food"), 1);
+    assert_eq!(w_on.state().balance("acct:shared", "example:food"), 1);
     w_on.check_invariants().unwrap();
 }
 
@@ -138,7 +138,7 @@ fn at08_rollback_after_reservation_leaves_no_leak() {
         ]),
     );
     assert_eq!(status, Status::Failed);
-    assert_eq!(w.state().accounts["acct:1"].available("example:food"), 5);
+    assert_eq!(w.state().available("acct:1", "example:food"), 5);
     assert!(w.state().rec("external_tasks", "task:fail").is_none());
     w.check_invariants().unwrap();
 }
@@ -285,7 +285,7 @@ fn at16_pending_task_with_reservation_survives_checkpoint() {
         ),
         Status::Completed
     );
-    assert_eq!(w.state().accounts["acct:1"].available("example:food"), 6);
+    assert_eq!(w.state().available("acct:1", "example:food"), 6);
     assert_eq!(w.read_pending_tasks(Some("shipping")).len(), 1);
 
     let cp = w.export_checkpoint();
@@ -295,11 +295,11 @@ fn at16_pending_task_with_reservation_survives_checkpoint() {
     let pending = restored.read_pending_tasks(None);
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].get("id"), Some(&s("task:ship")));
-    assert_eq!(restored.state().accounts["acct:1"].available("example:food"), 6);
+    assert_eq!(restored.state().available("acct:1", "example:food"), 6);
 
     // Resolving releases the reservation cleanly
     assert_eq!(run(&mut restored, "r1", "core:resolve_external_task", Value::map([("task", s("task:ship")), ("idempotency_key", s("k1")), ("result", s("done"))])), Status::Completed);
-    assert_eq!(restored.state().accounts["acct:1"].available("example:food"), 10);
+    assert_eq!(restored.state().available("acct:1", "example:food"), 10);
     assert!(restored.read_pending_tasks(None).is_empty());
     restored.check_invariants().unwrap();
 }
@@ -494,7 +494,7 @@ fn resource_defs_capacity_and_debt() {
     assert_eq!(run(&mut w, "p2", "core:produce", Value::map([("account", s("acct:1")), ("resource", s("example:grain")), ("quantity", 5.into())])), Status::Failed);
     // Debt allowed for credit
     assert_eq!(run(&mut w, "c1", "core:consume", Value::map([("account", s("acct:1")), ("resource", s("example:credit")), ("quantity", 15.into())])), Status::Completed);
-    assert_eq!(w.state().accounts["acct:1"].balance("example:credit"), -15);
+    assert_eq!(w.state().balance("acct:1", "example:credit"), -15);
     w.check_invariants().unwrap();
 }
 

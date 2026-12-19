@@ -495,7 +495,7 @@ fn release_stored(s: &mut State, resources: &BTreeSet<String>, reservations: &Va
         .unwrap_or_default();
     let mut out = Vec::new();
     for (account, resource, quantity) in list {
-        if s.accounts.get(&account).map_or(false, |a| a.active && a.reserved.get(&resource).copied().unwrap_or(0) >= quantity) {
+        if s.account(&account).map_or(false, |a| a.active && s.label(&resource).map_or(0, |r| a.reserved(r)) >= quantity) {
             out.extend(apply_op(s, resources, &Op::Release { account, resource, quantity })?);
         }
     }
@@ -514,7 +514,7 @@ fn new_id(s: &mut State, kind: &str, coll: &str, given: Option<String>) -> Resul
     match given {
         Some(id) => {
             QualifiedId::parse(&id)?;
-            if s.rec(coll, &id).is_some() || (coll == "individuals" && s.entities.contains_key(&id)) {
+            if s.rec(coll, &id).is_some() || (coll == "individuals" && s.entity(&id).is_some()) {
                 return Err(duplicate(format!("{id} already exists")));
             }
             Ok(id)
@@ -563,12 +563,12 @@ fn release_slots(s: &mut State, individual: &str, keep_place: Option<&str>, reas
     let held: Vec<(String, String)> = s
         .recs_saying("offer_slots", "individual", individual)
         .into_iter()
-        .map(|(k, r)| (k.clone(), field_str(r, "offer").to_string()))
+        .map(|(k, r)| (k.to_string(), field_str(r, "offer").to_string()))
         .filter(|(_, offer)| keep_place.map_or(true, |p| s.rec("offers", offer).map_or(true, |o| field_str(o, "place") != p)))
         .collect();
     let mut out = Vec::new();
     for (slot, offer) in held {
-        if s.records.contains_key("offer_slots") {
+        if s.has_collection("offer_slots") {
             s.collection_mut("offer_slots").remove(&slot);
         }
         out.push(offer_event(s, "offer.left", &offer, vec![("individual", individual.into()), ("reason", reason.into())]));
@@ -595,7 +595,7 @@ fn hold_active(s: &State, h: &Value) -> bool {
 /// it (OMEN 11.2: the provider's own reservation of a world entity). A hold binds everyone, its holder included;
 /// the holder releases it first.
 pub fn refuse_if_held<'a>(s: &State, operation: &str, targets: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    if s.records.get("holds").map_or(true, |h| h.is_empty()) {
+    if s.table(crate::table::holds::T).is_empty() {
         return Ok(());
     }
     for t in targets {
@@ -654,7 +654,7 @@ pub fn witnesses(s: &State, actor: Option<&str>, subjects: &[String], payload: &
         });
     let mut out: BTreeSet<String> = involved.iter().map(|i| i.to_string()).collect();
     if let Some(pl) = &place {
-        out.extend(s.recs_saying("individuals", "place_id", pl).into_iter().filter(|(_, r)| field_str(r, "status") == "active").map(|(k, _)| k.clone()));
+        out.extend(s.recs_saying("individuals", "place_id", pl).into_iter().filter(|(_, r)| field_str(r, "status") == "active").map(|(k, _)| k.to_string()));
     }
     (place, out)
 }
@@ -758,7 +758,7 @@ fn resolve(s: &State, individual: &str, action: &str, scope: Option<&str>) -> (b
     }
     for (id, o) in s.recs("offices") {
         if field_str(o, "holder") == individual {
-            subjects.push(id.clone());
+            subjects.push(id.to_string());
         }
     }
     // The combination rule is the default, deny-overrides, unless a charter of the individual's institutions
@@ -905,7 +905,7 @@ pub fn apply(
             if s.rec("offer_slots", &slot).is_none() {
                 return Err(precondition(format!("{ind} holds no slot in {id}")));
             }
-            if s.records.contains_key("offer_slots") {
+            if s.has_collection("offer_slots") {
                 s.collection_mut("offer_slots").remove(&slot);
             }
             let reason = s_opt(p, "reason")?.unwrap_or_else(|| "finished".into());
@@ -913,7 +913,7 @@ pub fn apply(
         }
         "core:place_hold" => {
             let (entity, holder) = (s_of(p, "entity")?, s_of(p, "holder")?);
-            if !s.entities.contains_key(&entity) && !s.records.values().any(|t| t.contains_key(&entity)) {
+            if s.entity(&entity).is_none() && !s.label(&entity).is_some_and(|l| s.collections().any(|t| t.contains(l))) {
                 return Err(unknown(&entity));
             }
             let refuses = str_list(p, "refuses")?;
@@ -1012,7 +1012,7 @@ pub fn apply(
             active_individual(s, &id)?;
             let mut out = Vec::new();
             // 1 open commitments are cancelled
-            let open: Vec<String> = s.recs("commitments").filter(|(_, c)| open_commitment(field_str(c, "status")) && (field_str(c, "debtor") == id || field_str(c, "creditor") == id)).map(|(k, _)| k.clone()).collect();
+            let open: Vec<String> = s.recs("commitments").filter(|(_, c)| open_commitment(field_str(c, "status")) && (field_str(c, "debtor") == id || field_str(c, "creditor") == id)).map(|(k, _)| k.to_string()).collect();
             for c in open {
                 let held = need(s, "commitments", &c)?.get("reservations").cloned().unwrap_or(Value::Null);
                 out.extend(release_stored(s, resources, &held)?);
@@ -1021,7 +1021,7 @@ pub fn apply(
             }
             // 2 pending and accepted external tasks naming the individual are cancelled, their reservations released
             // (spec 8.2 step 4: "Release resource reservations that are no longer valid")
-            let tasks: Vec<String> = s.recs("external_tasks").filter(|(_, t)| matches!(field_str(t, "status"), "pending" | "accepted") && field_str(t, "subject") == id).map(|(k, _)| k.clone()).collect();
+            let tasks: Vec<String> = s.recs("external_tasks").filter(|(_, t)| matches!(field_str(t, "status"), "pending" | "accepted") && field_str(t, "subject") == id).map(|(k, _)| k.to_string()).collect();
             for t in tasks {
                 let held = need(s, "external_tasks", &t)?.get("reservations").cloned().unwrap_or(Value::Null);
                 out.extend(release_stored(s, resources, &held)?);
@@ -1029,12 +1029,12 @@ pub fn apply(
                 out.push(ev("task.cancelled", vec![t.clone()], Value::map([("id", t.as_str().into())])));
             }
             // 3 offices are vacated
-            let offices: Vec<String> = s.recs("offices").filter(|(_, o)| field_str(o, "holder") == id).map(|(k, _)| k.clone()).collect();
+            let offices: Vec<String> = s.recs("offices").filter(|(_, o)| field_str(o, "holder") == id).map(|(k, _)| k.to_string()).collect();
             for o in offices {
                 out.extend(vacate(s, &o, "deactivation")?);
             }
             // 4 memberships end
-            let ms: Vec<String> = s.recs("memberships").filter(|(_, m)| field_str(m, "individual") == id && m.get("active").and_then(Value::as_bool).unwrap_or(false)).map(|(k, _)| k.clone()).collect();
+            let ms: Vec<String> = s.recs("memberships").filter(|(_, m)| field_str(m, "individual") == id && m.get("active").and_then(Value::as_bool).unwrap_or(false)).map(|(k, _)| k.to_string()).collect();
             for m in ms {
                 s.update("memberships", &m, vec![("active", false.into())]);
                 out.push(ev("membership.ended", vec![m.clone(), id.clone()], Value::map([("id", m.as_str().into()), ("reason", "deactivation".into())])));
@@ -1203,7 +1203,7 @@ pub fn apply(
                 return Err(precondition(format!("{ind} is not a member of {inst}")));
             }
             let mut out = Vec::new();
-            let offices: Vec<String> = s.recs("offices").filter(|(_, o)| field_str(o, "institution") == inst && field_str(o, "holder") == ind).map(|(k, _)| k.clone()).collect();
+            let offices: Vec<String> = s.recs("offices").filter(|(_, o)| field_str(o, "institution") == inst && field_str(o, "holder") == ind).map(|(k, _)| k.to_string()).collect();
             for o in offices {
                 out.extend(vacate(s, &o, "membership_ended")?);
             }
@@ -1362,8 +1362,8 @@ pub fn apply(
                 return Err(transition_err(format!("commitment {id} is {}", field_str(&c, "status"))));
             }
             let (fa, ta) = (s_of(p, "from_account")?, s_of(p, "to_account")?);
-            let owner = |a: &str| s.accounts.get(a).map(|x| x.owner.clone()).ok_or_else(|| unknown(a));
-            if owner(&fa)? != field_str(&c, "debtor") || owner(&ta)? != field_str(&c, "creditor") {
+            let owner = |a: &str| s.account(a).map(|x| s.name(x.owner)).ok_or_else(|| unknown(a));
+            if &*owner(&fa)? != field_str(&c, "debtor") || &*owner(&ta)? != field_str(&c, "creditor") {
                 return Err(precondition("accounts must belong to the debtor and creditor".into()));
             }
             let mut out = crate::ops::apply_with_defs(s, resources, defs, &Op::Transfer { from: fa, to: ta, resource: field_str(&c, "resource").to_string(), quantity: c.get("quantity").and_then(Value::as_int).unwrap_or(0) })?;
@@ -1413,7 +1413,7 @@ pub fn apply(
                         && field_str(f, "predicate") == predicate
                         && field_str(f, "kind") != "historical"
                         && f.get("superseded_by").map_or(true, |x| matches!(x, Value::Null))
-                        && corrects.as_deref() != Some(fid.as_str())
+                        && corrects.as_deref() != Some(*fid)
                 });
                 if let Some((fid, _)) = live {
                     return Err(duplicate(format!("{subject} already has a current {predicate} fact ({fid}); update it instead")));
@@ -1830,7 +1830,7 @@ fn close_questions(s: &mut State, office: &str) -> Vec<Pending> {
     let open: Vec<String> = s
         .recs("external_tasks")
         .filter(|(_, t)| field_str(t, "kind") == APPOINTMENT_TASK_KIND && field_str(t, "subject") == office && matches!(field_str(t, "status"), "pending" | "accepted"))
-        .map(|(id, _)| id.clone())
+        .map(|(id, _)| id.to_string())
         .collect();
     let mut out = Vec::new();
     for id in open {
@@ -1890,7 +1890,7 @@ pub fn fill_vacancies(s: &mut State, cause_of: &dyn Fn(&str) -> Option<String>) 
     let vacant: Vec<String> = s
         .recs("offices")
         .filter(|(_, o)| o.get("holder").map_or(true, |h| matches!(h, Value::Null)) && o.get("appointment_procedure").and_then(Value::as_str).is_some())
-        .map(|(id, _)| id.clone())
+        .map(|(id, _)| id.to_string())
         .collect();
     let mut out = Vec::new();
     for office in vacant {
@@ -2031,7 +2031,7 @@ pub fn expire_contract_reservations(s: &mut State, resources: &BTreeSet<String>)
     let ids: Vec<String> = s
         .recs("reservations")
         .filter(|(_, r)| r.get("expiry_tick").and_then(Value::as_int).map_or(false, |t| t <= tick))
-        .map(|(id, _)| id.clone())
+        .map(|(id, _)| id.to_string())
         .collect();
     let mut out = Vec::new();
     for id in ids {
@@ -2054,7 +2054,7 @@ pub fn expire(s: &mut State, resources: &BTreeSet<String>) -> Vec<Pending> {
     let tasks: Vec<String> = s
         .recs("external_tasks")
         .filter(|(_, t)| matches!(field_str(t, "status"), "pending" | "accepted") && t.get("expires_tick").and_then(Value::as_int).map_or(false, |e| e <= tick))
-        .map(|(k, _)| k.clone())
+        .map(|(k, _)| k.to_string())
         .collect();
     for t in tasks {
         if let Some(task) = s.rec("external_tasks", &t).cloned() {
@@ -2065,7 +2065,7 @@ pub fn expire(s: &mut State, resources: &BTreeSet<String>) -> Vec<Pending> {
         s.update("external_tasks", &t, vec![("status", "expired".into())]);
         out.push(ev("task.expired", vec![t.clone()], Value::map([("id", t.as_str().into())])));
     }
-    let cs: Vec<String> = s.recs("commitments").filter(|(_, c)| open_commitment(field_str(c, "status")) && c.get("due_tick").and_then(Value::as_int).map_or(false, |d| d < tick)).map(|(k, _)| k.clone()).collect();
+    let cs: Vec<String> = s.recs("commitments").filter(|(_, c)| open_commitment(field_str(c, "status")) && c.get("due_tick").and_then(Value::as_int).map_or(false, |d| d < tick)).map(|(k, _)| k.to_string()).collect();
     for c in cs {
         let held = s.rec("commitments", &c).and_then(|x| x.get("reservations")).cloned().unwrap_or(Value::Null);
         if let Ok(rel) = release_stored(s, resources, &held) {
@@ -2083,7 +2083,7 @@ pub fn deliver_information(s: &mut State) -> Vec<Pending> {
     let due: Vec<(String, Value)> = s
         .recs("pending_deliveries")
         .filter(|(_, d)| field_str(d, "status") == "pending" && d.get("delivery_tick").and_then(Value::as_int).map_or(false, |dt| dt <= tick))
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|(k, v)| (k.to_string(), v.clone()))
         .collect();
     let mut out = Vec::new();
     for (id, d) in due {
@@ -2208,21 +2208,15 @@ pub fn decay(s: &mut State) -> Vec<Pending> {
     // The rows that decay, walked in the table's key order -- the order of the records themselves (crate::dims).
     // Each moves one step toward its initial value, written with its id text, and commits its event; no record
     // is read.
-    let moving: Vec<(String, (u32, u32, u32))> = s.dims.moving.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    let moving: Vec<(nexus::Label, crate::dims::DimKey)> = s.dims.moving.iter().cloned().collect();
     let mut out = Vec::new();
     for (id, key) in moving {
-        let (Some(d), Some(previous)) = (s.dims.defs.get(&key.0), s.dims.rows.get(&key).copied()) else { continue };
-        let (Some(from), Some(to), Some(dim)) = (
-            s.dims.names.text(key.1).cloned(),
-            s.dims.names.text(key.2).cloned(),
-            s.dims.names.text(key.0).cloned(),
-        ) else {
-            continue;
-        };
+        let (Some(d), Some(previous)) = (s.dims.defs.get(key.0.raw()), s.dims.rows.get(&key).copied()) else { continue };
         let (rate, initial) = (d.decay, d.initial);
         let step = rate.min((previous - initial).abs());
         let v = if previous > initial { previous - step } else { previous + step };
-        s.update("relationship_dimensions", &id, vec![("value", v.into())]);
+        s.write_dimension(id, v);
+        let (from, to, dim) = (s.name(key.1), s.name(key.2), s.name(key.0));
         out.push(dimension_changed(&from, &to, &dim, previous, v, REASON_DECAY));
     }
     out
@@ -2234,7 +2228,7 @@ pub fn evaluate_goals(s: &mut State) -> Vec<Pending> {
     let active_goals: Vec<(String, Value)> = s
         .recs("goals")
         .filter(|(_, g)| field_str(g, "status") == "active")
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|(k, v)| (k.to_string(), v.clone()))
         .collect();
     let mut out = Vec::new();
     for (id, g) in active_goals {

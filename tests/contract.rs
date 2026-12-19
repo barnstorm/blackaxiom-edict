@@ -157,7 +157,7 @@ fn an_operation_withdrawn_under_the_abort_reason_is_forgotten_and_its_id_runs_ag
     // The id submitted again is queued and runs at the next tick, once.
     w.step().unwrap();
     assert_eq!(Provider::status(&w, "op:retry").unwrap().status, nexus::Status::Completed);
-    assert_eq!(w.state().accounts["account:a"].balance("example:food"), 5, "the re-offered operation ran once");
+    assert_eq!(w.state().balance("account:a", "example:food"), 5, "the re-offered operation ran once");
 
     // The re-offered id may carry another payload: it is a new operation, not a DUPLICATE_CONFLICT.
     let mut w = food_world("withdraw-2");
@@ -175,7 +175,7 @@ fn an_operation_withdrawn_under_the_abort_reason_is_forgotten_and_its_id_runs_ag
     assert_eq!((again.status, again.message.as_str()), (nexus::Status::Cancelled, "the host changed its mind"), "the stored receipt answers a repeat");
     let cp = w.export_checkpoint();
     w.advance_to(4, None).unwrap();
-    assert_eq!(w.state().accounts["account:a"].balance("example:food"), 7, "only the second op:x ran");
+    assert_eq!(w.state().balance("account:a", "example:food"), 7, "only the second op:x ran");
     assert_eq!(w.command_status("op:x").unwrap().status, nexus::Status::Completed);
 
     // Replay from genesis, a reconstruction of each frontier, and the restored checkpoint reach the live world.
@@ -200,7 +200,7 @@ fn a_checkpoint_recorded_between_a_withdrawal_and_the_retry_reconstructs_the_ret
     w.submit_command(&produce("op:r", "account:a", 2)).unwrap();
     w.record_checkpoint();
     w.advance_to(5, None).unwrap();
-    assert_eq!(w.state().accounts["account:a"].balance("example:food"), 2);
+    assert_eq!(w.state().balance("account:a", "example:food"), 2);
     let q = Value::map([("kind", "balance".into()), ("account", "account:a".into()), ("resource", "example:food".into())]);
     let at5 = w.query_at_frontier(5, &q, &Observer::unrestricted("t")).unwrap();
     assert_eq!(at5.state_hash, w.state_hash(), "the frontier of tick 5 is the live state");
@@ -223,7 +223,7 @@ fn a_replay_from_a_checkpoint_in_the_tick_of_a_withdrawal_and_its_retry_reaches_
         let tick = w.state().tick;
         let after_retry = w.export_checkpoint();
         w.advance_to(4, None).unwrap();
-        assert_eq!(w.state().accounts["account:a"].balance("example:food"), retry, "{case}: only the retry ran");
+        assert_eq!(w.state().balance("account:a", "example:food"), retry, "{case}: only the retry ran");
         let replayed = World::replay_from(w.config().clone(), w.content().clone(), &after_retry, &w.command_log_after(tick), 4)
             .unwrap_or_else(|e| panic!("{case}: replay from the checkpoint after the retry: {}", e.message));
         assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()), "{case}: after the retry");
@@ -239,6 +239,6 @@ fn a_replay_from_a_checkpoint_in_the_tick_of_a_withdrawal_and_its_retry_reaches_
         let replayed = World::replay_from(w.config().clone(), w.content().clone(), &before_withdrawal, &w.command_log_after(tick), 4)
             .unwrap_or_else(|e| panic!("{case}: replay from the checkpoint before the withdrawal: {}", e.message));
         assert_eq!((replayed.state_hash(), replayed.journal_hash()), (w.state_hash(), w.journal_hash()), "{case}: before the withdrawal");
-        assert_eq!(replayed.state().accounts["account:a"].balance("example:food"), retry, "{case}");
+        assert_eq!(replayed.state().balance("account:a", "example:food"), retry, "{case}");
     }
 }

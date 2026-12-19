@@ -52,12 +52,12 @@ impl<'a> ModuleContext<'a> {
         self.state.rec(collection, id)
     }
 
-    pub fn records(&self, collection: &str) -> Vec<(&'a String, &'a Value)> {
+    pub fn records(&self, collection: &str) -> Vec<(&'a str, &'a Value)> {
         self.state.recs(collection).collect()
     }
 
     pub fn balance(&self, account: &str, resource: &str) -> i64 {
-        self.state.accounts.get(account).map_or(0, |a| a.balance(resource))
+        self.state.account(account).map_or(0, |a| self.state.label(resource).map_or(0, |r| a.balance(r)))
     }
 
     /// Deterministic value in `0..bound`, a pure function of seed, tick, module, stream and `n`.

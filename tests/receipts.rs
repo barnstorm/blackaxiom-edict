@@ -26,7 +26,7 @@ impl Gen {
 
 fn same(index: &Receipts, model: &BTreeMap<String, StoredReceipt>) {
     assert_eq!(index.len(), model.len());
-    let listed: Vec<(String, StoredReceipt)> = index.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let listed: Vec<(String, StoredReceipt)> = index.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     let expected: Vec<(String, StoredReceipt)> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     assert_eq!(listed, expected, "the index lists what the map holds, in id order");
     for (k, v) in model {

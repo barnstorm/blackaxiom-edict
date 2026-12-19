@@ -294,8 +294,8 @@ fn the_same_world_declared_as_data_and_as_commands_has_the_same_hash_and_events(
     assert_eq!(types(a.events()), types(b.events()));
     assert_eq!(a.events().iter().map(|e| e.to_value()).collect::<Vec<_>>(), b.events().iter().map(|e| e.to_value()).collect::<Vec<_>>());
     // The records exist, with what they hold, owe, believe and allow; the rule reacted; the goal was met.
-    assert_eq!(a.state().accounts["account:store:a"].balance("example:grain"), 12);
-    assert_eq!(a.state().accounts["account:store:a"].available("example:grain"), 10, "the task holds 2 of the 12");
+    assert_eq!(a.state().balance("account:store:a", "example:grain"), 12);
+    assert_eq!(a.state().available("account:store:a", "example:grain"), 10, "the task holds 2 of the 12");
     assert_eq!(a.state().rec("commitments", "commitment:1").unwrap().get("status"), Some(&s("accepted")));
     assert_eq!(a.state().rec("beliefs", "belief:person:keeper:fact:1").unwrap().get("confidence"), Some(&800.into()));
     assert_eq!(a.state().rec("offices", "office:1").unwrap().get("holder"), Some(&s("person:keeper")));
@@ -309,17 +309,19 @@ fn the_same_world_declared_as_data_and_as_commands_has_the_same_hash_and_events(
     // but for the command ids the receipts and the correlations name.
     let c = yard_as_commands("host:test", "setup:").instantiate(false).unwrap();
     assert_ne!(c.state_hash(), a.state_hash(), "the receipts hold the command ids");
-    assert_eq!(c.state().entities, a.state().entities);
-    assert_eq!(c.state().accounts, a.state().accounts);
-    assert_eq!(c.state().relationships, a.state().relationships);
+    let (cv, av) = (c.state().to_value(), a.state().to_value());
+    for part in ["entities", "accounts", "relationships"] {
+        assert_eq!(cv.get(part), av.get(part), "{part}");
+    }
     // The records are the same but for one field: a grant identifies its grantor (spec 10.4), which is the
     // issuer of the grant command when none is named, so the two hosts' grants name each of them. Before
     // BA-CAR-002 ED-R02.T1 the issuer left no trace in the state; the meaning after is that a grant says who
     // gave it.
-    let without_grantor = |records: &nexus::SharedMap<String, edict::records::Records>| {
-        records.iter().filter(|(k, _)| k.as_str() != "authority_grants").map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()
+    let without_grantor = |state: &edict::state::State| {
+        let records = state.records_value();
+        records.as_map().unwrap().iter().filter(|(k, _)| k.as_str() != "authority_grants").map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()
     };
-    assert_eq!(without_grantor(&c.state().records), without_grantor(&a.state().records));
+    assert_eq!(without_grantor(c.state()), without_grantor(a.state()));
     let grantors = |w: &edict::World| w.state().recs("authority_grants").map(|(_, g)| g.get("grantor").cloned()).collect::<Vec<_>>();
     assert_eq!(grantors(&a), vec![Some(s(INITIAL_ISSUER))]);
     assert_eq!(grantors(&c), vec![Some(s("host:test"))]);
@@ -424,7 +426,7 @@ fn records_and_setup_commands_can_be_mixed() {
     restock.actor_ref = Some("person:keeper".into());
     p.setup.push(restock);
     let w = p.instantiate(false).unwrap();
-    assert_eq!(w.state().accounts["account:store:a"].balance("example:grain"), 15);
+    assert_eq!(w.state().balance("account:store:a", "example:grain"), 15);
     assert_eq!(w.command_status("setup:restock").unwrap().status, Status::Completed);
     assert_eq!(w.command_status("initial:entities:store:a").unwrap().status, Status::Completed);
     let ats: Vec<String> = p.references().into_iter().map(|r| r.at).collect();

@@ -86,7 +86,7 @@ fn submit(w: &mut World, i: Intent) {
 }
 
 fn bal(w: &World, account: &str) -> i64 {
-    w.state().accounts[account].balance(FOOD)
+    w.state().balance(account, FOOD)
 }
 
 /// Every `resource.expired` event: (tick, account, quantity, balance after).
@@ -247,7 +247,7 @@ fn a_reserved_quantity_does_not_expire_until_it_is_released() {
     submit(&mut w, ledger("r:3", "core:reserve", "acct:a", 3, 3));
     w.advance_to(7, None).unwrap();
     assert_eq!(bal(&w, "acct:a"), 3);
-    assert_eq!(w.state().accounts["acct:a"].reserved.get(FOOD), Some(&3));
+    assert_eq!(w.state().reserved("acct:a", FOOD).as_ref(), Some(&3));
     assert_eq!(expired(&w), vec![ex(7, "acct:a", 2, 3)]);
     assert_eq!(expiring(&w, "acct:a"), vec![(7, 3)], "overdue, held by the reservation");
     w.check_invariants().unwrap();
@@ -259,7 +259,7 @@ fn a_reserved_quantity_does_not_expire_until_it_is_released() {
     submit(&mut w, ledger("rel:10", "core:release", "acct:a", 3, 10));
     w.advance_to(10, None).unwrap();
     assert_eq!(bal(&w, "acct:a"), 0);
-    assert_eq!(w.state().accounts["acct:a"].reserved.get(FOOD), Some(&0));
+    assert_eq!(w.state().reserved("acct:a", FOOD).as_ref(), Some(&0));
     assert_eq!(expired(&w), vec![ex(7, "acct:a", 2, 3), ex(10, "acct:a", 3, 0)]);
     let at10: Vec<&str> = w.events().iter().filter(|e| e.tick == 10 && e.event_type.starts_with("resource.")).map(|e| e.event_type.as_str()).collect();
     assert_eq!(at10, ["resource.released", "resource.expired"], "released in phase 2, expired in phase 3 of the same tick");

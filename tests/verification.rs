@@ -222,7 +222,7 @@ fn generate(g: &mut Gen, w: &World, n: usize, queued: &mut Vec<String>, windows:
             let (_, _, priority) = window(w, &wid).unwrap();
             let holder = SEATS[(priority as usize) % 2];
             let account = if holder == "player:a" { "acct:a" } else { "acct:b" };
-            let waiting: Vec<String> = w.state().recs("pending_ops").filter(|(_, o)| o.get("window").and_then(Value::as_str) == Some(&wid) && o.get("status").and_then(Value::as_str) == Some("waiting")).map(|(k, _)| k.clone()).collect();
+            let waiting: Vec<String> = w.state().recs("pending_ops").filter(|(_, o)| o.get("window").and_then(Value::as_str) == Some(&wid) && o.get("status").and_then(Value::as_str) == Some("waiting")).map(|(k, _)| k.to_string()).collect();
             let as_seat = |mut c: Intent, who: &str, g: &mut Gen| {
                 if let Some((lease_holder, epoch)) = leases.get(who) {
                     if g.below(4) != 0 {
@@ -306,11 +306,10 @@ fn conserved(w: &World) {
                 _ => {}
             }
         }
-        let held: i64 = ACCOUNTS.iter().map(|a| w.state().accounts[*a].balance(r)).sum();
+        let held: i64 = ACCOUNTS.iter().map(|a| w.state().balance(*a, r)).sum();
         assert_eq!(held, total, "{r}: the accounts hold what the journal produced less what it consumed");
         for a in ACCOUNTS {
-            let acct = &w.state().accounts[a];
-            assert!(acct.balance(r) >= 0 && acct.available(r) >= 0, "{a} {r}: no negative balance or available quantity");
+            assert!(w.state().balance(a, r) >= 0 && w.state().available(a, r) >= 0, "{a} {r}: no negative balance or available quantity");
         }
     }
 }
@@ -350,7 +349,7 @@ fn lifecycles(w: &World) {
     }
     for (id, r) in &w.state().receipts {
         if r.receipt.status == Status::Cancelled {
-            assert!(w.events().iter().all(|e| e.correlation_id.as_deref() != Some(id.as_str())), "cancelled {id} committed nothing");
+            assert!(w.events().iter().all(|e| e.correlation_id.as_deref() != Some(id)), "cancelled {id} committed nothing");
         }
     }
 }

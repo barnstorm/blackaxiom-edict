@@ -66,8 +66,8 @@ fn a_world_action_chosen_by_the_reference_procedure_applies_its_authored_effects
     let new: Vec<&nexus::Event> = w.events().iter().map(|e| &**e).collect();
     let foraged: Vec<&&nexus::Event> = new.iter().filter(|e| e.event_type == "example:forage").collect();
     assert_eq!(foraged.len(), 2, "each forager's action committed its default event type: {:?}", new.iter().map(|e| &e.event_type).collect::<Vec<_>>());
-    assert_eq!(w.state().accounts["account:pantry"].balance("example:food"), 3, "each action's own effect took one unit");
-    assert_eq!(w.state().entities["store:pantry"].attrs.get("last_forager"), Some(&s("person:b")), "the effects read the actor (stable order: a, then b)");
+    assert_eq!(w.state().balance("account:pantry", "example:food"), 3, "each action's own effect took one unit");
+    assert_eq!(w.state().attr("store:pantry", "last_forager").as_ref(), Some(&s("person:b")), "the effects read the actor (stable order: a, then b)");
     let receipt = w.command_status(&format!("auto:{}:person:a:example:forage", w.tick())).unwrap();
     assert_eq!(receipt.status, Status::Completed);
     assert!(receipt.event_refs.len() >= 3, "the command and both effects are the intent's: {:?}", receipt.event_refs);
@@ -85,8 +85,8 @@ fn a_world_action_whose_precondition_no_longer_holds_at_resolution_is_refused() 
     assert_eq!(a.status, Status::Completed);
     assert_eq!((b.status, b.code), (Status::Failed, Some(ErrorCode::PreconditionFailed)), "{}", b.message);
     assert_eq!(w.events().iter().filter(|e| e.event_type == "example:forage").count(), 1, "no event for the refused action");
-    assert_eq!(w.state().accounts["account:pantry"].balance("example:food"), 0, "no negative balance and no second take");
-    assert_eq!(w.state().entities["store:pantry"].attrs.get("last_forager"), Some(&s("person:a")));
+    assert_eq!(w.state().balance("account:pantry", "example:food"), 0, "no negative balance and no second take");
+    assert_eq!(w.state().attr("store:pantry", "last_forager").as_ref(), Some(&s("person:a")));
     // With the pantry empty, nobody chooses it again.
     let journal = w.events().len();
     w.step().unwrap();

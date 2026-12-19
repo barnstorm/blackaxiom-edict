@@ -55,7 +55,7 @@ fn world() -> World {
 }
 
 fn attr(w: &World, entity: &str, key: &str) -> Option<Value> {
-    w.state().entities[entity].attrs.get(key).cloned()
+    w.state().attr(entity, key).as_ref().cloned()
 }
 
 #[test]

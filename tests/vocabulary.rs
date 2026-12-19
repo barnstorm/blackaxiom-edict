@@ -560,7 +560,7 @@ fn loading_without_a_vocabulary_works_as_before() {
     assert_eq!(q.package_hash(), p.package_hash());
     let (a, b) = (p.instantiate(false).unwrap(), q.instantiate(false).unwrap());
     assert_eq!(a.state_hash(), b.state_hash());
-    assert_eq!(a.state().accounts["account:store:a"].balance("example:grain"), 15, "12 produced and 3 restocked");
+    assert_eq!(a.state().balance("account:store:a", "example:grain"), 15, "12 produced and 3 restocked");
     a.check_invariants().unwrap();
     // Names no vocabulary holds do not stop it.
     assert!(!builtin_vocabulary().check(&q.references()).is_empty());

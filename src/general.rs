@@ -546,7 +546,7 @@ pub fn binding(tick: nexus::Tick, kind: &str, payload: Value, subjects: Vec<Stri
 pub fn check_content_invariants(s: &mut State, content: &Content) -> Result<()> {
     for inv in &content.invariants {
         let subjects: Vec<Option<String>> = match &inv.entity_type {
-            Some(t) => s.entities.values().filter(|e| e.active && &e.etype == t).map(|e| Some(e.id.clone())).collect(),
+            Some(t) => s.label(t).map_or(Vec::new(), |t| s.entities.iter().filter(|e| e.active && e.etype == t).map(|e| Some(s.name(e.id).to_string())).collect()),
             None => vec![None],
         };
         for who in subjects {
@@ -684,16 +684,16 @@ fn renew(s: &mut State, item: &str, collection: &str, policy: &str) -> Pending {
 /// The exclusive collection instance that holds `item`, other than `except`.
 fn exclusive_home(s: &State, content: &Content, item: &str, except: &str) -> Option<String> {
     s.recs(COLLECTIONS)
-        .filter(|(id, r)| id.as_str() != except && list_of(r, "items").iter().any(|x| x == item))
+        .filter(|(id, r)| *id != except && list_of(r, "items").iter().any(|x| x == item))
         .find(|(_, r)| collection_def(content, text(r, "definition")).is_ok_and(|d| d.exclusive))
-        .map(|(id, _)| id.clone())
+        .map(|(id, _)| id.to_string())
 }
 
 /// Checks that `item` may enter an instance of `def` holding `items`, and returns where it goes.
 fn check_entry(s: &State, content: &Content, coll: &str, def: &CollectionDefinition, rec: &Value, item: &str, position: Option<i64>, key: Option<&str>, moving_from: Option<&str>) -> Result<usize> {
-    let e = s.entities.get(item).ok_or_else(|| unknown(item))?;
-    if !def.members.is_empty() && !def.members.contains(&e.etype) {
-        return Err(precondition(format!("{item} is a {}; {coll} ({}) holds {}", e.etype, def.id, def.members.join(", "))));
+    let etype = s.name(s.entity(item).ok_or_else(|| unknown(item))?.etype).to_string();
+    if !def.members.is_empty() && !def.members.contains(&etype) {
+        return Err(precondition(format!("{item} is a {}; {coll} ({}) holds {}", etype, def.id, def.members.join(", "))));
     }
     let items = list_of(rec, "items");
     if let Some(cap) = def.capacity {
@@ -816,7 +816,7 @@ pub fn apply(s: &mut State, content: &Content, cmd: &str, p: &Value) -> Result<V
             let def = collection_def(content, &req("definition")?)?;
             let owner = opt_str(p, "owner")?;
             if let Some(o) = &owner {
-                s.entities.get(o).ok_or_else(|| unknown(o))?;
+                s.entity(o).ok_or_else(|| unknown(o))?;
             }
             s.put_new(COLLECTIONS, &id, "collection", vec![("definition", def.id.as_str().into()), ("owner", owner.as_deref().map_or(Value::Null, Value::from)), ("items", Value::List(vec![]))]);
             let items = str_list(p, "items")?;
@@ -958,7 +958,7 @@ pub fn apply(s: &mut State, content: &Content, cmd: &str, p: &Value) -> Result<V
                 return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} already exists", rule.id)));
             }
             for e in rule.source_entity.iter().chain(rule.target_entity.iter()) {
-                s.entities.get(e).ok_or_else(|| unknown(e))?;
+                s.entity(e).ok_or_else(|| unknown(e))?;
             }
             let mut all = active_rules(s);
             all.push(rule.clone());
@@ -1183,11 +1183,12 @@ fn refund_if(s: &mut State, content: &Content, op: &Value) -> Result<Vec<Pending
         if q <= 0 {
             continue;
         }
-        let a = s.accounts.get_mut(&account).ok_or_else(|| unknown(&account))?;
+        let (tick, res) = (s.tick, s.intern(&r));
+        let a = s.label(&account).and_then(|l| s.accounts.get_mut(l)).ok_or_else(|| unknown(&account))?;
         // A refund is a credit: of a type that expires, it expires `expiry_ticks` from now (EDICT 12.1).
-        let balance = a.balance(&r).checked_add(q).ok_or_else(|| bad("balance overflow"))?;
-        a.set_balance(&r, balance, s.tick, crate::ops::expiry(&content.resource_defs, &r));
-        a.updated_tick = s.tick;
+        let balance = a.balance(res).checked_add(q).ok_or_else(|| bad("balance overflow"))?;
+        a.set_balance(res, balance, tick, crate::ops::expiry(&content.resource_defs, &r));
+        a.updated_tick = tick;
         a.revision += 1;
         out.push(ev("resource.produced", vec![account.clone()], Value::map([("account", account.as_str().into()), ("resource", r.as_str().into()), ("quantity", q.into()), ("balance", balance.into())]), PUBLIC));
     }
@@ -1224,7 +1225,7 @@ fn submit_operation(s: &mut State, content: &Content, p: &Value) -> Result<Vec<P
     let mut targets = Vec::new();
     for t in p.get("targets").and_then(Value::as_list).map(|l| &l[..]).unwrap_or(&[]) {
         let tid = req_str(t, "id")?;
-        s.entities.get(&tid).ok_or_else(|| unknown(&tid))?;
+        s.entity(&tid).ok_or_else(|| unknown(&tid))?;
         let inc = opt_int(t, "incarnation")?;
         if let Some(i) = inc {
             crate::ext::validate_incarnation(s, &tid, i as u64)?;
@@ -1246,8 +1247,8 @@ fn submit_operation(s: &mut State, content: &Content, p: &Value) -> Result<Vec<P
     if cost.iter().any(|(_, q)| *q > 0) {
         let acct = account.clone().ok_or_else(|| bad(&format!("{action} has a cost: the submission names the account that pays it")))?;
         // ED-A025: a submission does not acquire authority over another's account.
-        let owner = s.accounts.get(&acct).map(|a| a.owner.clone()).ok_or_else(|| unknown(&acct))?;
-        if owner != actor {
+        let owner = s.account(&acct).map(|a| s.name(a.owner)).ok_or_else(|| unknown(&acct))?;
+        if *owner != *actor {
             return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{actor} cannot pay from {acct}, which is {owner}'s")));
         }
         for (r, q) in cost.iter().filter(|(_, q)| *q > 0) {
@@ -1329,7 +1330,7 @@ fn submit_operation(s: &mut State, content: &Content, p: &Value) -> Result<Vec<P
 pub fn close(s: &mut State, content: &Content, wid: &str, status: &str, reason: &str) -> Result<Vec<Pending>> {
     let mut out = Vec::new();
     let to = if status == "expired" { "expired" } else { "cancelled" };
-    let open: Vec<(String, Value)> = s.recs(PENDING).filter(|(_, o)| text(o, "window") == wid && matches!(text(o, "status"), "waiting" | "proposed")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let open: Vec<(String, Value)> = s.recs(PENDING).filter(|(_, o)| text(o, "window") == wid && matches!(text(o, "status"), "waiting" | "proposed")).map(|(k, v)| (k.to_string(), v.clone())).collect();
     for (id, op) in open {
         out.extend(dispose_cost(s, content, &op)?);
         s.update(PENDING, &id, vec![("status", to.into())]);
@@ -1344,7 +1345,7 @@ pub fn close(s: &mut State, content: &Content, wid: &str, status: &str, reason: 
 /// Phase 3 work: windows whose deadline has come expire, and so do their open operations.
 pub fn expire_windows(s: &mut State, content: &Content) -> Result<Vec<Pending>> {
     let tick = s.tick;
-    let due: Vec<String> = s.recs(WINDOWS).filter(|(_, w)| text(w, "status") == "open" && w.get("deadline_tick").and_then(Value::as_int).is_some_and(|d| d <= tick)).map(|(k, _)| k.clone()).collect();
+    let due: Vec<String> = s.recs(WINDOWS).filter(|(_, w)| text(w, "status") == "open" && w.get("deadline_tick").and_then(Value::as_int).is_some_and(|d| d <= tick)).map(|(k, _)| k.to_string()).collect();
     let mut out = Vec::new();
     for wid in due {
         out.extend(close(s, content, &wid, "expired", "deadline")?);
@@ -1377,7 +1378,7 @@ pub fn resolution_order(s: &State, wid: &str, order: PendingOrder) -> Vec<String
     let mut ops: Vec<(i64, i64, String)> = s
         .recs(PENDING)
         .filter(|(_, o)| text(o, "window") == wid && text(o, "status") == "waiting")
-        .map(|(k, o)| (o.get("sequence").and_then(Value::as_int).unwrap_or(0), o.get("priority").and_then(Value::as_int).unwrap_or(0), k.clone()))
+        .map(|(k, o)| (o.get("sequence").and_then(Value::as_int).unwrap_or(0), o.get("priority").and_then(Value::as_int).unwrap_or(0), k.to_string()))
         .collect();
     match order {
         PendingOrder::Fifo | PendingOrder::Selected => ops.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2))),
@@ -1398,7 +1399,7 @@ pub fn settlement(s: &State, content: &Content, wid: &str) -> Result<Settlement>
         return Ok(Settlement::Wait);
     }
     let proposed: Vec<String> = {
-        let mut v: Vec<(i64, String)> = s.recs(PENDING).filter(|(_, o)| text(o, "window") == wid && text(o, "status") == "proposed").map(|(k, o)| (o.get("sequence").and_then(Value::as_int).unwrap_or(0), k.clone())).collect();
+        let mut v: Vec<(i64, String)> = s.recs(PENDING).filter(|(_, o)| text(o, "window") == wid && text(o, "status") == "proposed").map(|(k, o)| (o.get("sequence").and_then(Value::as_int).unwrap_or(0), k.to_string())).collect();
         v.sort();
         v.into_iter().map(|(_, k)| k).collect()
     };
@@ -1572,12 +1573,12 @@ pub fn check_storage(s: &State, content: &Content) -> Result<()> {
             return Err(broken(format!("{id} is out of canonical order")));
         }
         for item in &items {
-            let e = s.entities.get(item).ok_or_else(|| broken(format!("{id} holds {item}, which does not exist")))?;
-            if !def.members.is_empty() && !def.members.contains(&e.etype) {
-                return Err(broken(format!("{id} holds {item}, a {}", e.etype)));
+            let etype = s.name(s.entity(item).ok_or_else(|| broken(format!("{id} holds {item}, which does not exist")))?.etype).to_string();
+            if !def.members.is_empty() && !def.members.contains(&etype) {
+                return Err(broken(format!("{id} holds {item}, a {}", etype)));
             }
             if def.exclusive {
-                if let Some(other) = homes.insert(item.clone(), id.clone()) {
+                if let Some(other) = homes.insert(item.clone(), id.to_string()) {
                     return Err(broken(format!("{item} is in two exclusive collections, {other} and {id}")));
                 }
             }
