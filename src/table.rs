@@ -606,11 +606,11 @@ table_decls! {
     scheduled_actions = "scheduled_actions" { STATUS = "status": Name, DUE_TICK = "due_tick": Any } [STATUS] due ("due_tick", "status", ["running"]);
     deferred_intents = "deferred_intents" { } [];
     reservations = "reservations" { EXPIRY_TICK = "expiry_tick": Any } [] due ("expiry_tick", "", []);
-    external_tasks = "external_tasks" { STATUS = "status": Name, EXPIRES_TICK = "expires_tick": Any } [] due ("expires_tick", "status", ["pending", "accepted"]);
+    external_tasks = "external_tasks" { STATUS = "status": Name, EXPIRES_TICK = "expires_tick": Any, SUBJECT = "subject": Name } [SUBJECT] due ("expires_tick", "status", ["pending", "accepted"]);
     commitments = "commitments" { STATUS = "status": Name, DUE_TICK = "due_tick": Any } [] due ("due_tick", "status", ["proposed", "accepted"]);
     pending_deliveries = "pending_deliveries" { STATUS = "status": Name, DELIVERY_TICK = "delivery_tick": Any } [] due ("delivery_tick", "status", ["pending"]);
     offices = "offices" { INSTITUTION = "institution": Name, HOLDER = "holder": Name } [HOLDER];
-    memberships = "memberships" { INSTITUTION = "institution": Name, INDIVIDUAL = "individual": Name } [INDIVIDUAL];
+    memberships = "memberships" { INSTITUTION = "institution": Name, INDIVIDUAL = "individual": Name } [INDIVIDUAL, INSTITUTION];
     facts = "facts" { SUBJECT = "subject": Name, PREDICATE = "predicate": Name } [];
     institutions = "institutions" { } [];
     appointments = "appointments" { } [];
@@ -683,33 +683,47 @@ impl Row {
     }
 }
 
-/// For one column, the rows that say each value, in canonical order.
+/// For one column, the rows that say each value, in canonical order, and beside them the rows that say no
+/// value: absent or null (a column an engine looks up by an absent value, like an office with no holder).
 #[derive(Clone)]
 struct Index {
     col: usize,
     by: Trie<Sorted<Label>>,
+    none: Sorted<Label>,
 }
 
 impl Index {
     fn add(&mut self, space: &LabelSpace, value: &Cell, id: Label) {
-        let Cell::Label(v) = value else { return };
-        match self.by.get_mut(v.raw()) {
-            Some(ids) => drop(ids.insert_by(id, (), by_text(space))),
-            None => {
-                let mut ids = Sorted::new();
-                ids.insert_by(id, (), by_text(space));
-                self.by.insert(v.raw(), ids);
+        match value {
+            Cell::Label(v) => match self.by.get_mut(v.raw()) {
+                Some(ids) => drop(ids.insert_by(id, (), by_text(space))),
+                None => {
+                    let mut ids = Sorted::new();
+                    ids.insert_by(id, (), by_text(space));
+                    self.by.insert(v.raw(), ids);
+                }
+            },
+            Cell::Absent | Cell::Null => {
+                self.none.insert_by(id, (), by_text(space));
             }
+            _ => {}
         }
     }
 
     fn drop(&mut self, space: &LabelSpace, value: &Cell, id: Label) {
-        let Cell::Label(v) = value else { return };
-        if let Some(ids) = self.by.get_mut(v.raw()) {
-            ids.remove_by(&id, by_text(space));
-            if ids.is_empty() {
-                self.by.remove(v.raw());
+        match value {
+            Cell::Label(v) => {
+                if let Some(ids) = self.by.get_mut(v.raw()) {
+                    ids.remove_by(&id, by_text(space));
+                    if ids.is_empty() {
+                        self.by.remove(v.raw());
+                    }
+                }
             }
+            Cell::Absent | Cell::Null => {
+                self.none.remove_by(&id, by_text(space));
+            }
+            _ => {}
         }
     }
 }
@@ -764,7 +778,7 @@ impl Table {
         let cols: Vec<Column> = labels.write(|space| {
             META_COLS.iter().chain(declared).map(|(field, kind)| Column { name: (*field).into(), label: space.intern(field), kind: *kind }).collect()
         });
-        let indexes = decl.map_or(&[][..], |d| d.indexed).iter().map(|col| Index { col: *col, by: Trie::new() }).collect();
+        let indexes = decl.map_or(&[][..], |d| d.indexed).iter().map(|col| Index { col: *col, by: Trie::new(), none: Sorted::new() }).collect();
         let due = decl.and_then(|d| d.due).map(|(tick, status, live)| Due {
             tick: cols.iter().position(|c| c.name.as_str() == tick).unwrap_or(usize::MAX),
             status: if status.is_empty() { None } else { cols.iter().position(|c| c.name.as_str() == status) },
@@ -841,6 +855,14 @@ impl Table {
         match self.indexes.iter().find(|ix| ix.col == col) {
             Some(ix) => ix.by.get(said.raw()).into_iter().flat_map(|ids| ids.keys()).filter_map(|id| self.rows.get(*id)).collect(),
             None => self.rows.iter().filter(|row| row.is(col, said)).collect(),
+        }
+    }
+
+    /// The rows that say no value in `col` -- absent or null -- in canonical order: an office with no holder.
+    pub fn saying_none(&self, col: usize) -> Vec<&Row> {
+        match self.indexes.iter().find(|ix| ix.col == col) {
+            Some(ix) => ix.none.keys().filter_map(|id| self.rows.get(*id)).collect(),
+            None => self.rows.iter().filter(|row| matches!(row.cell(col), Cell::Absent | Cell::Null)).collect(),
         }
     }
 
@@ -996,6 +1018,7 @@ impl Table {
         self.rows.clear();
         for ix in &mut self.indexes {
             ix.by.clear();
+            ix.none.clear();
         }
         if let Some(d) = &mut self.due {
             d.by.clear();
@@ -1018,10 +1041,16 @@ impl Table {
 }
 
 impl Index {
-    /// After a row was put in place of `old`: the old row's entry goes, unless the new row says the same.
+    /// After a row was put in place of `old`: the old row's entry goes, unless the new row says the same. Two
+    /// no-values (absent and null) say the same: both are the rows that say no value.
     fn drop_unless_same(&mut self, space: &LabelSpace, old: &Row, new: &Row, id: Label) {
-        if old.cell(self.col) != new.cell(self.col) {
-            self.drop(space, old.cell(self.col), id);
+        let (a, b) = (old.cell(self.col), new.cell(self.col));
+        let same = match (a, b) {
+            (Cell::Absent | Cell::Null, Cell::Absent | Cell::Null) => true,
+            _ => a == b,
+        };
+        if !same {
+            self.drop(space, a, id);
         }
     }
 }

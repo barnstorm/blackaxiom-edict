@@ -586,6 +586,8 @@ pub struct World {
     /// order for each committed event). Built once from the content, which does not change under a world: a tick
     /// that commits hundreds of events no longer scans every rule for each of them.
     rules_by_event: RuleIndex,
+    /// The idle-tick answers of the content (`ContentFlags`), computed with the rule index at load.
+    flags: ContentFlags,
     /// Checkpoints recorded for historical reconstruction (`record_checkpoint`, `query_at`; BA-CAR-001 ED-04).
     /// Keyed by the checkpoint's tick and whether inputs had already been accepted at that tick when it was taken
     /// (1) or not (0): only one taken before any (0) is the frontier of its tick; one taken after them holds what came
@@ -639,6 +641,7 @@ impl Clone for World {
             current_phase: self.current_phase,
             decision_leases: self.decision_leases.clone(),
             rules_by_event: self.rules_by_event.clone(),
+            flags: self.flags.clone(),
             history_checkpoints: self.history_checkpoints.clone(),
             history_cache: std::cell::RefCell::new(None),
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),
@@ -669,6 +672,34 @@ fn triggers_on(rule: &crate::rules::Rule, event_type: &str) -> bool {
 /// The rules filed under the key they watch (NEXUS hooks): an event rule and a state-transition rule under the
 /// key of their event type, in content order. Reacting to an event is one lookup of its type's key.
 type RuleIndex = nexus::KeyMap<nexus::hook::HookKey, std::sync::Arc<[usize]>>;
+
+/// What the idle-tick checks ask of content that never changes while a world runs: computed once at load, so
+/// `World::due_every_tick` reads answers and walks no content list.
+#[derive(Clone, Default)]
+struct ContentFlags {
+    /// An action with target selection: a candidate per matching record, decided against state alone.
+    action_selects_targets: bool,
+    /// A projection or an end condition that reads an event field or draws: its value is not the same between
+    /// ticks in which nothing else happens.
+    projection_or_condition_reads_event: bool,
+    /// A content invariant that reads the tick or draws: it can stop holding at a tick nothing else happens in.
+    invariant_reads_tick: bool,
+    /// A tick-boundary stabilization rule whose condition or effect argument reads the tick or draws.
+    stabilization_reads_tick: bool,
+}
+
+fn content_flags(content: &Content) -> ContentFlags {
+    ContentFlags {
+        action_selects_targets: content.actions.iter().any(|a| a.targets.is_some()),
+        projection_or_condition_reads_event: content.projections.iter().any(|p| p.expr.depends_on_event())
+            || content.conditions.iter().any(|c| c.when.depends_on_event()),
+        invariant_reads_tick: content.invariants.iter().any(|i| i.condition.depends_on_tick()),
+        stabilization_reads_tick: content.stabilization.iter().any(|r| {
+            r.boundary.applies_at(crate::general::Boundary::Tick)
+                && (r.condition.depends_on_tick() || r.effects.iter().any(|f| f.args.values().any(|x| x.depends_on_tick())))
+        }),
+    }
+}
 
 fn index_rules(content: &Content, labels: &nexus::Labels) -> RuleIndex {
     let mut index: nexus::KeyMap<nexus::hook::HookKey, Vec<usize>> = Default::default();
@@ -724,6 +755,7 @@ impl World {
         let state = State::new_in(&cfg.world_id, cfg.seed, labels);
         content.compile(&state.labels);
         let rules_by_event = index_rules(&content, &state.labels);
+        let flags = content_flags(&content);
         Ok(World {
             cfg,
             content,
@@ -740,6 +772,7 @@ impl World {
             current_phase: 0,
             decision_leases: nexus::LeaseManager::new(),
             rules_by_event,
+            flags,
             history_checkpoints: BTreeMap::new(),
             history_cache: std::cell::RefCell::new(None),
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),
@@ -1956,7 +1989,7 @@ impl World {
         }
         // An action with target selection is a candidate per matching record, read off the state at the decision
         // phase alone: the reference path is the only one that can tell which ticks would choose one.
-        if self.content.actions.iter().any(|a| a.targets.is_some()) {
+        if self.flags.action_selects_targets {
             return true;
         }
         // A deferred intent (spec 15.3) is resolved again at the next tick.
@@ -1969,31 +2002,45 @@ impl World {
         if st.dims.stale || !st.dims.moving.is_empty() {
             return true;
         }
-        if st.recs("offices").any(|(_, o)| o.get("holder").map_or(true, |h| matches!(h, Value::Null)) && o.get("appointment_procedure").and_then(Value::as_str).is_some()) {
-            return true;
-        }
-        let state_only = |v: &Value| crate::rules::Expr::parse(v).map_or(true, |e| e.depends_on_event());
-        for (_, g) in st.recs("goals") {
-            if s_of(g, "status") == "active" && g.get("condition").is_some_and(|c| !matches!(c, Value::Null) && state_only(c)) {
+        // A vacant office with an appointment procedure, which the next decision phase may fill or ask about (a
+        // candidate can appear in the resolution or reaction phase of the tick just ended): the offices that say
+        // no holder, read off the holder index, not by asking every office.
+        {
+            let offices = st.table(crate::table::offices::T);
+            if offices
+                .saying_none(crate::table::offices::HOLDER)
+                .iter()
+                .any(|o| offices.value(o, &st.labels).get("appointment_procedure").and_then(Value::as_str).is_some())
+            {
                 return true;
             }
         }
-        if self.content.projections.iter().any(|p| p.expr.depends_on_event()) || self.content.conditions.iter().any(|c| c.when.depends_on_event()) {
+        // An active goal whose condition the state alone cannot settle (it reads an event field or draws): the
+        // active ones are read off the goals' status index, and only a condition a goal carries is parsed.
+        if let Some(active) = st.label("active") {
+            for g in st.table(crate::table::goals::T).saying(crate::table::goals::STATUS, active) {
+                match g.cell(crate::table::goals::CONDITION) {
+                    Cell::Absent | Cell::Null => {}
+                    Cell::Data(v) => {
+                        if crate::rules::Expr::parse(v).map_or(true, |e| e.depends_on_event()) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+        }
+        if self.flags.projection_or_condition_reads_event {
             return true;
         }
         // A content invariant that reads the tick or draws can stop holding at a tick at which nothing else happens,
         // and the reference path refuses that tick.
-        if self.content.invariants.iter().any(|i| i.condition.depends_on_tick()) {
+        if self.flags.invariant_reads_tick {
             return true;
         }
         // A tick-boundary stabilization rule whose condition reads the tick or draws can apply at a tick that
         // follows a tick at which it did not; one that reads state alone cannot (`Self::settled`).
-        if self
-            .content
-            .stabilization
-            .iter()
-            .any(|r| r.boundary.applies_at(crate::general::Boundary::Tick) && (r.condition.depends_on_tick() || r.effects.iter().any(|f| f.args.values().any(|x| x.depends_on_tick()))))
-        {
+        if self.flags.stabilization_reads_tick {
             return true;
         }
         !self.content.actions.is_empty() && !self.decision_idle()
@@ -2006,24 +2053,24 @@ impl World {
     fn decision_idle(&self) -> bool {
         let tick = self.state.tick + 1;
         let mut scratch = self.state.clone();
-        for (_, g) in self.state.recs("goals") {
-            if g.get("status").and_then(Value::as_str) != Some("active") {
+        // The active goals, read off the goals' status index; the actor's capabilities, read off the individuals'
+        // capabilities column.
+        let Some(active) = self.state.label("active") else { return true };
+        let (goals, people) = (self.state.table(crate::table::goals::T), self.state.table(crate::table::individuals::T));
+        for g in goals.saying(crate::table::goals::STATUS, active) {
+            let Some(who) = g.label(crate::table::goals::INDIVIDUAL) else { continue };
+            if !people.get(who).is_some_and(|p| p.is(crate::table::individuals::STATUS, active)) {
                 continue;
             }
-            let Some(ind) = g.get("individual").and_then(Value::as_str) else { continue };
-            if self.state.rec("individuals", ind).and_then(|r| r.get("status")).and_then(Value::as_str) != Some("active") {
+            let ind = self.state.name(who);
+            if self.reference_stands_down_for_actor(&ind) {
                 continue;
             }
-            if self.reference_stands_down_for_actor(ind) {
-                continue;
-            }
-            let caps: Vec<String> = self
-                .state
-                .rec("individuals", ind)
-                .and_then(|r| r.get("capabilities"))
-                .and_then(Value::as_list)
-                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
+            let caps: Option<std::sync::Arc<Value>> = match people.cell(who, crate::table::individuals::CAPABILITIES) {
+                Cell::Data(v) => Some(v.clone()),
+                _ => None,
+            };
+            let has_cap = |wanted: &str| caps.as_deref().and_then(Value::as_list).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(wanted)));
             let ctx = Event {
                 event_id: format!("decision:{tick}:{ind}"),
                 source: self.instance_id(),
@@ -2032,20 +2079,20 @@ impl World {
                 event_type: "decision".into(),
                 actor_id: Some(ind.to_string()),
                 subject_ids: vec![ind.to_string()],
-                payload: Value::map([("actor_id", Value::from(ind)), ("tick", tick.into())]),
+                payload: Value::map([("actor_id", Value::from(&*ind)), ("tick", tick.into())]),
                 cause_event_ids: vec![],
                 correlation_id: None,
                 visibility: "public".into(),
                 schema_version: 1,
             };
             for act in self.content.actions.iter().take(self.cfg.max_candidates_per_decision) {
-                if self.reference_stands_down_for(ind, &act.id) {
+                if self.reference_stands_down_for(&ind, &act.id) {
                     continue;
                 }
                 if act.targets.is_some() {
                     return false;
                 }
-                if !act.required_capabilities.iter().all(|rc| caps.contains(rc)) || act.score() < self.cfg.min_decision_score {
+                if !act.required_capabilities.iter().all(|rc| has_cap(rc)) || act.score() < self.cfg.min_decision_score {
                     continue;
                 }
                 match &act.precondition {
@@ -4349,6 +4396,7 @@ impl World {
         let mut decision_leases = nexus::LeaseManager::new();
         decision_leases.restore(leases.clone());
         let rules_by_event = index_rules(&content, &st.labels);
+        let flags = content_flags(&content);
         // The checkpoint a world is restored from is a recorded frontier of it: a later historical query replays
         // from it with the log after it. What lies before it is not retained here (`query_at_frontier`).
         let after_inputs = log_accepted.iter().any(|&a| a >= restored_tick);
@@ -4357,6 +4405,7 @@ impl World {
         let world = World {
             cfg,
             content,
+            flags,
             state: st,
             journal,
             log,
@@ -4730,6 +4779,7 @@ impl World {
             current_phase: 0,
             decision_leases: { let mut m = nexus::LeaseManager::new(); m.restore(point.leases.clone()); m },
             rules_by_event: self.rules_by_event.clone(),
+            flags: self.flags.clone(),
             history_checkpoints: BTreeMap::from([((tick, after_inputs as u8), point.clone())]),
             history_cache: std::cell::RefCell::new(None),
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),

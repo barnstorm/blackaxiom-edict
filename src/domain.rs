@@ -1830,8 +1830,9 @@ fn appoint(s: &mut State, office: &str, ind: &str, authorised_by: Option<&str>) 
 /// nothing to release.
 fn close_questions(s: &mut State, office: &str) -> Vec<Pending> {
     let open: Vec<String> = s
-        .recs("external_tasks")
-        .filter(|(_, t)| field_str(t, "kind") == APPOINTMENT_TASK_KIND && field_str(t, "subject") == office && matches!(field_str(t, "status"), "pending" | "accepted"))
+        .recs_saying("external_tasks", "subject", office)
+        .into_iter()
+        .filter(|(_, t)| field_str(t, "kind") == APPOINTMENT_TASK_KIND && matches!(field_str(t, "status"), "pending" | "accepted"))
         .map(|(id, _)| id.to_string())
         .collect();
     let mut out = Vec::new();
@@ -1848,9 +1849,11 @@ pub fn candidates(s: &State, office: &str) -> Vec<String> {
     let Some(o) = s.rec("offices", office) else { return Vec::new() };
     let inst = field_str(o, "institution").to_string();
     let req_caps: Vec<&str> = o.get("required_capabilities").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+    // The institution's members, read off the memberships' institution index, not by asking every membership.
     let mut out: Vec<String> = s
-        .recs("memberships")
-        .filter(|(_, m)| field_str(m, "institution") == inst && m.get("active").and_then(Value::as_bool).unwrap_or(false))
+        .recs_saying("memberships", "institution", &inst)
+        .into_iter()
+        .filter(|(_, m)| m.get("active").and_then(Value::as_bool).unwrap_or(false))
         .map(|(_, m)| field_str(m, "individual").to_string())
         .filter(|ind| {
             let Some(rec) = s.rec("individuals", ind) else { return false };
@@ -1869,8 +1872,9 @@ pub fn candidates(s: &State, office: &str) -> Vec<String> {
 /// Whether an appointment question has been put for `office` since its current vacancy began.
 fn asked_since(s: &State, office: &str) -> bool {
     let since = s.rec("offices", office).and_then(|o| o.get("vacant_since")).and_then(Value::as_int).unwrap_or(0);
-    s.recs("external_tasks").any(|(_, t)| {
-        field_str(t, "kind") == APPOINTMENT_TASK_KIND && field_str(t, "subject") == office && t.get("created_tick").and_then(Value::as_int).map_or(true, |c| c >= since)
+    // The office's tasks, read off the external tasks' subject index.
+    s.recs_saying("external_tasks", "subject", office).into_iter().any(|(_, t)| {
+        field_str(t, "kind") == APPOINTMENT_TASK_KIND && t.get("created_tick").and_then(Value::as_int).map_or(true, |c| c >= since)
     })
 }
 
@@ -1889,11 +1893,18 @@ pub struct AppointmentWork {
 /// `core:resolve_external_task`. Never is an individual created to fill a vacancy, and an office with no
 /// candidate stays vacant (AT-11).
 pub fn fill_vacancies(s: &mut State, cause_of: &dyn Fn(&str) -> Option<String>) -> Result<Vec<AppointmentWork>> {
-    let vacant: Vec<String> = s
-        .recs("offices")
-        .filter(|(_, o)| o.get("holder").map_or(true, |h| matches!(h, Value::Null)) && o.get("appointment_procedure").and_then(Value::as_str).is_some())
-        .map(|(id, _)| id.to_string())
-        .collect();
+    // The vacant offices with a procedure, read off the offices' holder index (the rows that say no holder),
+    // not by asking every office.
+    let vacant: Vec<String> = {
+        let offices = s.table(crate::table::offices::T);
+        let procedure = offices.schema().col("appointment_procedure");
+        offices
+            .saying_none(crate::table::offices::HOLDER)
+            .into_iter()
+            .filter(|o| procedure.is_some_and(|c| matches!(o.cell(c), nexus::Cell::Data(v) if v.as_str().is_some())))
+            .map(|o| o.text().to_string())
+            .collect()
+    };
     let mut out = Vec::new();
     for office in vacant {
         let procedure = field_str(s.rec("offices", &office).unwrap(), "appointment_procedure").to_string();
@@ -1943,9 +1954,11 @@ fn decide(s: &mut State, p: &Value) -> Result<Vec<Pending>> {
     let charter = need(s, "institutions", &inst)?.get("charter").cloned().unwrap_or(Value::Null);
     let procedure = s_opt(p, "procedure")?.or_else(|| charter.get("decision_procedure").and_then(Value::as_str).map(str::to_string)).ok_or_else(|| precondition("no decision procedure".into()))?;
     let votes = map_opt(p, "votes")?;
+    // The institution's members, read off the memberships' institution index, not by asking every membership.
     let members: BTreeMap<String, i64> = s
-        .recs("memberships")
-        .filter(|(_, m)| field_str(m, "institution") == inst && m.get("active").and_then(Value::as_bool).unwrap_or(false))
+        .recs_saying("memberships", "institution", &inst)
+        .into_iter()
+        .filter(|(_, m)| m.get("active").and_then(Value::as_bool).unwrap_or(false))
         .map(|(_, m)| (field_str(m, "individual").to_string(), m.get("weight").and_then(Value::as_int).unwrap_or(1)))
         .collect();
     if members.is_empty() {
