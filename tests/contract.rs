@@ -60,6 +60,17 @@ fn edict_answers_shared_queries_declares_family_scopes_and_runs_in_composition()
     let obs = Observer::unrestricted("test");
     let ents = w.query_at(None, &SharedQuery::EntitiesOfType { entity_type: "individual".into() }.to_value(), &obs).unwrap();
     assert_eq!(ents.items.len(), 2);
+    // Asked about one entity, the world says what its lists say.
+    for of in ["individual", "place", "unheard_of"] {
+        let page = w.query_at(None, &SharedQuery::EntitiesOfType { entity_type: of.into() }.to_value(), &obs).unwrap();
+        for id in ["ind:alice", "ind:bob", "market:1", "ind:nobody", "individual"] {
+            let listed = page.items.iter().any(|i| i.get("id").and_then(Value::as_str) == Some(id));
+            assert_eq!(w.entity_is(id, of, None, &obs), Some(listed), "{id} {of}");
+            assert_eq!(w.entity_is(id, of, Some(&w.frontier()), &obs), Some(listed), "{id} {of}");
+        }
+    }
+    let past = nexus::Frontier { tick: 0, ..w.frontier() };
+    assert_eq!(w.entity_is("ind:alice", "individual", Some(&past), &obs), None, "the world as it stands does not answer for another frontier");
 
     let avail = w.query_at(None, &SharedQuery::EntityAvailable { entity_id: "ind:alice".into() }.to_value(), &obs).unwrap();
     assert_eq!(avail.items[0].get("available").and_then(Value::as_bool), Some(true));

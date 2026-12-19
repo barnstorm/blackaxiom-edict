@@ -5220,9 +5220,8 @@ impl World {
                 None => Vec::new(),
                 Some(t) => self
                     .state
-                    .entities
-                    .iter()
-                    .filter(|e| e.etype == t)
+                    .entities_of(t)
+                    .into_iter()
                     .map(|e| {
                         let id = self.state.name(e.id);
                         let avail = self.state.rec("individuals", &id).and_then(|ind| ind.get("status").and_then(Value::as_str)).map_or(e.active, |s| s == "active");
@@ -5446,6 +5445,15 @@ impl Provider for World {
             return None;
         }
         Some(self.state.relations.since(after))
+    }
+
+    fn entity_is(&self, entity_id: &str, entity_type: &str, at: Option<&Frontier>, _observer: &Observer) -> Option<bool> {
+        // EntitiesOfType is a public projection of the world as it stands.
+        if at.is_some_and(|f| f != &self.frontier()) {
+            return None;
+        }
+        let t = self.state.label(entity_type);
+        Some(t.is_some() && self.state.entity(entity_id).map(|e| e.etype) == t)
     }
 
     fn join_wire(&mut self, wire: &nexus::Wire) {
