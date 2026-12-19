@@ -588,6 +588,8 @@ pub struct World {
     rules_by_event: RuleIndex,
     /// The idle-tick answers of the content (`ContentFlags`), computed with the rule index at load.
     flags: ContentFlags,
+    /// The scheduled and host-trigger rules (`TriggerIndex`), built with the event index at load.
+    triggers: TriggerIndex,
     /// Checkpoints recorded for historical reconstruction (`record_checkpoint`, `query_at`; BA-CAR-001 ED-04).
     /// Keyed by the checkpoint's tick and whether inputs had already been accepted at that tick when it was taken
     /// (1) or not (0): only one taken before any (0) is the frontier of its tick; one taken after them holds what came
@@ -641,6 +643,7 @@ impl Clone for World {
             current_phase: self.current_phase,
             decision_leases: self.decision_leases.clone(),
             rules_by_event: self.rules_by_event.clone(),
+            triggers: self.triggers.clone(),
             flags: self.flags.clone(),
             history_checkpoints: self.history_checkpoints.clone(),
             history_cache: std::cell::RefCell::new(None),
@@ -714,6 +717,29 @@ fn index_rules(content: &Content, labels: &nexus::Labels) -> RuleIndex {
     index.into_iter().map(|(key, rules)| (key, rules.into())).collect()
 }
 
+/// The rules a scheduled or a host trigger fires, by their position in the content, in content order: the same
+/// shape as [`RuleIndex`] for the triggers that are not events. A tick's scheduled rules and a host trigger's
+/// rules are one lookup, not a walk of every rule. Built at load, and rebuilt when a world joins a wire's label
+/// space.
+#[derive(Clone, Default)]
+struct TriggerIndex {
+    scheduled: std::sync::Arc<[usize]>,
+    host: nexus::KeyMap<Label, std::sync::Arc<[usize]>>,
+}
+
+fn index_triggers(content: &Content, labels: &nexus::Labels) -> TriggerIndex {
+    let mut scheduled = Vec::new();
+    let mut host: nexus::KeyMap<Label, Vec<usize>> = Default::default();
+    for (ri, rule) in content.rules.iter().enumerate() {
+        match &rule.trigger_kind {
+            crate::rules::RuleTrigger::Scheduled { .. } => scheduled.push(ri),
+            crate::rules::RuleTrigger::Host(n) => host.entry(labels.intern(n)).or_default().push(ri),
+            _ => {}
+        }
+    }
+    TriggerIndex { scheduled: scheduled.into(), host: host.into_iter().map(|(key, rules)| (key, rules.into())).collect() }
+}
+
 /// The observer policy of an event only those present saw (NEXUS 8). Its payload lists them in `witnesses`
 /// (world individual ids) and says where in `witnessed_at`. The name and the rule are NEXUS's; the engine uses them.
 pub use nexus::provider::WITNESSED;
@@ -755,6 +781,7 @@ impl World {
         let state = State::new_in(&cfg.world_id, cfg.seed, labels);
         content.compile(&state.labels);
         let rules_by_event = index_rules(&content, &state.labels);
+        let triggers = index_triggers(&content, &state.labels);
         let flags = content_flags(&content);
         Ok(World {
             cfg,
@@ -772,6 +799,7 @@ impl World {
             current_phase: 0,
             decision_leases: nexus::LeaseManager::new(),
             rules_by_event,
+            triggers,
             flags,
             history_checkpoints: BTreeMap::new(),
             history_cache: std::cell::RefCell::new(None),
@@ -898,7 +926,7 @@ impl World {
     fn boundary_inner(&mut self, requests: &[Intent], work_limit: Option<u64>) -> Result<(Vec<Receipt>, u64, bool)> {
         self.tick_events = 0;
         self.current_phase = 0;
-        let mut queue: VecDeque<(String, u32)> = VecDeque::new();
+        let mut queue: VecDeque<(u64, u32)> = VecDeque::new();
         let mut receipts = Vec::new();
         for r in requests {
             let hash = r.payload_hash();
@@ -921,7 +949,7 @@ impl World {
                     match outcome {
                         Ok(events) => {
                             receipt.event_refs = events.iter().map(|e| e.event_id.clone()).collect();
-                            queue.extend(events.into_iter().map(|e| (e.event_id.clone(), 0)));
+                            queue.extend(events.into_iter().map(|e| (e.sequence, 0)));
                         }
                         Err(e) if e.code == ErrorCode::Internal => return Err(e),
                         Err(e) => {
@@ -997,7 +1025,7 @@ impl World {
     }
 
     /// Takes one settlement step of an open window and commits it; returns the events committed.
-    fn settle_window(&mut self, wid: &str, next: crate::general::Settlement) -> Result<Vec<String>> {
+    fn settle_window(&mut self, wid: &str, next: crate::general::Settlement) -> Result<Vec<u64>> {
         use crate::general::Settlement;
         let corr = Some(wid.to_string());
         let pend = match next {
@@ -1008,14 +1036,14 @@ impl World {
             Settlement::Resolve(id) => return self.resolve_pending(wid, &id),
         };
         self.state.revision += 1;
-        Ok(self.commit(pend, &[], corr, None)?.into_iter().map(|e| e.event_id.clone()).collect())
+        Ok(self.commit(pend, &[], corr, None)?.into_iter().map(|e| e.sequence).collect())
     }
 
     /// Resolves one pending operation (E7.1): revalidated, then its operation (a content action or a command) runs
     /// as the operation's actor in a transaction of its own. Completed with the events it committed, or failed with
     /// why: a failed operation changes nothing, and its paid cost stays paid (E5.2). Its outcome is caused by the
     /// event that accepted or revealed it.
-    fn resolve_pending(&mut self, wid: &str, id: &str) -> Result<Vec<String>> {
+    fn resolve_pending(&mut self, wid: &str, id: &str) -> Result<Vec<u64>> {
         let op = self.state.rec(crate::general::PENDING, id).cloned().ok_or_else(|| state::unknown(id))?;
         let actor = s_of(&op, "actor").to_string();
         let action = s_of(&op, "definition").to_string();
@@ -1038,18 +1066,18 @@ impl World {
                 return Err(e.clone());
             }
         }
-        let mut committed: Vec<String> = outcome.as_ref().map(|evs| evs.iter().map(|e| e.event_id.clone()).collect()).unwrap_or_default();
+        let mut committed: Vec<u64> = outcome.as_ref().map(|evs| evs.iter().map(|e| e.sequence).collect()).unwrap_or_default();
         let mut pend = crate::general::finish(&mut self.state, &self.content, id, outcome.map(|evs| evs.into_iter().map(|e| e.event_id.clone()).collect()))?;
         pend.extend(crate::general::after_resolution(&mut self.state, &self.content, wid)?);
         self.state.revision += 1;
-        committed.extend(self.commit(pend, &cause, Some(id.to_string()), Some(actor))?.into_iter().map(|e| e.event_id.clone()));
+        committed.extend(self.commit(pend, &cause, Some(id.to_string()), Some(actor))?.into_iter().map(|e| e.sequence));
         Ok(committed)
     }
 
     /// The end of a unit's resolution (E5.2 stages 8-9; E6): the stabilization rules declared for `at` run until
     /// none applies, and the reactions to what was committed (and to what stabilization commits) are processed,
     /// until neither has work. Bounded: the stabilization limits of each rule, and the reaction limits.
-    fn settle_unit(&mut self, at: crate::general::Boundary, mut queue: VecDeque<(String, u32)>) -> Result<()> {
+    fn settle_unit(&mut self, at: crate::general::Boundary, mut queue: VecDeque<(u64, u32)>) -> Result<()> {
         loop {
             if !queue.is_empty() {
                 self.react(std::mem::take(&mut queue))?;
@@ -1067,7 +1095,7 @@ impl World {
     /// effects for each entity it applies to in one transaction, with a `stabilization.applied` event for each;
     /// then every condition is evaluated again. A rule that applies in more rounds than its `max_iterations`
     /// is `WORK_LIMIT_REACHED`, and the caller aborts the unit (ED-A027: no partial mandatory result).
-    fn stabilize(&mut self, at: crate::general::Boundary) -> Result<Vec<String>> {
+    fn stabilize(&mut self, at: crate::general::Boundary) -> Result<Vec<u64>> {
         let rules: Vec<crate::general::StabilizationRule> = self.content.stabilization.iter().filter(|r| r.boundary.applies_at(at)).cloned().collect();
         if rules.is_empty() {
             return Ok(Vec::new());
@@ -1117,7 +1145,7 @@ impl World {
             }
             // A failed mandatory effect fails the unit.
             let evs = self.transact(&ops, &[], None, None, domain::REASON_RULE)?;
-            committed.extend(evs.into_iter().map(|e| e.event_id.clone()));
+            committed.extend(evs.into_iter().map(|e| e.sequence));
         }
     }
 
@@ -2151,8 +2179,9 @@ impl World {
         if let Some(interval) = self.cfg.invariant_check_interval.filter(|i| *i > 0) {
             consider(now.saturating_add(interval - now.rem_euclid(interval)));
         }
-        for r in &self.content.rules {
-            if let crate::rules::RuleTrigger::Scheduled { every } = &r.trigger_kind {
+        let scheduled = self.triggers.scheduled.clone();
+        for &ri in scheduled.iter() {
+            if let crate::rules::RuleTrigger::Scheduled { every } = &self.content.rules[ri].trigger_kind {
                 consider(now + (every - now % every));
             }
         }
@@ -2167,7 +2196,7 @@ impl World {
         next
     }
 
-    fn run_phase_work(&mut self, tick: Tick, phase: Phase, queue: &mut VecDeque<(String, u32)>) -> Result<usize> {
+    fn run_phase_work(&mut self, tick: Tick, phase: Phase, queue: &mut VecDeque<(u64, u32)>) -> Result<usize> {
         let ph = phase as u8;
         let keys: Vec<(Tick, u8, i64, u64)> = self
             .state
@@ -2180,7 +2209,7 @@ impl World {
         for k in keys {
             let intent = self.state.phase_work.remove(&k).unwrap();
             for e in self.execute(&intent)? {
-                queue.push_back((e.event_id.clone(), 0));
+                queue.push_back((e.sequence, 0));
             }
             count += 1;
         }
@@ -2193,7 +2222,11 @@ impl World {
         self.state.tick += 1;
         self.tick_events = 0;
         let tick = self.state.tick;
-        let mut queue: VecDeque<(String, u32)> = std::mem::take(&mut self.state.deferred).into_iter().map(|id| (id, 0)).collect();
+        // Deferred reactions keep their event ids as text (they are state); the queue itself carries numbers.
+        let mut queue: VecDeque<(u64, u32)> = std::mem::take(&mut self.state.deferred)
+            .into_iter()
+            .map(|id| (id.strip_prefix("event:").and_then(|n| n.parse().ok()).unwrap_or(0), 0))
+            .collect();
 
         // Phase 2: due host commands + phase-2 scheduled work.
         self.current_phase = Phase::Commands as u8;
@@ -2202,7 +2235,7 @@ impl World {
         for key in due {
             let intent = self.state.scheduled.remove(&key).unwrap();
             for e in self.execute(&intent)? {
-                queue.push_back((e.event_id.clone(), 0));
+                queue.push_back((e.sequence, 0));
             }
             executed += 1;
         }
@@ -2221,7 +2254,7 @@ impl World {
         if !exp.is_empty() {
             self.state.revision += 1;
             for e in self.commit(exp, &[], None, None)? {
-                queue.push_back((e.event_id.clone(), 0));
+                queue.push_back((e.sequence, 0));
             }
         }
         executed += self.run_phase_work(tick, Phase::Scheduled, &mut queue)?;
@@ -2232,11 +2265,11 @@ impl World {
         if !dec.is_empty() {
             self.state.revision += 1;
             for e in self.commit(dec, &[], None, None)? {
-                queue.push_back((e.event_id.clone(), 0));
+                queue.push_back((e.sequence, 0));
             }
         }
         for e in self.run_scheduled_rules(tick)? {
-            queue.push_back((e.event_id.clone(), 0));
+            queue.push_back((e.sequence, 0));
         }
         executed += self.run_phase_work(tick, Phase::Periodic, &mut queue)?;
 
@@ -2246,7 +2279,7 @@ impl World {
         if !deliv.is_empty() {
             self.state.revision += 1;
             for e in self.commit(deliv, &[], None, None)? {
-                queue.push_back((e.event_id.clone(), 0));
+                queue.push_back((e.sequence, 0));
             }
         }
         executed += self.run_phase_work(tick, Phase::Information, &mut queue)?;
@@ -2257,7 +2290,7 @@ impl World {
         if !goal_evs.is_empty() {
             self.state.revision += 1;
             for e in self.commit(goal_evs, &[], None, None)? {
-                queue.push_back((e.event_id.clone(), 0));
+                queue.push_back((e.sequence, 0));
             }
         }
         // Spec 10.3: each vacant office's appointment procedure, caused by the event that made it vacant.
@@ -2267,7 +2300,7 @@ impl World {
             self.state.revision += 1;
             for work in appts {
                 for e in self.commit(work.pend, &work.causes, None, None)? {
-                    queue.push_back((e.event_id.clone(), 0));
+                    queue.push_back((e.sequence, 0));
                 }
             }
         }
@@ -2294,7 +2327,7 @@ impl World {
             auto_intents.extend(outputs);
         }
         for e in self.run_modules(&[], None, &mut |m, ctx| m.handle_phase(ctx, "decision"))? {
-            queue.push_back((e.event_id.clone(), 0));
+            queue.push_back((e.sequence, 0));
         }
         executed += self.run_phase_work(tick, Phase::Decision, &mut queue)?;
 
@@ -2364,7 +2397,7 @@ impl World {
             match outcome {
                 Ok(events) => {
                     for e in events {
-                        queue.push_back((e.event_id.clone(), 0));
+                        queue.push_back((e.sequence, 0));
                     }
                     if self.cfg.diagnostics_enabled {
                         self.traces.push(DecisionTrace {
@@ -2952,7 +2985,9 @@ impl World {
             visibility: "public".into(),
             schema_version: 1,
         };
-        for ri in 0..self.content.rules.len() {
+        // Only the rules a scheduled trigger fires, read off the trigger index in content order.
+        let scheduled = self.triggers.scheduled.clone();
+        for &ri in scheduled.iter() {
             let rule = self.content.rules[ri].clone();
             if let crate::rules::RuleTrigger::Scheduled { every } = rule.trigger_kind {
                 if tick > 0 && tick % every == 0 && !self.rule_on_cooldown(&rule.id, rule.cooldown) {
@@ -3006,7 +3041,9 @@ impl World {
             schema_version: 1,
         };
         let mut out = Vec::new();
-        for ri in 0..self.content.rules.len() {
+        // Only the rules this host trigger fires, read off the trigger index in content order.
+        let triggered: std::sync::Arc<[usize]> = self.state.label(trigger_name).and_then(|l| self.triggers.host.get(&l).cloned()).unwrap_or_default();
+        for &ri in triggered.iter() {
             let rule = self.content.rules[ri].clone();
             if matches!(&rule.trigger_kind, crate::rules::RuleTrigger::Host(n) if n == trigger_name)
                 && !self.rule_on_cooldown(&rule.id, rule.cooldown)
@@ -3686,18 +3723,19 @@ impl World {
         intents
     }
 
-    fn react(&mut self, mut queue: VecDeque<(String, u32)>) -> Result<usize> {
-        let mut counts: BTreeMap<String, i64> = BTreeMap::new();
-        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut deferred: Vec<String> = Vec::new();
-        while let Some((eid, depth)) = queue.pop_front() {
+    fn react(&mut self, mut queue: VecDeque<(u64, u32)>) -> Result<usize> {
+        // A rule is counted by its place in the content and an event by its number: no text is built or parsed on
+        // this path. An event's id is text only where one is kept: the journal, a receipt, a deferred reaction.
+        let mut counts: BTreeMap<usize, i64> = BTreeMap::new();
+        let mut seen: BTreeSet<(usize, u64)> = BTreeSet::new();
+        let mut deferred: Vec<u64> = Vec::new();
+        while let Some((seq, depth)) = queue.pop_front() {
             if self.tick_events >= self.cfg.max_events_per_tick {
-                deferred.push(eid);
+                deferred.push(seq);
                 deferred.extend(queue.drain(..).map(|(id, _)| id));
                 break;
             }
-            let seq: usize = eid.strip_prefix("event:").and_then(|n| n.parse().ok()).ok_or_else(|| internal("bad event id"))?;
-            let ev = self.event_at(seq as u64).ok_or_else(|| internal("missing event"))?;
+            let ev = self.event_at(seq).ok_or_else(|| internal("missing event"))?;
             // Only the rules this event type triggers, in content order: the index built from the content, or the
             // reference evaluator's scan of every rule (`WorldConfig::reference_rule_evaluator`; E15).
             let triggered: std::sync::Arc<[usize]> = if self.cfg.reference_rule_evaluator {
@@ -3711,29 +3749,27 @@ impl World {
             }
             let ev = ev.clone();
             for &ri in triggered.iter() {
-                let rule = &self.content.rules[ri];
-                if seen.contains(&(rule.id.clone(), ev.event_id.clone())) {
+                // The definition is shared (crate::rules): holding it here costs nothing while the state is written.
+                let rule = self.content.rules[ri].clone();
+                if seen.contains(&(ri, seq)) {
                     continue;
                 }
-                if rule.max_per_tick.map_or(false, |m| counts.get(&rule.id).copied().unwrap_or(0) >= m) {
-                    let rid = rule.id.clone();
-                    self.trace_rule(&rid, &ev, "skipped_limit", "max_applications_per_tick reached", &[]);
+                if rule.max_per_tick.map_or(false, |m| counts.get(&ri).copied().unwrap_or(0) >= m) {
+                    self.trace_rule(&rule.id, &ev, "skipped_limit", "max_applications_per_tick reached", &[]);
                     continue;
                 }
                 if self.rule_on_cooldown(&rule.id, rule.cooldown) {
-                    let rid = rule.id.clone();
-                    self.trace_rule(&rid, &ev, "skipped_cooldown", "rule is on cooldown", &[]);
+                    self.trace_rule(&rule.id, &ev, "skipped_cooldown", "rule is on cooldown", &[]);
                     continue;
                 }
-                let rule = rule.clone();
-                seen.insert((rule.id.clone(), ev.event_id.clone()));
-                *counts.entry(rule.id.clone()).or_insert(0) += 1;
+                seen.insert((ri, seq));
+                *counts.entry(ri).or_insert(0) += 1;
                 let events = self.fire_rule(&rule, &ev, &[ev.event_id.clone()])?;
                 for e in events {
                     if depth + 1 > self.cfg.max_reaction_depth {
-                        deferred.push(e.event_id.clone());
+                        deferred.push(e.sequence);
                     } else {
-                        queue.push_back((e.event_id.clone(), depth + 1));
+                        queue.push_back((e.sequence, depth + 1));
                     }
                 }
             }
@@ -3742,9 +3778,9 @@ impl World {
                 let new = self.run_modules(&[ev.event_id.clone()], ev.correlation_id.clone(), &mut |m, ctx| m.handle_event(ctx, &evc))?;
                 for e in new {
                     if depth + 1 > self.cfg.max_reaction_depth {
-                        deferred.push(e.event_id.clone());
+                        deferred.push(e.sequence);
                     } else {
-                        queue.push_back((e.event_id.clone(), depth + 1));
+                        queue.push_back((e.sequence, depth + 1));
                     }
                 }
             }
@@ -3758,7 +3794,7 @@ impl World {
                 None,
                 None,
             )?;
-            self.state.deferred.extend(deferred);
+            self.state.deferred.extend(deferred.iter().map(|seq| format!("event:{seq}")));
         }
         Ok(n)
     }
@@ -4396,6 +4432,7 @@ impl World {
         let mut decision_leases = nexus::LeaseManager::new();
         decision_leases.restore(leases.clone());
         let rules_by_event = index_rules(&content, &st.labels);
+        let triggers = index_triggers(&content, &st.labels);
         let flags = content_flags(&content);
         // The checkpoint a world is restored from is a recorded frontier of it: a later historical query replays
         // from it with the log after it. What lies before it is not retained here (`query_at_frontier`).
@@ -4405,6 +4442,7 @@ impl World {
         let world = World {
             cfg,
             content,
+            triggers,
             flags,
             state: st,
             journal,
@@ -4779,6 +4817,7 @@ impl World {
             current_phase: 0,
             decision_leases: { let mut m = nexus::LeaseManager::new(); m.restore(point.leases.clone()); m },
             rules_by_event: self.rules_by_event.clone(),
+            triggers: self.triggers.clone(),
             flags: self.flags.clone(),
             history_checkpoints: BTreeMap::from([((tick, after_inputs as u8), point.clone())]),
             history_cache: std::cell::RefCell::new(None),
@@ -5241,6 +5280,7 @@ impl Provider for World {
         self.history_cache.get_mut().take();
         self.content.compile(wire.labels());
         self.rules_by_event = index_rules(&self.content, wire.labels());
+        self.triggers = index_triggers(&self.content, wire.labels());
     }
 
     fn describe(&self) -> ServiceDescriptor {

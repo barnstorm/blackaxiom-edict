@@ -806,7 +806,9 @@ fn parse_condition(v: &Value) -> Result<ConditionDef> {
 pub struct Content {
     pub resources: BTreeSet<String>,
     pub resource_defs: BTreeMap<String, ResourceDef>,
-    pub rules: Vec<Rule>,
+    /// The rule definitions, in (priority, id) order. Each is shared: a world that fires a rule holds the
+    /// definition while it writes the state, without copying it.
+    pub rules: Vec<std::sync::Arc<Rule>>,
     /// The action definitions, in id order. Each is shared: a world that resolves an intent holds the definition
     /// while it writes the state, without copying it.
     pub actions: Vec<std::sync::Arc<ActionDef>>,
@@ -976,7 +978,7 @@ impl Content {
         if self.rules.iter().any(|x| x.id == r.id) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate rule {}", r.id)));
         }
-        self.rules.push(r);
+        self.rules.push(std::sync::Arc::new(r));
         self.rules.sort_by(|a, b| (a.priority, &a.id).cmp(&(b.priority, &b.id)));
         Ok(())
     }
