@@ -1644,31 +1644,36 @@ impl World {
         }
         let tick = self.state.tick;
         let mut changed = false;
-        for p in self.content.projections.clone() {
-            let v = p.expr.eval(&mut self.state, None).unwrap_or(Value::Unknown);
-            match self.state.rec("projections", &p.id) {
+        // The definitions are borrowed, not copied per tick: the list and the state are disjoint fields of the
+        // same world.
+        let content = &self.content;
+        let state = &mut self.state;
+        for p in &content.projections {
+            let v = p.expr.eval(state, None).unwrap_or(Value::Unknown);
+            match state.rec("projections", &p.id) {
                 Some(old) if old.get("value") == Some(&v) => {}
                 Some(_) => {
-                    self.state.update("projections", &p.id, vec![("value", v), ("tick", tick.into())]);
+                    state.update("projections", &p.id, vec![("value", v), ("tick", tick.into())]);
                     changed = true;
                 }
                 None => {
-                    self.state.put_new("projections", &p.id, "projection", vec![("value", v), ("tick", tick.into())]);
+                    state.put_new("projections", &p.id, "projection", vec![("value", v), ("tick", tick.into())]);
                     changed = true;
                 }
             }
         }
         let mut pending = Vec::new();
-        for c in self.content.conditions.clone() {
-            let met = c.when.eval(&mut self.state, None).map_or(false, |v| v == Value::Bool(true));
-            let was = self.state.rec("conditions", &c.id).and_then(|r| r.get("met")) == Some(&Value::Bool(true));
+        let state = &mut self.state;
+        for c in &content.conditions {
+            let met = c.when.eval(state, None).map_or(false, |v| v == Value::Bool(true));
+            let was = state.rec("conditions", &c.id).and_then(|r| r.get("met")) == Some(&Value::Bool(true));
             if met == was {
                 continue;
             }
-            if self.state.rec("conditions", &c.id).is_some() {
-                self.state.update("conditions", &c.id, vec![("met", met.into()), ("since", tick.into())]);
+            if state.rec("conditions", &c.id).is_some() {
+                state.update("conditions", &c.id, vec![("met", met.into()), ("since", tick.into())]);
             } else {
-                self.state.put_new("conditions", &c.id, "condition", vec![("met", met.into()), ("since", tick.into()), ("terminal", c.terminal.into())]);
+                state.put_new("conditions", &c.id, "condition", vec![("met", met.into()), ("since", tick.into()), ("terminal", c.terminal.into())]);
             }
             changed = true;
             pending.push(ops::Pending {
