@@ -24,7 +24,7 @@
 
 use crate::ext::{ActiveRule, ActiveRuleKind, CombineOp, PrecedenceGroup};
 use crate::ops::Pending;
-use crate::rules::{parse_effects, Content, Effect, Expr};
+use crate::rules::{parse_effects, Code, Content, Effect};
 use crate::state::{bad, unknown, State};
 use nexus::message::req_str;
 use nexus::{ErrorCode, Event, NexusError, Observer, QualifiedId, Result, Value};
@@ -298,7 +298,7 @@ pub struct OperationClass {
     pub cost: Vec<(String, i64)>,
     pub cost_policy: CostPolicy,
     pub on_cancel: Disposition,
-    pub resume_condition: Option<Expr>,
+    pub resume_condition: Option<Code>,
 }
 
 #[derive(Clone, Debug)]
@@ -378,7 +378,7 @@ impl ProcedureDefinition {
                 if cost_policy == CostPolicy::Reserve && ov.get("on_cancel").is_some() {
                     return Err(at(bad(&format!("{action} reserves its cost, which is released when it is cancelled or expires (spec 12.2): on_cancel applies to a paid cost"))));
                 }
-                let resume_condition = ov.get("resume_condition").map(Expr::parse).transpose().map_err(at)?;
+                let resume_condition = ov.get("resume_condition").map(Code::parse).transpose().map_err(at)?;
                 operations.push(OperationClass { action, cost, cost_policy, on_cancel, resume_condition });
             }
             steps.push(ProcedureStep { id: sid, operations });
@@ -435,7 +435,7 @@ pub struct StabilizationRule {
     pub boundary: Boundary,
     pub group: i64,
     pub entity_type: String,
-    pub condition: Expr,
+    pub condition: Code,
     pub effects: Vec<Effect>,
     pub max_iterations: i64,
     pub raw: Value,
@@ -466,7 +466,7 @@ impl StabilizationRule {
             boundary,
             group: opt_int(v, "group").map_err(at)?.unwrap_or(0),
             entity_type: req_str(v, "entity_type").map_err(at)?,
-            condition: Expr::parse(v.get("condition").ok_or_else(|| at(bad("condition is required")))?).map_err(at)?,
+            condition: Code::parse(v.get("condition").ok_or_else(|| at(bad("condition is required")))?).map_err(at)?,
             effects,
             max_iterations,
             raw: v.clone(),
@@ -482,7 +482,7 @@ impl StabilizationRule {
 pub struct InvariantDef {
     pub id: String,
     pub entity_type: Option<String>,
-    pub condition: Expr,
+    pub condition: Code,
     pub raw: Value,
 }
 
@@ -494,7 +494,7 @@ impl InvariantDef {
         let at = |e: NexusError| NexusError::new(e.code, format!("invariant {id}: {}", e.message));
         Ok(InvariantDef {
             entity_type: opt_str(v, "entity_type").map_err(at)?,
-            condition: Expr::parse(v.get("condition").ok_or_else(|| at(bad("condition is required")))?).map_err(at)?,
+            condition: Code::parse(v.get("condition").ok_or_else(|| at(bad("condition is required")))?).map_err(at)?,
             raw: v.clone(),
             id,
         })

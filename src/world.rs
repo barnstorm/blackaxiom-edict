@@ -1,7 +1,9 @@
 //! The world: command intake, tick pipeline, reactions, queries, persistence.
 
 use crate::diagnostics::{DecisionTrace, RuleTrace};
+use crate::compiled::Ctx;
 use crate::domain;
+use nexus::{Cell, Label};
 use crate::module::{Batch, Module, ModuleContext, ModuleRegistry};
 use crate::ops::{self, Op, COMMAND_TYPES, EMIT};
 use crate::rules::Content;
@@ -701,8 +703,16 @@ impl World {
     }
 
     pub fn create(cfg: WorldConfig, content: Content) -> Result<World> {
+        Self::create_in(cfg, content, nexus::Labels::default())
+    }
+
+    /// A new world whose names are numbered in `labels`: the label space a composition shares between its engines
+    /// (NEXUS), so that a label in a message means the same row here as where it was written. The content is
+    /// compiled for that space here, once (`Content::compile`).
+    pub fn create_in(cfg: WorldConfig, mut content: Content, labels: nexus::Labels) -> Result<World> {
         nexus::QualifiedId::parse(&format!("edict:{}", cfg.world_id))?;
-        let state = State::new(&cfg.world_id, cfg.seed);
+        let state = State::new_in(&cfg.world_id, cfg.seed, labels);
+        content.compile(&state.labels);
         let rules_by_event = index_rules(&content);
         Ok(World {
             cfg,
@@ -974,7 +984,7 @@ impl World {
         .collect();
         let outcome = crate::general::revalidate(&mut self.state, &self.content, id).and_then(|_| match self.content.actions.iter().find(|a| a.id == action).cloned() {
             Some(mut act) => {
-                act.required_capabilities.clear();
+                std::sync::Arc::make_mut(&mut act).required_capabilities.clear();
                 let ai = AutonomousIntent { intent_id: id.to_string(), actor_id: actor.clone(), action_id: action.clone(), parameters: params.clone(), priority: 0, due_tick: self.state.tick };
                 self.with_streams_restored_on_failure(|w| w.content_action_ops(&act, &ai).and_then(|ops| w.transact(&ops, &cause, Some(id.to_string()), Some(actor.clone()), domain::REASON_COMMAND)))
             }
@@ -1972,7 +1982,7 @@ impl World {
             .content
             .stabilization
             .iter()
-            .any(|r| r.boundary.applies_at(crate::general::Boundary::Tick) && (r.condition.depends_on_tick() || r.effects.iter().any(|f| f.args.values().any(crate::rules::Expr::depends_on_tick))))
+            .any(|r| r.boundary.applies_at(crate::general::Boundary::Tick) && (r.condition.depends_on_tick() || r.effects.iter().any(|f| f.args.values().any(|x| x.depends_on_tick()))))
         {
             return true;
         }
@@ -2454,7 +2464,7 @@ impl World {
                     due_tick: self.state.tick,
                 };
                 let mut act = act;
-                act.required_capabilities.clear();
+                std::sync::Arc::make_mut(&mut act).required_capabilities.clear();
                 // A host command that names a content action starts it by its execution mode too (spec 14.2).
                 auth_check.and_then(|_| self.start_content_action(&act, &ai, &causes, &intent.operation_id.clone(), domain::REASON_COMMAND))
             }
@@ -3501,32 +3511,47 @@ impl World {
         if self.content.actions.is_empty() {
             return Vec::new();
         }
-        let mut actors_with_goals: BTreeSet<String> = BTreeSet::new();
-        for (_, g) in self.state.recs("goals") {
-            if g.get("status").and_then(Value::as_str) == Some("active") {
-                if let Some(ind) = g.get("individual").and_then(Value::as_str) {
-                    if self.state.rec("individuals", ind).and_then(|r| r.get("status")).and_then(Value::as_str) == Some("active") {
-                        actors_with_goals.insert(ind.to_string());
-                    }
-                }
-            }
+        use crate::table::{goals, individuals};
+        // Who decides: the individuals with an active goal who are active themselves, in the order of their ids.
+        // The active goals are read off the goals' status index, and the individuals are found by label.
+        let Some(active) = self.state.label("active") else { return Vec::new() };
+        let mut actors: Vec<Label> = {
+            let people = self.state.table(individuals::T);
+            self.state
+                .table(goals::T)
+                .saying(goals::STATUS, active)
+                .into_iter()
+                .filter_map(|g| g.label(goals::INDIVIDUAL))
+                .filter(|who| people.get(*who).is_some_and(|r| r.is(individuals::STATUS, active)))
+                .collect()
+        };
+        {
+            let space = self.state.labels.read();
+            actors.sort_by_key(|l| space.rank(*l));
         }
+        actors.dedup();
+        // The decision context is two slots, the actor and the tick. When no action reads anything else of it, no
+        // event is built to carry them.
+        let (actor_slot, tick_slot) = (self.state.intern("actor_id"), self.state.intern("tick"));
+        let slots_only = self.content.actions.iter().all(|a| a.reads_decision_slots_only);
+        // A lease is held under the actor's id as text (NEXUS): the id is made text only while some lease exists,
+        // an event is built, or an intent is written.
+        let leased = self.decision_leases.iter().next().is_some();
         let mut intents = Vec::new();
-        for actor in actors_with_goals {
+        for who in actors {
+            let actor: String = if leased || !slots_only { self.state.name(who).to_string() } else { String::new() };
             // ED-A020 (addendum 01): when another decision authority holds the actor's whole scope, the reference
             // module stands down for that actor; for a scoped lease it stands down only for the operations in that
             // scope (checked per candidate below).
-            if self.reference_stands_down_for_actor(&actor) {
+            if leased && self.reference_stands_down_for_actor(&actor) {
                 continue;
             }
-            let caps: Vec<String> = self
-                .state
-                .rec("individuals", &actor)
-                .and_then(|r| r.get("capabilities"))
-                .and_then(Value::as_list)
-                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
-            let ctx_ev = Event {
+            let caps: Option<std::sync::Arc<Value>> = match self.state.table(individuals::T).cell(who, individuals::CAPABILITIES) {
+                Cell::Data(v) => Some(v.clone()),
+                _ => None,
+            };
+            let has_cap = |wanted: &str| caps.as_deref().and_then(Value::as_list).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(wanted)));
+            let ctx_ev = (!slots_only).then(|| Event {
                 event_id: format!("decision:{tick}:{actor}"),
                 source: self.instance_id(),
                 sequence: 0,
@@ -3539,20 +3564,22 @@ impl World {
                 correlation_id: None,
                 visibility: "public".into(),
                 schema_version: 1,
-            };
+            });
+            let slots = [(actor_slot, Cell::Label(who)), (tick_slot, Cell::Int(tick))];
+            let ctx = Ctx { event: ctx_ev.as_ref(), slots: &slots };
             let mut best: Option<(i64, String, Value)> = None;
-            let actions = self.content.actions.clone();
-            for act in actions.iter().take(self.cfg.max_candidates_per_decision) {
-                if self.reference_stands_down_for(&actor, &act.id) {
+            for at in 0..self.content.actions.len().min(self.cfg.max_candidates_per_decision) {
+                let act = &self.content.actions[at];
+                if leased && self.reference_stands_down_for(&actor, &act.id) {
                     continue;
                 }
-                if !act.required_capabilities.iter().all(|rc| caps.contains(rc)) {
+                if !act.required_capabilities.iter().all(|rc| has_cap(rc)) {
                     continue;
                 }
                 // An action with target selection reads its precondition per binding, below.
                 if act.targets.is_none() {
                     if let Some(pre) = &act.precondition {
-                        if !matches!(pre.eval(&mut self.state, Some(&ctx_ev)), Ok(Value::Bool(true))) {
+                        if !pre.holds(&mut self.state, &ctx) {
                             continue;
                         }
                     }
@@ -3564,7 +3591,7 @@ impl World {
                 let mut params = BTreeMap::new();
                 let mut ok = true;
                 for (k, e) in &act.parameters {
-                    match e.eval(&mut self.state, Some(&ctx_ev)) {
+                    match e.run(&mut self.state, &ctx).map(|c| c.value_or_unknown(&self.state.labels.read())) {
                         Ok(v) => {
                             params.insert(k.into(), v);
                         }
@@ -3596,7 +3623,7 @@ impl World {
                         bindings.retain(|b| {
                             let mut read = b.as_map().cloned().unwrap_or_default();
                             read.insert("actor_id".into(), actor.as_str().into());
-                            let ctx = Event { payload: Value::Map(read.into()), ..ctx_ev.clone() };
+                            let ctx = Event { payload: Value::Map(read.into()), ..ctx_ev.clone().expect("an action with targets has the event") };
                             matches!(act.precondition.as_ref().unwrap().eval(&mut self.state, Some(&ctx)), Ok(Value::Bool(true)))
                         });
                     }
@@ -3615,6 +3642,7 @@ impl World {
             // action's eligibility and precondition again against the state at resolution (spec 15.3) and commits
             // its command with its own effects (spec 14.2, 15.2 steps 5-8), as it does for any intent that names it.
             if let Some((sc, act_id, params)) = best {
+                let actor = if actor.is_empty() { self.state.name(who).to_string() } else { actor };
                 intents.push(AutonomousIntent {
                     // A target binding is part of the identity of an intent (spec 14.4); an action without targets keeps its id.
                     intent_id: if self.content.actions.iter().any(|a| a.id == act_id && a.targets.is_some()) { format!("auto:{tick}:{actor}:{act_id}:{}", nexus::json::hash(&params).chars().take(8).collect::<String>()) } else { format!("auto:{tick}:{actor}:{act_id}") },
@@ -4265,6 +4293,11 @@ impl World {
     }
 
     pub fn restore(cfg: WorldConfig, content: Content, checkpoint: &Value) -> Result<World> {
+        Self::restore_in(cfg, content, checkpoint, nexus::Labels::default())
+    }
+
+    /// As [`Self::restore`], the world's names numbered in `labels` (see [`Self::create_in`]).
+    pub fn restore_in(cfg: WorldConfig, mut content: Content, checkpoint: &Value, labels: nexus::Labels) -> Result<World> {
         let incompatible = |m: &str| NexusError::new(ErrorCode::IncompatibleVersion, m);
         let mut body = checkpoint.as_map().ok_or_else(|| bad("checkpoint must be an object"))?.clone();
         let stored = match body.remove("checksum") {
@@ -4293,7 +4326,8 @@ impl World {
         for from in version..state::FORMAT_VERSION {
             migrate_state(from, &mut state_value)?;
         }
-        let mut st = State::from_value_with_defs(&state_value, &content.resource_defs)?;
+        let mut st = State::from_value_in(&state_value, &content.resource_defs, labels)?;
+        content.compile(&st.labels);
         let journal = req(checkpoint, "journal")?
             .as_list()
             .ok_or_else(|| bad("journal must be a list"))?
@@ -5246,7 +5280,7 @@ impl Provider for World {
             let mut scratch = self.state.clone();
             let ops = if let Some(act) = self.content.actions.iter().find(|a| a.id == intent.action_type) {
                 let mut act = act.clone();
-                act.required_capabilities.clear();
+                std::sync::Arc::make_mut(&mut act).required_capabilities.clear();
                 let ai = AutonomousIntent {
                     intent_id: intent.operation_id.clone(),
                     actor_id: intent.actor_ref.clone().unwrap_or_else(|| intent.issuer_id.clone()),

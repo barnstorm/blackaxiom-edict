@@ -741,12 +741,17 @@ pub fn explicitly_denied(s: &State, individual: &str, action: &str) -> bool {
 
 /// Whether any subject permits, and whether any subject denies, `action` for `individual` in `scope`.
 fn resolve(s: &State, individual: &str, action: &str, scope: Option<&str>) -> (bool, bool) {
-    // The subjects are the individual, the institutions it is an active member of and the offices it holds.
+    // No grant, no answer to work out: nothing permits and nothing denies.
+    if s.table(crate::table::authority_grants::T).is_empty() {
+        return (false, false);
+    }
+    // The subjects are the individual, the institutions it is an active member of and the offices it holds: read
+    // off the memberships' and the offices' indexes, not found by reading every membership and every office.
     let mut subjects: Vec<String> = vec![individual.to_string()];
     let mut declares_allow = false;
     let mut declares_deny = false;
-    for (_, m) in s.recs("memberships") {
-        if field_str(m, "individual") == individual && m.get("active").and_then(Value::as_bool).unwrap_or(false) {
+    for (_, m) in s.recs_saying("memberships", "individual", individual) {
+        if m.get("active").and_then(Value::as_bool).unwrap_or(false) {
             let institution = field_str(m, "institution").to_string();
             match s.rec("institutions", &institution).and_then(|i| i.get("charter")).and_then(|c| c.get("authority_combination")).and_then(Value::as_str) {
                 Some(ALLOW_OVERRIDES) => declares_allow = true,
@@ -756,18 +761,15 @@ fn resolve(s: &State, individual: &str, action: &str, scope: Option<&str>) -> (b
             subjects.push(institution);
         }
     }
-    for (id, o) in s.recs("offices") {
-        if field_str(o, "holder") == individual {
-            subjects.push(id.to_string());
-        }
-    }
+    subjects.extend(s.recs_saying("offices", "holder", individual).into_iter().map(|(id, _)| id.to_string()));
     // The combination rule is the default, deny-overrides, unless a charter of the individual's institutions
     // declares allow-overrides and none declares the default.
     let allow_overrides = declares_allow && !declares_deny;
     let tick = s.tick;
     let mut any_allowed = false;
     let mut any_denied = false;
-    for (_, g) in s.recs("authority_grants") {
+    // The grants of each subject, off the grants' subject index.
+    for (_, g) in subjects.iter().flat_map(|subject| s.recs_saying("authority_grants", "subject", subject)) {
         if g.get("revoked").and_then(Value::as_bool).unwrap_or(false) {
             continue;
         }
@@ -2223,35 +2225,46 @@ pub fn decay(s: &mut State) -> Vec<Pending> {
 }
 
 /// Phase 6: evaluates active goals for deadline expiry and condition completion (spec 14.1).
+///
+/// The active goals are read off the goals' status index, in the order of their ids. A goal with neither a deadline
+/// nor a condition cannot end here and is not read further. A condition is content held in a record: it is compiled
+/// the first time it is met and its program kept with the state (`State::goal_program`), so a tick runs it and
+/// parses nothing.
 pub fn evaluate_goals(s: &mut State) -> Vec<Pending> {
+    use crate::table::goals as G;
+    use nexus::Cell;
     let tick = s.tick;
-    let active_goals: Vec<(String, Value)> = s
-        .recs("goals")
-        .filter(|(_, g)| field_str(g, "status") == "active")
-        .map(|(k, v)| (k.to_string(), v.clone()))
+    let Some(active) = s.label("active") else { return Vec::new() };
+    let live: Vec<(nexus::Label, Option<i64>, Cell)> = s
+        .table(G::T)
+        .saying(G::STATUS, active)
+        .into_iter()
+        .filter_map(|g| {
+            let (deadline, condition) = (g.int(G::DEADLINE), g.cell(G::CONDITION));
+            (deadline.is_some() || !matches!(condition, Cell::Absent | Cell::Null)).then(|| (g.id, deadline, condition.clone()))
+        })
         .collect();
     let mut out = Vec::new();
-    for (id, g) in active_goals {
+    for (goal, deadline, condition) in live {
+        let ended = if deadline.is_some_and(|dl| tick >= dl) {
+            Some(("expired", "goal.expired"))
+        } else {
+            let met = match &condition {
+                Cell::Absent | Cell::Null => false,
+                Cell::Bool(b) => *b,
+                Cell::Data(v) => s.goal_program(goal, v).is_some_and(|p| matches!(p.run(s, &crate::compiled::Ctx::default()), Ok(Cell::Bool(true)))),
+                _ => false,
+            };
+            met.then_some(("completed", "goal.completed"))
+        };
+        let Some((status, event)) = ended else { continue };
+        let id = s.name(goal).to_string();
+        let g = s.rec("goals", &id).cloned().unwrap_or(Value::Null);
         let ind = field_str(&g, "individual").to_string();
         // The event says whose goal and which, so a projection is written from it (NEXUS 7; ANIMUS A11).
         let payload = Value::map([("id", id.as_str().into()), ("individual", ind.as_str().into()), ("name", field_str(&g, "name").into())]);
-        if let Some(dl) = g.get("deadline_tick").and_then(Value::as_int) {
-            if tick >= dl {
-                s.update("goals", &id, vec![("status", "expired".into())]);
-                out.push(ev("goal.expired", vec![id.clone(), ind], payload.clone()));
-                continue;
-            }
-        }
-        if let Some(cond) = g.get("condition") {
-            if !matches!(cond, Value::Null) {
-                if let Ok(expr) = crate::rules::Expr::parse(cond) {
-                    if let Ok(Value::Bool(true)) = expr.eval(s, None) {
-                        s.update("goals", &id, vec![("status", "completed".into())]);
-                        out.push(ev("goal.completed", vec![id.clone(), ind], payload));
-                    }
-                }
-            }
-        }
+        s.update("goals", &id, vec![("status", status.into())]);
+        out.push(ev(event, vec![id, ind], payload));
     }
     out
 }

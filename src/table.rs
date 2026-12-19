@@ -516,6 +516,21 @@ impl Schema {
     pub fn col(&self, field: &str) -> Option<usize> {
         self.cols.iter().position(|c| c.name.as_str() == field)
     }
+
+    /// The column of the field whose name has `label`: found by comparing numbers.
+    pub fn col_of(&self, label: Label) -> Option<usize> {
+        self.cols.iter().position(|c| c.label == label)
+    }
+}
+
+/// The table number of one of the engine's own collections.
+pub fn number(collection: &str) -> Option<usize> {
+    DECLS.iter().position(|d| d.name == collection)
+}
+
+/// The column of a metadata field, the same in every table.
+pub fn meta_col(field: &str) -> Option<usize> {
+    META_COLS.iter().position(|(name, _)| *name == field)
 }
 
 /// The columns every table starts with: the standard metadata of a record (EDICT 6.4).
@@ -561,7 +576,7 @@ macro_rules! table_decls {
 
 table_decls! {
     individuals = "individuals" { STATUS = "status": Name, PLACE_ID = "place_id": Name, CAPABILITIES = "capabilities": Any } [PLACE_ID];
-    goals = "goals" { INDIVIDUAL = "individual": Name, STATUS = "status": Name, DEADLINE = "deadline_tick": Any, CONDITION = "condition": Any } [];
+    goals = "goals" { INDIVIDUAL = "individual": Name, STATUS = "status": Name, DEADLINE = "deadline_tick": Any, CONDITION = "condition": Any } [STATUS];
     offer_slots = "offer_slots" { OFFER = "offer": Name, INDIVIDUAL = "individual": Name } [OFFER, INDIVIDUAL];
     offers = "offers" { ACTION = "action": Name, PLACE = "place": Name } [ACTION];
     place_links = "place_links" { FROM = "from": Name, TO = "to": Name } [FROM];
@@ -579,9 +594,18 @@ table_decls! {
     external_tasks = "external_tasks" { STATUS = "status": Name, EXPIRES_TICK = "expires_tick": Any } [];
     commitments = "commitments" { STATUS = "status": Name, DUE_TICK = "due_tick": Any } [];
     pending_deliveries = "pending_deliveries" { STATUS = "status": Name, DELIVERY_TICK = "delivery_tick": Any } [];
-    offices = "offices" { INSTITUTION = "institution": Name, HOLDER = "holder": Name } [];
-    memberships = "memberships" { INSTITUTION = "institution": Name, INDIVIDUAL = "individual": Name } [];
+    offices = "offices" { INSTITUTION = "institution": Name, HOLDER = "holder": Name } [HOLDER];
+    memberships = "memberships" { INSTITUTION = "institution": Name, INDIVIDUAL = "individual": Name } [INDIVIDUAL];
     facts = "facts" { SUBJECT = "subject": Name, PREDICATE = "predicate": Name } [];
+    institutions = "institutions" { } [];
+    appointments = "appointments" { } [];
+    authority_grants = "authority_grants" { SUBJECT = "subject": Name } [SUBJECT];
+    fact_definitions = "fact_definitions" { } [];
+    channels = "channels" { } [];
+    collections = "collections" { } [];
+    incarnations = "incarnations" { } [];
+    windows = "windows" { } [];
+    pending_ops = "pending_ops" { } [];
 }
 
 // ------------------------------------------------------------------------------------------------ Row and Table

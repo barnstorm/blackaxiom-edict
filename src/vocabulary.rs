@@ -19,7 +19,7 @@ use crate::domain::{BELIEF_POLICY_PREFIX, INDIVIDUAL_TYPE};
 use crate::initial::{key_of, InitialRecords, INITIAL_COLLECTIONS};
 use crate::ops::EMIT;
 use crate::package::WorldPackage;
-use crate::rules::{Content, Effect, Expr, RuleTrigger, DEFAULT_UNIT};
+use crate::rules::{Code, Content, Effect, Expr, RuleTrigger, DEFAULT_UNIT};
 use crate::schema::{self, CommandSpec, EventSpec, NameShape};
 use nexus::ownership::family;
 use nexus::{ErrorCode, Intent, NexusError, Reference, Result, Symbol, SymbolKind, Value, Vocabulary};
@@ -256,10 +256,10 @@ impl<'a> Collector<'a> {
 
     /// Arguments of `command` given as expressions: a rule's or an action's effect, or an action's parameters.
     /// A name is collected where it is written out; a computed argument names nothing that can be read here.
-    fn arguments(&mut self, command: &str, args: &BTreeMap<String, Expr>, at: &str) {
+    fn arguments(&mut self, command: &str, args: &BTreeMap<String, Code>, at: &str) {
         for (param, e) in args {
             if let Some(symbol) = schema::param_symbol(command, param) {
-                match e {
+                match &**e {
                     Expr::Lit(v) => self.literal(symbol, v, at),
                     // `{"map": {name: expression}}` builds an object whose keys are written out.
                     Expr::MapOf(m) if symbol.1 == NameShape::Keys => m.keys().for_each(|name| self.name(symbol.0, name, at)),

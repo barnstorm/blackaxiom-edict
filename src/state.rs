@@ -559,6 +559,10 @@ pub struct State {
     /// that a rollback, which puts back an earlier state, puts it back too. The transaction manager compares each
     /// commitment's change of these totals with the ledger events it commits (`World::commit`).
     pub ledger_totals: BTreeMap<String, (i64, i64)>,
+    /// The programs of the conditions goals carry, by the goal's label, each with the condition it was compiled
+    /// from. Derived, not state: a condition is content a command put in a record, compiled when first met
+    /// (`Self::goal_program`). Never saved, hashed or compared.
+    goal_programs: table::Trie<(Arc<Value>, Option<Arc<crate::compiled::Program>>)>,
 }
 
 impl std::fmt::Debug for State {
@@ -614,6 +618,7 @@ impl State {
             tables: Arc::new(DECLS.iter().map(|d| Table::new(d.name, &labels)).collect()),
             dims: Default::default(),
             ledger_totals: BTreeMap::new(),
+            goal_programs: Default::default(),
             labels,
         }
     }
@@ -704,6 +709,20 @@ impl State {
         }
     }
 
+    /// The program of the condition `condition` of the goal `goal`: compiled the first time this condition is met,
+    /// and found by the goal's label after that. `None` when the condition is not an expression. The condition is
+    /// kept with its program, so the two are known to belong together by being the same allocation.
+    pub fn goal_program(&mut self, goal: Label, condition: &Arc<Value>) -> Option<Arc<crate::compiled::Program>> {
+        if let Some((of, program)) = self.goal_programs.get(goal.raw()) {
+            if Arc::ptr_eq(of, condition) {
+                return program.clone();
+            }
+        }
+        let program = crate::rules::Expr::parse(condition).ok().map(|e| Arc::new(crate::compiled::Program::compile(&e, &self.labels)));
+        self.goal_programs.insert(goal.raw(), (condition.clone(), program.clone()));
+        program
+    }
+
     // ------------------------------------------------------------------------------------ tables
 
     /// The table of place `t` (`crate::table::<collection>::T` for one of the engine's own).
@@ -718,7 +737,8 @@ impl State {
 
     /// The place of the collection `coll` among the tables.
     pub fn table_no(&self, coll: &str) -> Option<usize> {
-        self.tables.iter().position(|t| t.name() == coll)
+        // The engine's own collections have their numbers; another is found among the tables added after them.
+        table::number(coll).or_else(|| self.tables[DECLS.len()..].iter().position(|t| t.name() == coll).map(|at| DECLS.len() + at))
     }
 
     /// The table of the collection `coll`, when the state has one.
