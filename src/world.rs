@@ -4856,33 +4856,31 @@ impl World {
                 lineage,
             });
         }
-        if let Some((cached_tick, cached_world, cached_hash)) = self.history_cache.borrow().as_ref() {
-            if *cached_tick == target_tick {
-                let page = cached_world.query_in(query, observer, self.journal_to(cached_world))?;
-                let lineage = self.lineage((cached_world.state.next_event_seq - 1) as usize, query, &page, observer);
-                return Ok(HistoricalQueryResult {
-                    tick: cached_world.state.tick,
-                    revision: cached_world.state.revision,
-                    cursor: cached_world.state.next_event_seq - 1,
-                    state_hash: cached_hash.clone(),
-                    page,
-                    lineage,
-                });
-            }
+        self.with_past(target_tick, |past, hash| {
+            let page = past.query_in(query, observer, self.journal_to(past))?;
+            let lineage = self.lineage((past.state.next_event_seq - 1) as usize, query, &page, observer);
+            Ok(HistoricalQueryResult {
+                tick: past.state.tick,
+                revision: past.state.revision,
+                cursor: past.state.next_event_seq - 1,
+                state_hash: hash.to_string(),
+                page,
+                lineage,
+            })
+        })?
+    }
+
+    /// Reads the world as it stood at the frontier of `target_tick`, with its state hash: reconstructed once, and kept
+    /// for the questions that follow about the same frontier.
+    fn with_past<T>(&self, target_tick: Tick, read: impl FnOnce(&World, &str) -> T) -> Result<T> {
+        if self.history_cache.borrow().as_ref().map_or(true, |(tick, ..)| *tick != target_tick) {
+            let past = self.reconstruct(target_tick, false)?;
+            let hash = past.state.hash();
+            *self.history_cache.borrow_mut() = Some((target_tick, Box::new(past), hash));
         }
-        let reconstructed = self.reconstruct(target_tick, false)?;
-        let page = reconstructed.query_in(query, observer, self.journal_to(&reconstructed))?;
-        let lineage = self.lineage((reconstructed.state.next_event_seq - 1) as usize, query, &page, observer);
-        let res = HistoricalQueryResult {
-            tick: reconstructed.state.tick,
-            revision: reconstructed.state.revision,
-            cursor: reconstructed.state.next_event_seq - 1,
-            state_hash: reconstructed.state.hash(),
-            page,
-            lineage,
-        };
-        *self.history_cache.borrow_mut() = Some((target_tick, Box::new(reconstructed), res.state_hash.clone()));
-        Ok(res)
+        let kept = self.history_cache.borrow();
+        let (_, past, hash) = kept.as_ref().expect("reconstructed above");
+        Ok(read(past, hash))
     }
 
     /// This world's journal up to `frontier`'s cursor: the journal a reconstruction of one of its frontiers had then.
@@ -5448,12 +5446,15 @@ impl Provider for World {
     }
 
     fn entity_is(&self, entity_id: &str, entity_type: &str, at: Option<&Frontier>, _observer: &Observer) -> Option<bool> {
-        // EntitiesOfType is a public projection of the world as it stands.
-        if at.is_some_and(|f| f != &self.frontier()) {
-            return None;
+        // EntitiesOfType is a public projection.
+        let of = |state: &State| {
+            let t = state.label(entity_type);
+            t.is_some() && state.entity(entity_id).map(|e| e.etype) == t
+        };
+        match at.filter(|f| **f != self.frontier()) {
+            None => Some(of(&self.state)),
+            Some(f) => self.with_past(f.tick, |past, _| (rev_string(past.state.revision) == f.revision.0).then(|| of(&past.state))).ok().flatten(),
         }
-        let t = self.state.label(entity_type);
-        Some(t.is_some() && self.state.entity(entity_id).map(|e| e.etype) == t)
     }
 
     fn join_wire(&mut self, wire: &nexus::Wire) {
@@ -5529,15 +5530,18 @@ impl Provider for World {
     fn query_at(&self, frontier: Option<&Frontier>, query: &Value, observer: &Observer) -> Result<ProjectionPage> {
         if let Some(f) = frontier {
             if *f != self.frontier() {
-                let hist = self.query_at_frontier(f.tick, query, observer)?;
-                let reconstructed_rev = nexus::Revision(rev_string(hist.revision));
-                if reconstructed_rev != f.revision {
-                    return Err(NexusError::new(
-                        ErrorCode::StaleCursor,
-                        format!("frontier revision {} does not match reconstructed {} at tick {}", f.revision.0, reconstructed_rev.0, f.tick),
-                    ));
-                }
-                return Ok(hist.page);
+                // The page and nothing else: a caller of the contract is given no lineage and no state hash, so none is
+                // gathered (`World::query_at_frontier` answers with both).
+                return self.with_past(f.tick, |past, _| {
+                    let reconstructed_rev = nexus::Revision(rev_string(past.state.revision));
+                    if reconstructed_rev != f.revision {
+                        return Err(NexusError::new(
+                            ErrorCode::StaleCursor,
+                            format!("frontier revision {} does not match reconstructed {} at tick {}", f.revision.0, reconstructed_rev.0, f.tick),
+                        ));
+                    }
+                    past.query_in(query, observer, self.journal_to(past))
+                })?;
             }
         }
         self.query(query, observer)

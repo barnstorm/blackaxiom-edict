@@ -70,7 +70,7 @@ fn edict_answers_shared_queries_declares_family_scopes_and_runs_in_composition()
         }
     }
     let past = nexus::Frontier { tick: 0, ..w.frontier() };
-    assert_eq!(w.entity_is("ind:alice", "individual", Some(&past), &obs), None, "the world as it stands does not answer for another frontier");
+    assert_eq!(w.entity_is("ind:alice", "individual", Some(&past), &obs), None, "a frontier this world never had is not answered for");
 
     let avail = w.query_at(None, &SharedQuery::EntityAvailable { entity_id: "ind:alice".into() }.to_value(), &obs).unwrap();
     assert_eq!(avail.items[0].get("available").and_then(Value::as_bool), Some(true));
@@ -347,4 +347,34 @@ fn relation_hooks_name_every_value_a_reader_is_answered_differently_for() {
     // A restored world starts a history of its own.
     let restored = World::restore_in(WorldConfig::new("w1", 7), Content::default(), &w.export_checkpoint(), labels.clone()).unwrap();
     assert!(restored.relation_hooks(Some(at), None, &observer, &labels).unwrap().changed.is_none());
+}
+
+/// An earlier frontier is answered as it stood: the page the contract gives is the one the history gives, and one
+/// entity's type is what the list of that frontier says.
+#[test]
+fn an_earlier_frontier_is_answered_through_the_contract_as_it_stood() {
+    let obs = Observer::unrestricted("test");
+    let mut w = World::create(WorldConfig::new("w1", 7), Content::default()).unwrap();
+    for (n, id) in ["ind:alice", "ind:bob"].iter().enumerate() {
+        w.submit_command(&cmd(&format!("c{n}"), "core:create_individual", Value::map([("id", (*id).into()), ("display_name", (*id).into())]))).unwrap();
+    }
+    w.submit_command(&cmd("c3", "core:define_dimension", Value::map([("name", "trust".into()), ("min", 0.into()), ("max", 10.into()), ("initial", 2.into())]))).unwrap();
+    w.submit_command(&cmd("c4", "core:set_dimension", Value::map([("from", "ind:alice".into()), ("to", "ind:bob".into()), ("dimension", "trust".into()), ("value", 8.into())]))).unwrap();
+    w.step().unwrap();
+    let before = w.frontier();
+    w.submit_command(&cmd("late", "core:create_individual", Value::map([("id", "ind:late".into()), ("display_name", "Late".into())]))).unwrap();
+    w.submit_command(&cmd("later", "core:set_dimension", Value::map([("from", "ind:alice".into()), ("to", "ind:bob".into()), ("dimension", "trust".into()), ("value", 1.into())]))).unwrap();
+    w.step().unwrap();
+    for q in [
+        SharedQuery::EntitiesOfType { entity_type: "individual".into() },
+        SharedQuery::EntityAvailable { entity_id: "ind:late".into() },
+        SharedQuery::EntityAvailable { entity_id: "ind:alice".into() },
+        SharedQuery::Relationship { from: "ind:alice".into(), to: "ind:bob".into(), dimension: "trust".into() },
+    ] {
+        let through = w.query_at(Some(&before), &q.to_value(), &obs).unwrap();
+        assert_eq!(through.items, w.query_at_frontier(before.tick, &q.to_value(), &obs).unwrap().page.items, "{q:?}");
+    }
+    assert_eq!(w.entity_is("ind:late", "individual", None, &obs), Some(true));
+    assert_eq!(w.entity_is("ind:late", "individual", Some(&before), &obs), Some(false), "not yet, then");
+    assert_eq!(w.entity_is("ind:alice", "individual", Some(&before), &obs), Some(true));
 }
