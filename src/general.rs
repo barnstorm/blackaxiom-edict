@@ -683,10 +683,18 @@ fn renew(s: &mut State, item: &str, collection: &str, policy: &str) -> Pending {
 
 /// The exclusive collection instance that holds `item`, other than `except`.
 fn exclusive_home(s: &State, content: &Content, item: &str, except: &str) -> Option<String> {
-    s.recs(COLLECTIONS)
-        .filter(|(id, r)| *id != except && list_of(r, "items").iter().any(|x| x == item))
-        .find(|(_, r)| collection_def(content, text(r, "definition")).is_ok_and(|d| d.exclusive))
-        .map(|(id, _)| id.to_string())
+    // The instances are read by their cells -- the items list, the definition -- not as whole records: what a
+    // move command pays follows the instances, not the collection table's size.
+    let table = s.table_of(COLLECTIONS)?;
+    let (items, definition) = (table.schema().col("items")?, table.schema().col("definition")?);
+    table
+        .rows()
+        .filter(|r| r.text() != except && matches!(r.cell(items), nexus::Cell::Data(v) if v.as_list().is_some_and(|l| l.iter().any(|x| x.as_str() == Some(item)))))
+        .find(|r| match r.cell(definition) {
+            nexus::Cell::Data(v) => v.as_str().and_then(|d| collection_def(content, d).ok()).is_some_and(|d| d.exclusive),
+            _ => false,
+        })
+        .map(|r| r.text().to_string())
 }
 
 /// Checks that `item` may enter an instance of `def` holding `items`, and returns where it goes.

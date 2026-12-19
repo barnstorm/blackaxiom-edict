@@ -2264,11 +2264,19 @@ pub fn evaluate_goals(s: &mut State) -> Vec<Pending> {
             met.then_some(("completed", "goal.completed"))
         };
         let Some((status, event)) = ended else { continue };
+        // Whose goal and which, read off the row's cells, not a copy of its record.
+        let row = s.table(G::T).get(goal);
         let id = s.name(goal).to_string();
-        let g = s.rec("goals", &id).cloned().unwrap_or(Value::Null);
-        let ind = field_str(&g, "individual").to_string();
+        let ind = row.and_then(|g| g.label(G::INDIVIDUAL)).map(|l| s.name(l).to_string()).unwrap_or_default();
+        let name = |g: &crate::table::Row| {
+            s.table(G::T).schema().col("name").and_then(|c| match g.cell(c) {
+                Cell::Data(v) => v.as_str().map(str::to_string),
+                _ => None,
+            }).unwrap_or_default()
+        };
+        let held = row.map(|g| name(g)).unwrap_or_default();
         // The event says whose goal and which, so a projection is written from it (NEXUS 7; ANIMUS A11).
-        let payload = Value::map([("id", id.as_str().into()), ("individual", ind.as_str().into()), ("name", field_str(&g, "name").into())]);
+        let payload = Value::map([("id", id.as_str().into()), ("individual", ind.as_str().into()), ("name", held.as_str().into())]);
         s.update("goals", &id, vec![("status", status.into())]);
         out.push(ev(event, vec![id, ind], payload));
     }

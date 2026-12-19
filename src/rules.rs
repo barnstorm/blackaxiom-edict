@@ -223,6 +223,20 @@ impl Expr {
         }
     }
 
+    /// Whether the value draws from a random stream: what a failed effect group's counter restore is needed for
+    /// (Addendum 01 ED-A014).
+    pub fn draws(&self) -> bool {
+        match self {
+            Expr::Rand(..) => true,
+            Expr::Lit(_) | Expr::EventField(_) => false,
+            Expr::Attr(e, _) | Expr::Derived(e, _) | Expr::Balance(e, _) | Expr::Record { id: e, .. } => e.draws(),
+            Expr::MapOf(m) => m.values().any(Expr::draws),
+            Expr::Call(_, args) => args.iter().any(Expr::draws),
+            Expr::Dimension { from, to, .. } | Expr::Belief { holder: from, fact: to } => from.draws() || to.draws(),
+            Expr::Query { filter, .. } => filter.values().any(Expr::draws),
+        }
+    }
+
     /// Whether the value depends on the tick it is evaluated at or on a random draw: it reads the event's tick
     /// (`$tick` or the payload's `tick`) or draws from a stream.
     pub fn depends_on_tick(&self) -> bool {
@@ -301,6 +315,9 @@ pub struct Rule {
     pub effects: Vec<Effect>,
     pub max_per_tick: Option<i64>,
     pub cooldown: Option<nexus::Tick>,
+    /// Set when the content is compiled: the effect arguments draw from a random stream, so a failed group's
+    /// counters are put back.
+    pub draws: bool,
     pub raw: Value,
 }
 
@@ -366,7 +383,7 @@ impl Rule {
         };
         let condition = v.get("condition").map(Code::parse).transpose()?;
         let effects = parse_effects(v.get("effects").and_then(Value::as_list).ok_or_else(|| bad("effects must be a list"))?)?;
-        Ok(Rule { id, trigger, trigger_kind, priority, condition, effects, max_per_tick, cooldown, raw: v.clone() })
+        Ok(Rule { id, trigger, trigger_kind, priority, condition, effects, max_per_tick, cooldown, draws: false, raw: v.clone() })
     }
 }
 
@@ -478,6 +495,10 @@ pub struct ActionDef {
     /// Set when the content is compiled: the precondition and the parameters read nothing of the decision context
     /// but the actor and the tick, and the action selects no targets.
     pub reads_decision_slots_only: bool,
+    /// Set when the content is compiled: any expression the action evaluates -- its precondition, parameters,
+    /// effects, reservations, costs and outcomes -- draws from a random stream, so a failed attempt's counters
+    /// are put back.
+    pub draws: bool,
     pub goal_contribution: i64,
     pub expected_benefit: i64,
     pub preference: i64,
@@ -740,6 +761,7 @@ impl ActionDef {
             parameters,
             effects: parse_effects_field(v, "effects")?,
             reads_decision_slots_only: false,
+            draws: false,
             execution_mode,
             duration_ticks,
             reservations: parse_costs(v, "reservations")?,
@@ -1230,6 +1252,7 @@ impl Compile for Rule {
     fn compile(&mut self, labels: &Labels) {
         self.condition.compile(labels);
         self.effects.compile(labels);
+        self.draws = self.effects.iter().any(|f| f.args.values().any(|c| c.expr().draws()));
     }
 }
 
@@ -1239,6 +1262,15 @@ impl Compile for ActionDef {
         // context, and selects no targets, is decided without an event being built to carry them.
         let slots = ["actor_id", "tick"];
         self.reads_decision_slots_only = self.targets.is_none() && self.precondition.iter().chain(self.parameters.values()).all(|c| c.reads_only(&slots));
+        let effects_draw = |es: &[Effect]| es.iter().any(|f| f.args.values().any(|c| c.expr().draws()));
+        self.draws = self.precondition.iter().chain(self.parameters.values()).any(|c| c.expr().draws())
+            || effects_draw(&self.effects)
+            || effects_draw(&self.interruption_effects)
+            || effects_draw(&self.cancellation_effects)
+            || effects_draw(&self.failure_effects)
+            || self.outcomes.iter().any(|o| o.when.as_ref().is_some_and(|c| c.expr().draws()) || effects_draw(&o.effects))
+            || self.reservations.iter().any(|c| c.account.expr().draws() || c.quantity.expr().draws())
+            || self.costs.iter().any(|c| c.account.expr().draws() || c.quantity.expr().draws());
         self.precondition.compile(labels);
         self.parameters.compile(labels);
         self.effects.compile(labels);

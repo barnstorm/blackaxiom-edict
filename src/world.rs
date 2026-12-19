@@ -687,6 +687,10 @@ struct ContentFlags {
     projection_or_condition_reads_event: bool,
     /// A content invariant that reads the tick or draws: it can stop holding at a tick nothing else happens in.
     invariant_reads_tick: bool,
+    /// A content invariant that draws from a random stream: a transaction that fails must put the counters back
+    /// (Addendum 01 ED-A014), so the stream backup is needed even when the rule or action of its own draws
+    /// nothing.
+    invariant_draws: bool,
     /// A tick-boundary stabilization rule whose condition or effect argument reads the tick or draws.
     stabilization_reads_tick: bool,
 }
@@ -697,6 +701,7 @@ fn content_flags(content: &Content) -> ContentFlags {
         projection_or_condition_reads_event: content.projections.iter().any(|p| p.expr.depends_on_event())
             || content.conditions.iter().any(|c| c.when.depends_on_event()),
         invariant_reads_tick: content.invariants.iter().any(|i| i.condition.depends_on_tick()),
+        invariant_draws: content.invariants.iter().any(|i| i.condition.expr().draws()),
         stabilization_reads_tick: content.stabilization.iter().any(|r| {
             r.boundary.applies_at(crate::general::Boundary::Tick)
                 && (r.condition.depends_on_tick() || r.effects.iter().any(|f| f.args.values().any(|x| x.depends_on_tick())))
@@ -1058,7 +1063,8 @@ impl World {
             Some(mut act) => {
                 std::sync::Arc::make_mut(&mut act).required_capabilities.clear();
                 let ai = AutonomousIntent { intent_id: id.to_string(), actor_id: actor.clone(), action_id: action.clone(), parameters: params.clone(), priority: 0, due_tick: self.state.tick };
-                self.with_streams_restored_on_failure(|w| w.content_action_ops(&act, &ai).and_then(|ops| w.transact(&ops, &cause, Some(id.to_string()), Some(actor.clone()), domain::REASON_COMMAND)))
+                let draws = act.draws || self.flags.invariant_draws;
+                self.with_streams_restored_on_failure(draws, |w| w.content_action_ops(&act, &ai).and_then(|ops| w.transact(&ops, &cause, Some(id.to_string()), Some(actor.clone()), domain::REASON_COMMAND)))
             }
             None => Op::parse(&action, &params).and_then(|o| self.transact(&[o], &cause, Some(id.to_string()), Some(actor.clone()), domain::REASON_COMMAND)),
         });
@@ -2347,12 +2353,16 @@ impl World {
         self.current_phase = Phase::Resolution as u8;
         // Ties (equal priority and due tick) go by actor id, or, with a rotating order, by a seeded hash of the tick
         // and the actor first, so no actor is always resolved first.
-        let rotation = |actor: &str| -> String {
-            if self.content.rotating_intent_order {
-                json::sha256_hex(format!("{}:{}:{}", self.state.seed, tick, actor).as_bytes())
-            } else {
-                String::new()
-            }
+        // A rotating order ties by a seeded digest of the tick and the actor: comparing the digests gives the
+        // order their hex text gives (equal-length hex is monotonic), without building one per intent (EDICT
+        // 15.3); no world that does not rotate pays anything.
+        let rotation = |actor: &str| -> Option<[u8; 32]> {
+            self.content.rotating_intent_order.then(|| {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(format!("{}:{}:{}", self.state.seed, tick, actor).as_bytes());
+                h.finalize().into()
+            })
         };
         auto_intents.sort_by_cached_key(|a| (Reverse(a.priority), a.due_tick, rotation(&a.actor_id), a.actor_id.clone(), a.intent_id.clone()));
         for ai in auto_intents {
@@ -2631,12 +2641,16 @@ impl World {
 
     /// Runs `f`, an effect group whose arguments may draw before its transaction begins; if it fails (other than
     /// internally, which fails the whole unit), the random counters are those before it (Addendum 01 ED-A014:
-    /// "restore transaction-local state, reservations, random counters, and provisional event IDs").
-    fn with_streams_restored_on_failure(&mut self, f: impl FnOnce(&mut World) -> Result<Vec<Shared<Event>>>) -> Result<Vec<Shared<Event>>> {
-        let streams = self.state.rng.clone();
+    /// "restore transaction-local state, reservations, random counters, and provisional event IDs"). Only an
+    /// attempt whose expressions (or an invariant its transaction checks) can draw needs the backup: the map is
+    /// not copied for the attempts that cannot.
+    fn with_streams_restored_on_failure(&mut self, draws: bool, f: impl FnOnce(&mut World) -> Result<Vec<Shared<Event>>>) -> Result<Vec<Shared<Event>>> {
+        let streams = (draws || self.flags.invariant_draws).then(|| self.state.rng.clone());
         let out = f(self);
         if out.as_ref().is_err_and(|e| e.code != ErrorCode::Internal) {
-            self.state.rng = streams;
+            if let Some(streams) = streams {
+                self.state.rng = streams;
+            }
         }
         out
     }
@@ -2956,8 +2970,10 @@ impl World {
         if rule.cooldown.is_some() {
             self.record_rule_fired(&rule.id);
         }
-        // Addendum 01 ED-A014: an effect group that fails restores the random counters its arguments drew.
-        let streams = self.state.rng.clone();
+        // Addendum 01 ED-A014: an effect group that fails restores the random counters its arguments drew. Only
+        // a group whose arguments (or an invariant its transaction checks) can draw needs the backup: the map is
+        // not copied for the rules that cannot.
+        let streams = (rule.draws || self.flags.invariant_draws).then(|| self.state.rng.clone());
         let applied = rule
             .effects
             .iter()
@@ -2965,7 +2981,9 @@ impl World {
             .collect::<Result<Vec<Op>>>()
             .and_then(|ops| self.transact(&ops, causes, ev.correlation_id.clone(), None, domain::REASON_RULE));
         if applied.as_ref().is_err_and(|e| e.code != ErrorCode::Internal) {
-            self.state.rng = streams;
+            if let Some(streams) = streams {
+                self.state.rng = streams;
+            }
         }
         match applied {
             Ok(events) => {
@@ -3220,7 +3238,8 @@ impl World {
     /// interruption policy, reservation ids) for its completion at phase 3 of its due tick. An external action is
     /// a task the host carries out, holding its reservations; the result names the outcome whose effects apply.
     fn start_content_action(&mut self, act: &crate::ActionDef, ai: &AutonomousIntent, causes: &[String], intent_id: &str, reason: &str) -> Result<Vec<Shared<Event>>> {
-        self.with_streams_restored_on_failure(|w| match act.execution_mode {
+        let draws = act.draws;
+        self.with_streams_restored_on_failure(draws, |w| match act.execution_mode {
             crate::rules::ExecutionMode::Immediate => {
                 let (ops, outcome) = w.content_action_ops_phase(act, ai, ActionPhase::Immediate)?;
                 let events = w.transact(&ops, causes, Some(intent_id.to_string()), Some(ai.actor_id.clone()), reason)?;
@@ -3684,27 +3703,21 @@ impl World {
                 }
                 // Spec 14.2 target selection, 14.4: one candidate per matching record, in canonical order, at
                 // most a number of them; the precondition is read with the binding in place.
-                let mut bindings = vec![Value::Map(params.clone().into())];
-                if let Some(targets) = &act.targets {
-                    bindings = self
-                        .state
-                        .recs(&targets.collection)
-                        .filter(|(_, r)| targets.r#where.iter().all(|(f, v)| r.get(f) == Some(v)))
-                        .take(targets.limit)
-                        .map(|(id, _)| {
-                            let mut p = params.clone();
-                            p.insert(targets.parameter.as_str().into(), id.into());
-                            Value::Map(p.into())
-                        })
-                        .collect();
-                    if act.precondition.is_some() {
-                        bindings.retain(|b| {
-                            let mut read = b.as_map().cloned().unwrap_or_default();
-                            read.insert("actor_id".into(), actor.as_str().into());
-                            let ctx = Event { payload: Value::Map(read.into()), ..ctx_ev.clone().expect("an action with targets has the event") };
-                            matches!(act.precondition.as_ref().unwrap().eval(&mut self.state, Some(&ctx)), Ok(Value::Bool(true)))
-                        });
-                    }
+                // Spec 14.2 target selection, 14.4: one candidate per matching record, in canonical order, at
+                // most a number of them, the rows read by their cells, not as their records; an action without
+                // targets binds its parameters once, moved not copied.
+                let mut bindings = if let Some(targets) = &act.targets {
+                    self.target_bindings(targets, &params)
+                } else {
+                    vec![Value::Map(params.into())]
+                };
+                if act.targets.is_some() && act.precondition.is_some() {
+                    bindings.retain(|b| {
+                        let mut read = b.as_map().cloned().unwrap_or_default();
+                        read.insert("actor_id".into(), actor.as_str().into());
+                        let ctx = Event { payload: Value::Map(read.into()), ..ctx_ev.clone().expect("an action with targets has the event") };
+                        matches!(act.precondition.as_ref().unwrap().eval(&mut self.state, Some(&ctx)), Ok(Value::Bool(true)))
+                    });
                 }
                 for binding in bindings {
                     let take = match &best {
@@ -3735,6 +3748,44 @@ impl World {
         intents
     }
 
+    /// The bindings of a target selection (spec 14.2, 14.4): the records of the target collection whose where
+    /// fields say the sought values, in canonical order, at most its limit, each with the target parameter bound
+    /// to the record's id. The rows are matched by their cells -- a where field on an indexed name column
+    /// answers straight from its index -- and no record is materialized to its text form.
+    fn target_bindings(&self, targets: &crate::rules::TargetSpec, params: &BTreeMap<nexus::Text, Value>) -> Vec<Value> {
+        use crate::table::{plain, Kind, Row};
+        let Some(table) = self.state.table_of(&targets.collection) else { return Vec::new() };
+        let labels = &self.state.labels;
+        // Each where field as (column, the cell wanted there). A field the table has no column of, or a name
+        // the label space has no number for, matches nothing.
+        let mut wants: Vec<(usize, Cell)> = Vec::new();
+        for (field, want) in &targets.r#where {
+            let Some(col) = table.schema().col(field) else { return Vec::new() };
+            let want = match (table.schema().cols[col].kind, want) {
+                (Kind::Name, Value::Str(name)) => match labels.find(name) {
+                    Some(l) => Cell::Label(l),
+                    None => return Vec::new(),
+                },
+                (_, other) => plain(other),
+            };
+            wants.push((col, want));
+        }
+        // A where field that names a value on a name column answers from the column's index; the rest match by
+        // their cells. Canonical order either way.
+        let rows: Vec<&Row> = match wants.first() {
+            Some((col, Cell::Label(said))) => table.saying(*col, *said),
+            _ => table.rows().collect(),
+        };
+        rows.into_iter()
+            .filter(|row| wants.iter().all(|(col, want)| row.cell(*col) == want))
+            .take(targets.limit)
+            .map(|row| {
+                let mut p = params.clone();
+                p.insert(targets.parameter.as_str().into(), row.text().into());
+                Value::Map(p.into())
+            })
+            .collect()
+    }
     fn react(&mut self, mut queue: VecDeque<(u64, u32)>) -> Result<usize> {
         // A rule is counted by its place in the content and an event by its number: no text is built or parsed on
         // this path. An event's id is text only where one is kept: the journal, a receipt, a deferred reaction.
