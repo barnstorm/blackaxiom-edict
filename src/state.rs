@@ -517,6 +517,80 @@ fn receipt_value(r: &StoredReceipt) -> Value {
     Value::map([("hash", r.payload_hash.as_str().into()), ("receipt", r.receipt.to_value())])
 }
 
+/// Derived indexes share the lifetime of the account rows, including
+/// transaction rollback and the inner savepoint of a multi-leg transfer.
+/// Totals track actual balance writes independently of proposed events.
+#[derive(Clone, Default)]
+pub struct Accounts {
+    rows: Keyed<Account>,
+    totals: crate::table::Trie<i128>,
+    due: Sorted<(Tick, Label)>,
+}
+
+impl std::ops::Deref for Accounts {
+    type Target = Keyed<Account>;
+    fn deref(&self) -> &Self::Target { &self.rows }
+}
+
+impl Accounts {
+    fn expiry(a: &Account) -> Option<Tick> {
+        // Held credits cannot expire. A release makes them eligible again
+        // even when their original deadline has already passed.
+        a.lines.iter().filter(|line| line.balance.unwrap_or(0) > line.reserved.unwrap_or(0))
+            .filter_map(|line| line.expiring.first().map(|pair| pair.0)).min()
+    }
+
+    pub(crate) fn insert(&mut self, space: &LabelSpace, id: Label, a: Account) {
+        if let Some(when) = Self::expiry(&a) { self.due.insert((when,id), ()); }
+        for line in &a.lines {
+            self.add(line.resource, i128::from(line.balance.unwrap_or(0)));
+        }
+        self.rows.insert(space, id, a);
+    }
+
+    fn add(&mut self, resource: Label, delta: i128) {
+        if delta != 0 {
+            let value = self.total(resource) + delta;
+            self.totals.insert(resource.raw(), value);
+        }
+    }
+
+    pub(crate) fn total(&self, resource: Label) -> i128 {
+        self.totals.get(resource.raw()).copied().unwrap_or(0)
+    }
+
+    /// Change the one resource line and update the two independent indexes.
+    pub(crate) fn change<T>(&mut self, id: Label, resource: Label, f: impl FnOnce(&mut Account) -> T) -> T {
+        let a = self.rows.get_mut(id).expect("validated account");
+        let before = a.balance(resource);
+        let old = Self::expiry(a);
+        let result = f(a);
+        let new = Self::expiry(a);
+        let delta = i128::from(a.balance(resource)) - i128::from(before);
+        if old != new {
+            if let Some(t) = old { self.due.remove(&(t,id)); }
+            if let Some(t) = new { self.due.insert((t,id), ()); }
+        }
+        self.add(resource, delta);
+        result
+    }
+
+    pub(crate) fn deactivate(&mut self, id: Label, tick: Tick) {
+        let a = self.rows.get_mut(id).expect("validated account");
+        a.active = false;
+        a.updated_tick = tick;
+        a.revision += 1;
+    }
+
+    pub(crate) fn next_due(&self) -> Option<Tick> {
+        self.due.first().map(|((t,_),_)| *t)
+    }
+
+    pub(crate) fn due_at(&self, tick: Tick) -> Vec<Label> {
+        self.due.keys().take_while(|(t,_)| *t <= tick).map(|(_,id)| *id).collect()
+    }
+}
+
 /// The world's state: its own tables, and the label space their names are numbers of.
 #[derive(Clone)]
 pub struct State {
@@ -536,7 +610,7 @@ pub struct State {
     /// transaction keeps a copy to roll back to, so what a transaction costs is what it writes, not what the world
     /// holds (EDICT 17, 26).
     pub entities: Keyed<Entity>,
-    pub accounts: Keyed<Account>,
+    pub accounts: Accounts,
     pub relationships: Keyed<Relationship>,
     pub rng: BTreeMap<String, RngStream>,
     /// Commands waiting for their tick: a queue of due work, in the order (tick, sequence) (EDICT 17).
@@ -608,7 +682,7 @@ impl State {
             next_event_seq: 1,
             next_sched: 1,
             entities: Keyed::default(),
-            accounts: Keyed::default(),
+            accounts: Accounts::default(),
             relationships: Keyed::default(),
             rng: BTreeMap::new(),
             scheduled: Sorted::new(),

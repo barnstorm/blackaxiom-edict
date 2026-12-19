@@ -2139,10 +2139,8 @@ impl World {
             consider(d);
         }
         // EDICT 12.1: the next tick at which a credited quantity expires (phase 3 removes it).
-        for a in self.state.accounts.unordered() {
-            if let Some(t) = a.next_expiry(now) {
-                consider(t);
-            }
+        if let Some(t) = self.state.accounts.next_due() {
+            consider(t.max(now.saturating_add(1)));
         }
         next
     }
@@ -2656,18 +2654,14 @@ impl World {
                 continue;
             }
             let (before, expired_before) = state.ledger_totals.get(res).copied().unwrap_or((0, 0));
-            let mut after: i64 = 0;
-            if let Some(r) = state.label(res) {
-                for a in state.accounts.unordered() {
-                    after = after.checked_add(a.balance(r)).ok_or_else(|| format!("conservation total overflow for {res}"))?;
-                }
-            }
-            let (mut produced, mut consumed, mut expired) = (0i64, 0i64, 0i64);
+            let after = state.label(res).map_or(0, |r| state.accounts.total(r));
+            let overflow = || format!("conservation total overflow for {res}");
+            let (mut produced, mut consumed, mut expired) = (0i128, 0i128, 0i128);
             for p in pend {
                 if p.payload.get("resource").and_then(Value::as_str) != Some(res.as_str()) {
                     continue;
                 }
-                let q = p.payload.get("quantity").and_then(Value::as_int).unwrap_or(0);
+                let q = p.payload.get("quantity").and_then(Value::as_int).unwrap_or(0) as i128;
                 match p.event_type.as_str() {
                     "resource.produced" => produced += q,
                     "resource.consumed" => consumed += q,
@@ -2676,7 +2670,7 @@ impl World {
                 }
             }
             let recorded = produced - consumed - expired;
-            if after - before != recorded {
+            if after - i128::from(before) != recorded {
                 return Err(format!(
                     "conservation of {res}: the accounts' total would move from {before} to {after}, but the ledger records {recorded} (produced {produced}, consumed {consumed}, expired {expired})"
                 ));
@@ -2685,12 +2679,14 @@ impl World {
                 if consumed > 0 {
                     return Err(format!("conservation of {res}: its conserved total is declared ({total}); a unit may not destroy any of it (consumed {consumed})"));
                 }
-                let issued = after + expired_before + expired;
-                if issued > total {
+                let issued = after + i128::from(expired_before) + expired;
+                if issued > i128::from(total) {
                     return Err(format!("conservation of {res}: the unit would take the total to {issued}, above the declared conserved total {total}"));
                 }
             }
-            out.push((res.clone(), (after, expired_before + expired)));
+            let after = i64::try_from(after).map_err(|_| overflow())?;
+            let expired = i64::try_from(i128::from(expired_before) + expired).map_err(|_| overflow())?;
+            out.push((res.clone(), (after, expired)));
         }
         Ok(out)
     }
@@ -5194,13 +5190,33 @@ impl nexus::Checkpoint for World {
     }
 
     fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
-        let restored = World::restore(self.cfg.clone(), self.content.clone(), checkpoint)?;
+        let restored = World::restore_in(self.cfg.clone(), self.content.clone(), checkpoint, self.state.labels.clone())?;
         *self = restored;
         Ok(())
     }
 }
 
 impl Provider for World {
+    fn join_wire(&mut self, wire: &nexus::Wire) {
+        if self.state.labels.same_space(wire.labels()) { return; }
+        // Joining is a load boundary. Keep hooks, modules, leases, journal
+        // suffixes and command receipts in place. Historical reconstructions
+        // must use the same label space as the recompiled rules.
+        let rebind = |state: &State| {
+            let mut next = State::from_value_in(&state.to_value(), &self.content.resource_defs, wire.labels().clone())
+                .expect("committed state must round-trip at the load boundary");
+            next.ledger_totals = state.ledger_totals.clone();
+            next
+        };
+        self.state = rebind(&self.state);
+        for point in self.history_checkpoints.values_mut() {
+            point.state = std::sync::Arc::new(rebind(&point.state));
+        }
+        self.history_cache.get_mut().take();
+        self.content.compile(wire.labels());
+        self.rules_by_event = index_rules(&self.content, wire.labels());
+    }
+
     fn describe(&self) -> ServiceDescriptor {
         use nexus::ownership::family;
         let id = self.instance_id();

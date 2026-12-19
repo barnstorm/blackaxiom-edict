@@ -614,13 +614,7 @@ static ABSENT: Cell = Cell::Absent;
 
 /// The cell of a value that holds no name: a text stays text.
 pub fn plain(value: &Value) -> Cell {
-    match value {
-        Value::Null => Cell::Null,
-        Value::Unknown => Cell::Unknown,
-        Value::Bool(b) => Cell::Bool(*b),
-        Value::Int(i) => Cell::Int(*i),
-        other => Cell::Data(Arc::new(other.clone())),
-    }
+    Cell::plain(value)
 }
 
 /// One record: its id and its cells in column order. A row shorter than its table's columns has nothing in the rest.

@@ -436,3 +436,25 @@ fn a_debt_is_paid_before_a_credit_can_expire() {
     assert_eq!(expired(&w), vec![ex(8, "acct:a", 2, 0)]);
     w.check_invariants().unwrap();
 }
+
+#[test]
+fn joining_and_restoring_keep_the_composition_labels_and_expiry_work() {
+    let mut w = world(content(3, ""));
+    submit(&mut w, ledger("p:2", "core:produce", "acct:a", 4, 2));
+    w.step().unwrap();
+    let hash = w.state_hash();
+    let checkpoint = w.export_checkpoint();
+    let labels = nexus::Labels::default();
+    labels.intern("example:another_name");
+    let food = labels.intern(FOOD);
+    let wire = nexus::Wire::open(labels);
+    nexus::Provider::join_wire(&mut w, &wire);
+    assert!(w.state().labels.same_space(wire.labels()));
+    assert_eq!(w.state().label(FOOD), Some(food));
+    assert_eq!(hash, w.state_hash());
+    nexus::Checkpoint::restore_checkpoint(&mut w, &checkpoint).unwrap();
+    assert!(w.state().labels.same_space(wire.labels()));
+    w.advance_to(5, None).unwrap();
+    assert_eq!(expired(&w), vec![ex(5, "acct:a", 4, 0)]);
+    w.check_invariants().unwrap();
+}

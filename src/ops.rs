@@ -267,20 +267,24 @@ pub(crate) fn expiry(defs: &BTreeMap<String, crate::rules::ResourceDef>, resourc
 pub fn expire_resources(s: &mut State) -> Vec<Pending> {
     let tick = s.tick;
     let mut out = Vec::new();
-    // Only the accounts that hold a credit with an expiry are written (and so copied from the tick's backup).
-    let holders: Vec<Label> = s.accounts.iter().filter(|a| a.lines.iter().any(|l| !l.expiring.is_empty())).map(|a| a.id).collect();
+    let mut holders = s.accounts.due_at(tick);
+    if holders.is_empty() { return out; }
+    let space = s.labels.read();
+    holders.sort_unstable_by_key(|id| space.rank(*id));
     for id in holders {
-        let labels = s.labels.clone();
-        let Some(a) = s.accounts.get_mut(id) else { continue };
-        let space = labels.read();
-        let mut types: Vec<Label> = a.lines.iter().filter(|l| !l.expiring.is_empty()).map(|l| l.resource).collect();
-        types.sort_by(|x, y| space.cmp_text(*x, *y));
+        let a = s.accounts.get(id).expect("scheduled account");
+        let mut types: Vec<_> = a.lines.iter()
+            .filter(|line| line.expiring.first().is_some_and(|(t,_)| *t <= tick))
+            .map(|line| line.resource).collect();
+        types.sort_unstable_by_key(|r| space.rank(*r));
         for r in types {
-            let quantity = a.expire_due(r, tick);
-            if quantity > 0 {
-                touch(a, tick);
-                out.push(pending("resource.expired", &[space.name(id)], ledger_payload(space.name(id), space.name(r), quantity, a.balance(r))));
-            }
+            s.accounts.change(id,r,|a| {
+                let quantity = a.expire_due(r, tick);
+                if quantity > 0 {
+                    touch(a, tick);
+                    out.push(pending("resource.expired", &[space.name(id)], ledger_payload(space.name(id), space.name(r), quantity, a.balance(r))));
+                }
+            });
         }
     }
     out
@@ -417,13 +421,14 @@ pub fn apply_from(
             if let Some((dest, dest_text)) = dest {
                 for (aid, r, q) in moves {
                     let (aid_text, r_text) = (s.name(aid), s.name(r));
-                    let to = s.accounts.get_mut(dest).expect("active above");
+                    let to = s.accounts.get(dest).expect("active above");
                     let nb = to.balance(r).checked_add(q).ok_or_else(|| precondition("balance overflow".into()))?;
-                    to.set_balance(r, nb, tick, expiry(defs, &r_text));
-                    touch(to, tick);
-                    let from = s.accounts.get_mut(aid).expect("listed above");
-                    from.set_balance(r, 0, tick, expiry(defs, &r_text));
-                    touch(from, tick);
+                    for (account, balance) in [(dest, nb), (aid, 0)] {
+                        s.accounts.change(account, r, |a| {
+                            a.set_balance(r, balance, tick, expiry(defs, &r_text));
+                            touch(a, tick);
+                        });
+                    }
                     events.push(pending(
                         "resource.transferred",
                         &[&*aid_text, dest_text.as_str()],
@@ -438,9 +443,7 @@ pub fn apply_from(
                 }
             }
             for aid in owned {
-                let a = s.accounts.get_mut(aid).expect("listed above");
-                a.active = false;
-                touch(a, tick);
+                s.accounts.deactivate(aid, tick);
             }
             let rels: Vec<Label> = s.relationships.iter().filter(|r| r.from == label || r.to == label).map(|r| r.id).collect();
             let labels = s.labels.clone();
@@ -482,9 +485,10 @@ pub fn apply_from(
                     return Err(precondition(format!("{account} would exceed capacity {cap} for {resource}")));
                 }
             }
-            let a = s.accounts.get_mut(id).expect("active above");
-            a.set_balance(res, nb, tick, expiry(defs, resource));
-            touch(a, tick);
+            s.accounts.change(id, res, |a| {
+                a.set_balance(res, nb, tick, expiry(defs, resource));
+                touch(a, tick);
+            });
             Ok(vec![pending("resource.produced", &[account], ledger_payload(account, resource, *quantity, nb))])
         }
         Op::Consume { account, resource, quantity } => {
@@ -497,9 +501,10 @@ pub fn apply_from(
                 return Err(insufficient(account, resource, *quantity, a.available(res)));
             }
             let nb = a.balance(res).checked_sub(*quantity).ok_or_else(|| precondition("balance underflow".into()))?;
-            let a = s.accounts.get_mut(id).expect("active above");
-            a.set_balance(res, nb, tick, expiry(defs, resource));
-            touch(a, tick);
+            s.accounts.change(id, res, |a| {
+                a.set_balance(res, nb, tick, expiry(defs, resource));
+                touch(a, tick);
+            });
             Ok(vec![pending("resource.consumed", &[account], ledger_payload(account, resource, *quantity, nb))])
         }
         Op::Transfer { from, to, resource, quantity } => Ok(vec![apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, tick)?]),
@@ -526,9 +531,10 @@ pub fn apply_from(
                 return Err(insufficient(account, resource, *quantity, a.available(res)));
             }
             let nr = a.reserved(res) + quantity;
-            let a = s.accounts.get_mut(id).expect("active above");
-            a.set_reserved(res, nr);
-            touch(a, tick);
+            s.accounts.change(id, res, |a| {
+                a.set_reserved(res, nr);
+                touch(a, tick);
+            });
             Ok(vec![pending("resource.reserved", &[account], ledger_payload(account, resource, *quantity, nr))])
         }
         Op::Release { account, resource, quantity } => {
@@ -540,9 +546,10 @@ pub fn apply_from(
             if held < *quantity {
                 return Err(precondition(format!("{account} reserves only {held} {resource}")));
             }
-            let a = s.accounts.get_mut(id).expect("active above");
-            a.set_reserved(res, held - quantity);
-            touch(a, tick);
+            s.accounts.change(id, res, |a| {
+                a.set_reserved(res, held - quantity);
+                touch(a, tick);
+            });
             Ok(vec![pending("resource.released", &[account], ledger_payload(account, resource, *quantity, held - quantity))])
         }
         Op::Relate { id, kind, from, to, attrs } => {
@@ -611,12 +618,14 @@ fn apply_transfer_leg(
         }
     }
     let fb = f.balance(res).checked_sub(quantity).ok_or_else(|| precondition("balance underflow".into()))?;
-    let fa = s.accounts.get_mut(fid).expect("active above");
-    fa.set_balance(res, fb, tick, expiry(defs, resource));
-    touch(fa, tick);
-    let ta = s.accounts.get_mut(tid).expect("active above");
-    ta.set_balance(res, tb, tick, expiry(defs, resource));
-    touch(ta, tick);
+    s.accounts.change(fid, res, |a| {
+        a.set_balance(res, fb, tick, expiry(defs, resource));
+        touch(a, tick);
+    });
+    s.accounts.change(tid, res, |a| {
+        a.set_balance(res, tb, tick, expiry(defs, resource));
+        touch(a, tick);
+    });
     Ok(pending(
         "resource.transferred",
         &[from, to],

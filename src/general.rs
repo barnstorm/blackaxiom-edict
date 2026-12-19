@@ -1184,12 +1184,14 @@ fn refund_if(s: &mut State, content: &Content, op: &Value) -> Result<Vec<Pending
             continue;
         }
         let (tick, res) = (s.tick, s.intern(&r));
-        let a = s.label(&account).and_then(|l| s.accounts.get_mut(l)).ok_or_else(|| unknown(&account))?;
+        let a = s.account(&account).ok_or_else(|| unknown(&account))?;
         // A refund is a credit: of a type that expires, it expires `expiry_ticks` from now (EDICT 12.1).
         let balance = a.balance(res).checked_add(q).ok_or_else(|| bad("balance overflow"))?;
-        a.set_balance(res, balance, tick, crate::ops::expiry(&content.resource_defs, &r));
-        a.updated_tick = tick;
-        a.revision += 1;
+        s.accounts.change(a.id, res, |a| {
+            a.set_balance(res, balance, tick, crate::ops::expiry(&content.resource_defs, &r));
+            a.updated_tick = tick;
+            a.revision += 1;
+        });
         out.push(ev("resource.produced", vec![account.clone()], Value::map([("account", account.as_str().into()), ("resource", r.as_str().into()), ("quantity", q.into()), ("balance", balance.into())]), PUBLIC));
     }
     Ok(out)
