@@ -689,6 +689,7 @@ pub struct State {
     /// holds (EDICT 17, 26).
     pub entities: Keyed<Entity>,
     pub(crate) availability: availability::Availability,
+    pub(crate) relations: availability::Relations,
     /// The entities of each entity type, in canonical order: derived, kept by entity creation and restore, never
     /// saved. What a stabilization rule's or an invariant's entity-type walk reads, instead of asking every
     /// entity.
@@ -777,6 +778,7 @@ impl State {
             next_sched: 1,
             entities: Keyed::default(),
             availability: Default::default(),
+            relations: Default::default(),
             entity_types: Default::default(),
             populations: Default::default(),
             entity_layout: Default::default(),
@@ -1181,6 +1183,7 @@ impl State {
             // this door would leave the table behind, so the next use of the table rebuilds it from the records
             // and names the difference, instead of holding on to what the records no longer say.
             self.dims.stale = true;
+            self.relations = Default::default();
         }
         let t = self.table_no_or_new(coll);
         let table = &mut Arc::make_mut(&mut self.tables)[t];
@@ -1196,8 +1199,14 @@ impl State {
         let Some(row) = self.tables[t].get(id) else { return };
         if t == table::dimensions::T {
             self.dims.defined(row);
-        } else {
-            self.dims.applied(row, &self.labels);
+            // The definition answers for every pair that holds no value of its own.
+            self.relations = Default::default();
+        } else if let Some(key) = self.dims.applied(row, &self.labels) {
+            self.relations.wrote(key);
+        }
+        // A stale table cannot say what a reader saw before the write.
+        if self.dims.stale {
+            self.relations = Default::default();
         }
     }
 

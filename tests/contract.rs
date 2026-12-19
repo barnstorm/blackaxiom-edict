@@ -277,3 +277,63 @@ fn entity_hooks_follow_committed_role_answers_and_attribute_writes() {
     assert_eq!(changes[1].get("old"), Some(&4_i64.into()));
     assert_eq!(changes[1].get("new"), Some(&7_i64.into()));
 }
+
+#[test]
+fn relation_hooks_name_every_value_a_reader_is_answered_differently_for() {
+    let labels = nexus::Labels::default();
+    let mut w = World::create_in(WorldConfig::new("w1", 7), Content::default(), labels.clone()).unwrap();
+    let observer = Observer::unrestricted("test");
+    let mut n = 0;
+    let mut run = |w: &mut World, kind: &str, params: &[(&'static str, Value)]| {
+        n += 1;
+        w.submit_command(&cmd(&format!("c{n}"), kind, Value::map(params.iter().map(|(k, v)| (*k, v.clone()))))).unwrap();
+        w.step().unwrap();
+        assert_eq!(w.command_status(&format!("c{n}")).unwrap().status, nexus::Status::Completed, "{kind}");
+    };
+    let define = |name: &str, decay: i64| [("name", Value::from(name)), ("min", 0.into()), ("max", 100.into()), ("initial", 10.into()), ("decay", decay.into())];
+    let set = |from: &str, to: &str, dimension: &str, value: i64| [("from", Value::from(from)), ("to", to.into()), ("dimension", dimension.into()), ("value", value.into())];
+    for id in ["ind:a", "ind:b"] {
+        run(&mut w, "core:create_individual", &[("id", id.into()), ("display_name", id.into())]);
+    }
+    let undefined = w.relation_hooks(None, None, &observer, &labels).unwrap();
+    assert!(undefined.changed.is_none(), "no place to count from: everything");
+    run(&mut w, "core:define_dimension", &define("trust", 0));
+    run(&mut w, "core:define_dimension", &define("anger", 5));
+    let defined = w.relation_hooks(Some(undefined.through), None, &observer, &labels).unwrap();
+    assert!(defined.changed.is_none(), "a definition answers for every pair with no value of its own");
+
+    let key = |from: &str, to: &str, dimension: &str| nexus::RelationKey { dimension: labels.find(dimension).unwrap(), from: labels.find(from).unwrap(), to: labels.find(to).unwrap() };
+    let since = |w: &World, at: nexus::HookCursor| {
+        let hooks = w.relation_hooks(Some(at), None, &observer, &labels).unwrap();
+        (hooks.changed.unwrap(), hooks.through)
+    };
+    run(&mut w, "core:set_dimension", &set("ind:a", "ind:b", "trust", 10));
+    let (changed, at) = since(&w, defined.through);
+    assert!(changed.is_empty(), "the value it already answered with");
+    let old = w.frontier();
+    run(&mut w, "core:set_dimension", &set("ind:a", "ind:b", "trust", 40));
+    let (changed, at) = since(&w, at);
+    assert_eq!(changed, [key("ind:a", "ind:b", "trust")], "and not the pair the other way round");
+    assert!(w.relation_hooks(Some(at), Some(&old), &observer, &labels).is_none(), "not for another frontier");
+    assert!(w.relation_hooks(Some(at), None, &observer, &nexus::Labels::default()).is_none(), "nor in other labels");
+
+    // Decay tells of each step it takes, and of nothing once it has come to rest.
+    run(&mut w, "core:set_dimension", &set("ind:b", "ind:a", "anger", 20));
+    let (_, mut at) = since(&w, at);
+    let held = |w: &World| w.state().dim_value("ind:b", "ind:a", "anger");
+    let mut steps = 0;
+    for _ in 0..6 {
+        let before = held(&w);
+        w.step().unwrap();
+        let (changed, through) = since(&w, at);
+        at = through;
+        assert_eq!(changed.contains(&key("ind:b", "ind:a", "anger")), held(&w) != before);
+        assert_eq!(changed.len(), usize::from(held(&w) != before));
+        steps += changed.len();
+    }
+    assert!(steps > 0 && held(&w) == Value::Int(10), "{steps} {:?}", held(&w));
+
+    // A restored world starts a history of its own.
+    let restored = World::restore_in(WorldConfig::new("w1", 7), Content::default(), &w.export_checkpoint(), labels.clone()).unwrap();
+    assert!(restored.relation_hooks(Some(at), None, &observer, &labels).unwrap().changed.is_none());
+}

@@ -63,14 +63,15 @@ impl DimTable {
 
     /// Brings the table up to date from the value row just written. Reads no other row. A row that does not
     /// carry the fields its table is written with leaves the table marked `stale`, so the next use rebuilds from
-    /// the rows and names the difference, instead of quietly holding a row it cannot read.
-    pub fn applied(&mut self, row: &Row, labels: &Labels) {
+    /// the rows and names the difference, instead of quietly holding a row it cannot read. Returns the key when a
+    /// reader of that value is now answered differently.
+    pub fn applied(&mut self, row: &Row, labels: &Labels) -> Option<DimKey> {
         let (Some(dim), Some(from), Some(to), Some(value)) = (row.label(R::DIMENSION), row.label(R::FROM), row.label(R::TO), row.int(R::VALUE)) else {
             self.stale = true;
-            return;
+            return None;
         };
         let key = (dim, from, to);
-        self.rows.insert(key, value);
+        let before = self.rows.insert(key, value).unwrap_or(self.initial_of(dim));
         self.toward.insert((dim, to, from), ());
         let space = labels.read();
         let by_text = |a: &Label, b: &Label| space.cmp_text(*a, *b);
@@ -79,6 +80,7 @@ impl DimTable {
         } else if !self.moving.is_empty() {
             self.moving.remove_by(&row.id, by_text);
         }
+        (before != value).then_some(key)
     }
 
     /// Whether the dimension decays.

@@ -5440,6 +5440,14 @@ impl Provider for World {
         Some(self.state.availability.since(after))
     }
 
+    fn relation_hooks(&self, after: Option<nexus::HookCursor>, at: Option<&Frontier>, _observer: &Observer, labels: &nexus::Labels) -> Option<nexus::RelationHooks> {
+        // SharedQuery::Relationship answers every observer alike, so no key is withheld.
+        if !self.state.labels.same_space(labels) || at.is_some_and(|f| f != &self.frontier()) {
+            return None;
+        }
+        Some(self.state.relations.since(after))
+    }
+
     fn join_wire(&mut self, wire: &nexus::Wire) {
         if self.state.labels.same_space(wire.labels()) { return; }
         // Joining is a load boundary. Keep hooks, modules, leases, journal
