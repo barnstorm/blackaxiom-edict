@@ -612,6 +612,10 @@ pub struct State {
     /// holds (EDICT 17, 26).
     pub entities: Keyed<Entity>,
     pub(crate) availability: availability::Availability,
+    /// The entities of each entity type, in canonical order: derived, kept by entity creation and restore, never
+    /// saved. What a stabilization rule's or an invariant's entity-type walk reads, instead of asking every
+    /// entity.
+    entity_types: table::Trie<Sorted<Label>>,
     pub accounts: Accounts,
     pub relationships: Keyed<Relationship>,
     pub rng: BTreeMap<String, RngStream>,
@@ -685,6 +689,7 @@ impl State {
             next_sched: 1,
             entities: Keyed::default(),
             availability: Default::default(),
+            entity_types: Default::default(),
             accounts: Accounts::default(),
             relationships: Keyed::default(),
             rng: BTreeMap::new(),
@@ -732,6 +737,35 @@ impl State {
 
     pub fn entity(&self, id: &str) -> Option<&Entity> {
         self.entities.get(self.label(id)?)
+    }
+
+    /// Puts an entity row in place of any row of its id, keeping the type index with it: a row recreated with
+    /// another type leaves the first type's list.
+    pub(crate) fn put_entity(&mut self, space: &LabelSpace, e: Entity) {
+        let (id, etype) = (e.id, e.etype);
+        if let Some(old) = self.entities.get(id) {
+            if old.etype != etype {
+                if let Some(ids) = self.entity_types.get_mut(old.etype.raw()) {
+                    ids.remove_by(&id, |a, b| space.cmp_text(*a, *b));
+                }
+            }
+        }
+        self.entities.insert(space, id, e);
+        match self.entity_types.get_mut(etype.raw()) {
+            Some(ids) => {
+                ids.insert_by(id, (), |a, b| space.cmp_text(*a, *b));
+            }
+            None => {
+                let mut ids = Sorted::new();
+                ids.insert_by(id, (), |a, b| space.cmp_text(*a, *b));
+                self.entity_types.insert(etype.raw(), ids);
+            }
+        }
+    }
+
+    /// The entities of type `t`, in canonical order, read off the entity-type index: not by asking every entity.
+    pub(crate) fn entities_of(&self, t: Label) -> Vec<&Entity> {
+        self.entity_types.get(t.raw()).map_or(Vec::new(), |ids| ids.keys().filter_map(|id| self.entities.get(*id)).collect())
     }
 
     pub fn account(&self, id: &str) -> Option<&Account> {
@@ -1152,7 +1186,7 @@ impl State {
         labels.write(|space| -> Result<()> {
             for (k, x) in map_of(v, "entities")? {
                 let e = entity_from(space.intern(k), x, space)?;
-                s.entities.insert(space, e.id, e);
+                s.put_entity(space, e);
             }
             for (k, x) in map_of(v, "accounts")? {
                 let a = account_from(space.intern(k), x, space)?;

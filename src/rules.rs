@@ -827,8 +827,9 @@ pub struct Content {
     pub collection_defs: Vec<crate::general::CollectionDefinition>,
     /// Addendum 01 E7.1-E7.2: procedures, their steps and the operations each step permits.
     pub procedures: Vec<crate::general::ProcedureDefinition>,
-    /// Addendum 01 E6, ED-A015: stabilization rules, in (group, id) order.
-    pub stabilization: Vec<crate::general::StabilizationRule>,
+    /// Addendum 01 E6, ED-A015: stabilization rules, in (group, id) order. Each is shared, as the rule and
+    /// action definitions are: a stabilization run holds the definition while it writes the state.
+    pub stabilization: Vec<std::sync::Arc<crate::general::StabilizationRule>>,
     /// Addendum 01 E6: conditions that hold at every commitment boundary.
     pub invariants: Vec<crate::general::InvariantDef>,
 }
@@ -963,7 +964,7 @@ impl Content {
         if self.stabilization.iter().any(|x| x.id == r.id) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate stabilization rule {}", r.id)));
         }
-        self.stabilization.push(r);
+        self.stabilization.push(std::sync::Arc::new(r));
         self.stabilization.sort_by(|a, b| (a.group, &a.id).cmp(&(b.group, &b.id)));
         Ok(())
     }
@@ -1196,6 +1197,7 @@ impl Content {
             step.operations.iter_mut().for_each(|o| o.resume_condition.compile(labels));
         }
         for rule in &mut self.stabilization {
+            let rule = std::sync::Arc::make_mut(rule);
             rule.condition.compile(labels);
             rule.effects.compile(labels);
         }

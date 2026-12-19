@@ -367,7 +367,7 @@ pub fn apply_from(
                 let mut cells: Attrs = attrs.iter().map(|(k, v)| (space.intern(k), plain(v))).collect();
                 cells.sort_by_key(|(k, _)| *k);
                 let e = Entity { id: label, etype: space.intern(etype), attrs: cells, active: true, created_tick: tick, updated_tick: tick, revision: 1 };
-                s.entities.insert(space, label, e);
+                s.put_entity(space, e);
                 s.availability.wrote(label);
             });
             Ok(vec![pending(

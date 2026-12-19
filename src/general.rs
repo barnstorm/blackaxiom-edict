@@ -546,7 +546,7 @@ pub fn binding(tick: nexus::Tick, kind: &str, payload: Value, subjects: Vec<Stri
 pub fn check_content_invariants(s: &mut State, content: &Content) -> Result<()> {
     for inv in &content.invariants {
         let subjects: Vec<Option<String>> = match &inv.entity_type {
-            Some(t) => s.label(t).map_or(Vec::new(), |t| s.entities.iter().filter(|e| e.active && e.etype == t).map(|e| Some(s.name(e.id).to_string())).collect()),
+            Some(t) => s.label(t).map_or(Vec::new(), |t| s.entities_of(t).into_iter().filter(|e| e.active).map(|e| Some(s.name(e.id).to_string())).collect()),
             None => vec![None],
         };
         for who in subjects {

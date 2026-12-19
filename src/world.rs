@@ -1096,7 +1096,8 @@ impl World {
     /// then every condition is evaluated again. A rule that applies in more rounds than its `max_iterations`
     /// is `WORK_LIMIT_REACHED`, and the caller aborts the unit (ED-A027: no partial mandatory result).
     fn stabilize(&mut self, at: crate::general::Boundary) -> Result<Vec<u64>> {
-        let rules: Vec<crate::general::StabilizationRule> = self.content.stabilization.iter().filter(|r| r.boundary.applies_at(at)).cloned().collect();
+        // The rules of this boundary, shared (as every rule and action definition is), not copied per call.
+        let rules: Vec<std::sync::Arc<crate::general::StabilizationRule>> = self.content.stabilization.iter().filter(|r| r.boundary.applies_at(at)).cloned().collect();
         if rules.is_empty() {
             return Ok(Vec::new());
         }
@@ -1105,22 +1106,33 @@ impl World {
         loop {
             // One snapshot: no effect is applied until every condition is evaluated. A condition that draws draws
             // from the world's stream, as any rule condition does, and the unit's rollback puts the draw back.
-            let mut group: Option<(i64, Vec<(usize, String)>)> = None;
+            // The entities of each type the rules name are read off the entity-type index once a round, their
+            // names made once; the binding a subject is evaluated against is the one its effects are applied with.
+            let mut subjects: BTreeMap<Label, Vec<std::sync::Arc<str>>> = BTreeMap::new();
+            let mut group: Option<(i64, Vec<(usize, std::sync::Arc<str>, Event)>)> = None;
             for (ri, r) in rules.iter().enumerate() {
                 if group.as_ref().is_some_and(|(g, _)| r.group > *g) {
                     break;
                 }
-                let subjects: Vec<String> = self.state.label(&r.entity_type).map_or(Vec::new(), |t| self.state.entities.iter().filter(|e| e.active && e.etype == t).map(|e| self.state.name(e.id).to_string()).collect());
-                for who in subjects {
-                    let b = crate::general::binding(self.state.tick, "stabilization", Value::map([("entity", who.as_str().into()), ("rule", r.id.as_str().into())]), vec![who.clone()]);
+                let Some(t) = self.state.label(&r.entity_type) else { continue };
+                let names = subjects.entry(t).or_insert_with(|| {
+                    self.state
+                        .entities_of(t)
+                        .into_iter()
+                        .filter(|e| e.active)
+                        .map(|e| self.state.name(e.id))
+                        .collect()
+                });
+                for who in names.iter().cloned() {
+                    let b = crate::general::binding(self.state.tick, "stabilization", Value::map([("entity", (&*who).into()), ("rule", r.id.as_str().into())]), vec![who.to_string()]);
                     if r.condition.eval(&mut self.state, Some(&b)).map_err(|e| NexusError::new(e.code, format!("stabilization {}: {}", r.id, e.message)))? == Value::Bool(true) {
-                        group.get_or_insert_with(|| (r.group, Vec::new())).1.push((ri, who));
+                        group.get_or_insert_with(|| (r.group, Vec::new())).1.push((ri, who, b));
                     }
                 }
             }
             let Some((_, applies)) = group else { return Ok(committed) };
             let mut ops = Vec::new();
-            for (ri, who) in &applies {
+            for (ri, who, b) in &applies {
                 let r = &rules[*ri];
                 let round = rounds.entry(r.id.clone()).or_insert(0);
                 if *round >= r.max_iterations {
@@ -1129,18 +1141,17 @@ impl World {
                         format!("stabilization {} still applies after {} rounds; the unit is aborted and nothing of it is committed", r.id, r.max_iterations),
                     ));
                 }
-                let b = crate::general::binding(self.state.tick, "stabilization", Value::map([("entity", who.as_str().into()), ("rule", r.id.as_str().into())]), vec![who.clone()]);
                 for f in &r.effects {
-                    ops.push(f.instantiate(&mut self.state, &b).map_err(|e| NexusError::new(e.code, format!("stabilization {}: {}", r.id, e.message)))?);
+                    ops.push(f.instantiate(&mut self.state, b).map_err(|e| NexusError::new(e.code, format!("stabilization {}: {}", r.id, e.message)))?);
                 }
                 ops.push(Op::Emit {
                     event_type: "stabilization.applied".into(),
-                    payload: Value::map([("rule", r.id.as_str().into()), ("entity", who.as_str().into()), ("round", (*round + 1).into())]),
-                    subjects: vec![who.clone()],
+                    payload: Value::map([("rule", r.id.as_str().into()), ("entity", (&**who).into()), ("round", (*round + 1).into())]),
+                    subjects: vec![(**who).to_string()],
                     visibility: PUBLIC.into(),
                 });
             }
-            for (ri, _) in &applies {
+            for (ri, _, _) in &applies {
                 *rounds.get_mut(&rules[*ri].id).unwrap() += 1;
             }
             // A failed mandatory effect fails the unit.
