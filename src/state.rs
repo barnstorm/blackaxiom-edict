@@ -700,6 +700,10 @@ pub struct State {
     /// content, and when a state is restored into one. A state without it (one built by from_value alone) holds
     /// every attribute on the entity's own pairs, as it always did.
     entity_layout: std::sync::Arc<EntityLayout>,
+    /// The entity attribute cells changed since the last stabilization quiescence: (entity, attribute). What a
+    /// write makes, what a created or restored entity's every attribute makes, what a failed transaction's
+    /// rollback un-makes. Derived, never saved: the stabilization watcher routes it (crate::world).
+    pub(crate) changed_cells: Vec<(Label, Label)>,
     pub accounts: Accounts,
     pub relationships: Keyed<Relationship>,
     pub rng: BTreeMap<String, RngStream>,
@@ -776,6 +780,7 @@ impl State {
             entity_types: Default::default(),
             populations: Default::default(),
             entity_layout: Default::default(),
+            changed_cells: Vec::new(),
             accounts: Accounts::default(),
             relationships: Keyed::default(),
             rng: BTreeMap::new(),
@@ -854,13 +859,21 @@ impl State {
         let column = self.entity_layout.types.get(etype.raw()).and_then(|(_, slots)| slots.get(key.raw()).copied());
         if let Some(col) = column {
             let columns = self.entity_layout.types.get(etype.raw()).map_or(0, |(c, _)| c.len());
-            let pop = self.population_mut(etype, columns);
-            let old = pop.cell(col, row).clone();
-            pop.set(col, row, cell);
+            let old = self.population_mut(etype, columns).cell(col, row).clone();
+            if old != cell {
+                self.changed_cells.push((id, key));
+            }
+            self.population_mut(etype, columns).set(col, row, cell);
             return old;
         }
         match self.entities.get_mut(id) {
-            Some(e) => e.set_attr(key, cell),
+            Some(e) => {
+                let old = e.set_attr(key, cell.clone());
+                if old != cell {
+                    self.changed_cells.push((id, key));
+                }
+                old
+            }
             None => Cell::Absent,
         }
     }
@@ -926,6 +939,13 @@ impl State {
             }
         }
         let mut e = e;
+        // A new entity's every attribute is a changed cell: the watcher must give each stabilization rule that
+        // watches one of them its first evaluation of the entity (an attribute never written still decides a
+        // condition, so the columns are marked whether or not the entity came with values for them).
+        let mut marked: Vec<Label> = Vec::new();
+        for (k, _) in e.attrs.iter() {
+            marked.push(*k);
+        }
         let split = self.entity_layout.types.get(etype.raw()).map(|(cols, slots)| {
             let mut cells = vec![Cell::Absent; cols.len()];
             let mut rest: Attrs = Vec::new();
@@ -939,9 +959,15 @@ impl State {
         });
         if let Some((cells, rest)) = split {
             let columns = self.entity_layout.types.get(etype.raw()).map_or(0, |(c, _)| c.len());
+            if let Some((cols, _)) = self.entity_layout.types.get(etype.raw()) {
+                marked.extend(cols.iter().copied());
+            }
             let row = self.population_mut(etype, columns).take_row(&cells);
             e.attrs = rest;
             e.row = row;
+        }
+        for key in marked {
+            self.changed_cells.push((id, key));
         }
         self.entities.insert(space, id, e);
         match self.entity_types.get_mut(etype.raw()) {
@@ -954,6 +980,12 @@ impl State {
                 self.entity_types.insert(etype.raw(), ids);
             }
         }
+    }
+
+    /// The cell at column `col` of the entity's type's population: a binding attribute read, where the caller
+    /// knows the entity is of a type that declares the column.
+    pub(crate) fn binding_cell(&self, e: &Entity, col: usize) -> &Cell {
+        self.populations.get(e.etype.raw()).map_or(&ABSENT_CELL, |p| p.cell(col, e.row))
     }
 
     /// The entities of type `t`, in canonical order, read off the entity-type index: not by asking every entity.

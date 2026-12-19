@@ -590,6 +590,12 @@ pub struct World {
     flags: ContentFlags,
     /// The scheduled and host-trigger rules (`TriggerIndex`), built with the event index at load.
     triggers: TriggerIndex,
+    /// The stabilization rules that watch an entity type's attribute: (entity type, attribute) -> the rules'
+    /// positions in the content. Built with the rule indexes at load; what routes a changed cell to the rules
+    /// whose conditions read it.
+    stab_watch: BTreeMap<(Label, Label), Vec<usize>>,
+    /// How many stabilization conditions this world has evaluated (a diagnostics counter, never state).
+    stabilization_evals: u64,
     /// Checkpoints recorded for historical reconstruction (`record_checkpoint`, `query_at`; BA-CAR-001 ED-04).
     /// Keyed by the checkpoint's tick and whether inputs had already been accepted at that tick when it was taken
     /// (1) or not (0): only one taken before any (0) is the frontier of its tick; one taken after them holds what came
@@ -644,6 +650,8 @@ impl Clone for World {
             decision_leases: self.decision_leases.clone(),
             rules_by_event: self.rules_by_event.clone(),
             triggers: self.triggers.clone(),
+            stab_watch: self.stab_watch.clone(),
+            stabilization_evals: self.stabilization_evals,
             flags: self.flags.clone(),
             history_checkpoints: self.history_checkpoints.clone(),
             history_cache: std::cell::RefCell::new(None),
@@ -732,6 +740,18 @@ struct TriggerIndex {
     host: nexus::KeyMap<Label, std::sync::Arc<[usize]>>,
 }
 
+fn index_stabilization_watch(content: &Content, labels: &nexus::Labels) -> BTreeMap<(Label, Label), Vec<usize>> {
+    let mut index: BTreeMap<(Label, Label), Vec<usize>> = BTreeMap::new();
+    for (pos, rule) in content.stabilization.iter().enumerate() {
+        let Some(fields) = &rule.watches else { continue };
+        let t = labels.intern(&rule.entity_type);
+        for field in fields {
+            index.entry((t, labels.intern(field))).or_insert_with(Vec::new).push(pos);
+        }
+    }
+    index
+}
+
 fn index_triggers(content: &Content, labels: &nexus::Labels) -> TriggerIndex {
     let mut scheduled = Vec::new();
     let mut host: nexus::KeyMap<Label, Vec<usize>> = Default::default();
@@ -764,6 +784,13 @@ fn s_of<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 impl World {
+    /// How many stabilization conditions this world has evaluated since it was made: a diagnostics measure,
+    /// never state. What the sparse-work check reads (a watched rule's evaluations follow the changed cells, a
+    /// fallback rule's the population).
+    pub fn stabilization_evaluations(&self) -> u64 {
+        self.stabilization_evals
+    }
+
     /// The ids of the rules an event of this type triggers, in content order (what the reaction phase fires for it).
     pub fn rules_triggered_by(&self, event_type: &str) -> Vec<String> {
         self.rules_watching(event_type).map(|ix| ix.iter().map(|&ri| self.content.rules[ri].id.clone()).collect()).unwrap_or_default()
@@ -788,6 +815,7 @@ impl World {
         state.lay_out(&content.entity_types);
         let rules_by_event = index_rules(&content, &state.labels);
         let triggers = index_triggers(&content, &state.labels);
+        let stab_watch = index_stabilization_watch(&content, &state.labels);
         let flags = content_flags(&content);
         Ok(World {
             cfg,
@@ -806,6 +834,8 @@ impl World {
             decision_leases: nexus::LeaseManager::new(),
             rules_by_event,
             triggers,
+            stab_watch,
+            stabilization_evals: 0,
             flags,
             history_checkpoints: BTreeMap::new(),
             history_cache: std::cell::RefCell::new(None),
@@ -1102,44 +1132,109 @@ impl World {
     /// effects for each entity it applies to in one transaction, with a `stabilization.applied` event for each;
     /// then every condition is evaluated again. A rule that applies in more rounds than its `max_iterations`
     /// is `WORK_LIMIT_REACHED`, and the caller aborts the unit (ED-A027: no partial mandatory result).
+    /// Routes a stretch of the changed-cell log: the entries a rule of this boundary watches become that rule's
+    /// waiting pairs; the entries only another boundary's rules watch are kept, for the log to give them. An
+    /// entry nothing watches is dropped.
+    fn route_changed(&self, log: Vec<(Label, Label)>, local_of: &[Option<usize>]) -> (BTreeMap<usize, BTreeSet<Label>>, Vec<(Label, Label)>) {
+        let mut due: BTreeMap<usize, BTreeSet<Label>> = BTreeMap::new();
+        let mut keep = Vec::new();
+        for (subject, field) in log {
+            let Some(etype) = self.state.entities.get(subject).map(|e| e.etype) else { continue };
+            let positions: Vec<usize> = self.stab_watch.get(&(etype, field)).into_iter().flatten().cloned().collect();
+            if positions.is_empty() {
+                continue;
+            }
+            let mut kept = false;
+            for pos in &positions {
+                match local_of.get(*pos).copied().flatten() {
+                    Some(local) => {
+                        due.entry(local).or_default().insert(subject);
+                    }
+                    None => {
+                        kept = true;
+                    }
+                }
+            }
+            if kept {
+                keep.push((subject, field));
+            }
+        }
+        (due, keep)
+    }
     fn stabilize(&mut self, at: crate::general::Boundary) -> Result<Vec<u64>> {
         // The rules of this boundary, shared (as every rule and action definition is), not copied per call.
         let rules: Vec<std::sync::Arc<crate::general::StabilizationRule>> = self.content.stabilization.iter().filter(|r| r.boundary.applies_at(at)).cloned().collect();
         if rules.is_empty() {
             return Ok(Vec::new());
         }
+        // The content position of each rule of this boundary: what routes a changed cell to the rules of this
+        // boundary alone, leaving the entries bound for another boundary in the log for it.
+        let local_of: Vec<Option<usize>> = self.content.stabilization.iter().map(|r| rules.iter().position(|x| std::sync::Arc::ptr_eq(x, r))).collect();
         let mut rounds: BTreeMap<String, i64> = BTreeMap::new();
         let mut committed = Vec::new();
+        // The pairs waiting to be evaluated: the cells changed since the last quiescence, routed to the rules of
+        // this boundary that watch them (the entries bound for another boundary stay in the log for it). A pair
+        // leaves the waiting set when it is evaluated and its condition is false; a pair that applied returns to
+        // it, as the rounds that follow re-evaluate what applied (a rule that never settles reaches its
+        // `max_iterations` and aborts the unit, ED-A027). A pair of a rule the group order has not reached yet
+        // stays where it is.
+        let log = std::mem::take(&mut self.state.changed_cells);
+        let (mut pending, keep) = self.route_changed(log, &local_of);
+        self.state.changed_cells = keep;
         loop {
             // One snapshot: no effect is applied until every condition is evaluated. A condition that draws draws
             // from the world's stream, as any rule condition does, and the unit's rollback puts the draw back.
-            // The entities of each type the rules name are read off the entity-type index once a round, their
-            // names made once; the binding a subject is evaluated against is the one its effects are applied with.
-            let mut subjects: BTreeMap<Label, Vec<std::sync::Arc<str>>> = BTreeMap::new();
-            let mut group: Option<(i64, Vec<(usize, std::sync::Arc<str>, Event)>)> = None;
+            // The marks made since the last round -- this round's effects are the next round's due -- join the
+            // waiting pairs. Every subject of a rule whose condition reads what the watcher cannot see is
+            // evaluated, as it always was. The binding a subject is evaluated against is the one its effects are
+            // applied with.
+            let log = std::mem::take(&mut self.state.changed_cells);
+            let (fresh, keep) = self.route_changed(log, &local_of);
+            self.state.changed_cells = keep;
+            for (r, ids) in fresh {
+                pending.entry(r).or_default().extend(ids);
+            }
+            // The binding carries the subject as a slot beside its event, so a condition compiled for its rule's
+            // declared type reads the entity's columns straight from the population (crate::compiled).
+            let entity_slot = self.state.intern("entity");
+            let mut group: Option<(i64, Vec<(usize, Label, std::sync::Arc<str>, Event)>)> = None;
             for (ri, r) in rules.iter().enumerate() {
                 if group.as_ref().is_some_and(|(g, _)| r.group > *g) {
                     break;
                 }
                 let Some(t) = self.state.label(&r.entity_type) else { continue };
-                let names = subjects.entry(t).or_insert_with(|| {
-                    self.state
-                        .entities_of(t)
-                        .into_iter()
-                        .filter(|e| e.active)
-                        .map(|e| self.state.name(e.id))
-                        .collect()
-                });
-                for who in names.iter().cloned() {
+                // Every subject of the type for a fallback rule; the routed ones, in canonical order, for a
+                // watched one.
+                let subjects: Vec<(Label, std::sync::Arc<str>)> = if r.watches.is_none() {
+                    self.state.entities_of(t).into_iter().filter(|e| e.active).map(|e| (e.id, self.state.name(e.id))).collect()
+                } else {
+                    // The waiting pairs of this rule, taken out of the waiting set: a false verdict leaves them,
+                    // a true one returns them with the apply. In canonical order.
+                    let mut ids: Vec<Label> = pending.remove(&ri).unwrap_or_default().into_iter().collect();
+                    {
+                        let space = self.state.labels.read();
+                        ids.sort_by_key(|l| space.rank(*l));
+                    }
+                    ids.into_iter().filter_map(|id| self.state.entities.get(id).filter(|e| e.active).map(|e| (id, self.state.name(e.id)))).collect()
+                };
+                for (who_id, who) in subjects {
                     let b = crate::general::binding(self.state.tick, "stabilization", Value::map([("entity", (&*who).into()), ("rule", r.id.as_str().into())]), vec![who.to_string()]);
-                    if r.condition.eval(&mut self.state, Some(&b)).map_err(|e| NexusError::new(e.code, format!("stabilization {}: {}", r.id, e.message)))? == Value::Bool(true) {
-                        group.get_or_insert_with(|| (r.group, Vec::new())).1.push((ri, who, b));
+                    let slots = [(entity_slot, Cell::Label(who_id))];
+                    let ctx = Ctx { event: Some(&b), slots: &slots };
+                    self.stabilization_evals += 1;
+                    if r.condition.run(&mut self.state, &ctx).map_err(|e| NexusError::new(e.code, format!("stabilization {}: {}", r.id, e.message)))? == Cell::Bool(true) {
+                        group.get_or_insert_with(|| (r.group, Vec::new())).1.push((ri, who_id, who, b));
                     }
                 }
             }
             let Some((_, applies)) = group else { return Ok(committed) };
+            // What applied returns to the waiting set: the rounds that follow re-evaluate it, as stabilization
+            // always has (a rule that keeps applying reaches its max_iterations and aborts the unit).
+            for (ri, who_id, _, _) in &applies {
+                pending.entry(*ri).or_default().insert(*who_id);
+            }
             let mut ops = Vec::new();
-            for (ri, who, b) in &applies {
+            for (ri, _, who, b) in &applies {
                 let r = &rules[*ri];
                 let round = rounds.entry(r.id.clone()).or_insert(0);
                 if *round >= r.max_iterations {
@@ -1158,7 +1253,7 @@ impl World {
                     visibility: PUBLIC.into(),
                 });
             }
-            for (ri, _, _) in &applies {
+            for (ri, _, _, _) in &applies {
                 *rounds.get_mut(&rules[*ri].id).unwrap() += 1;
             }
             // A failed mandatory effect fails the unit.
@@ -4502,6 +4597,7 @@ impl World {
         decision_leases.restore(leases.clone());
         let rules_by_event = index_rules(&content, &st.labels);
         let triggers = index_triggers(&content, &st.labels);
+        let stab_watch = index_stabilization_watch(&content, &st.labels);
         let flags = content_flags(&content);
         // The checkpoint a world is restored from is a recorded frontier of it: a later historical query replays
         // from it with the log after it. What lies before it is not retained here (`query_at_frontier`).
@@ -4512,6 +4608,8 @@ impl World {
             cfg,
             content,
             triggers,
+            stab_watch,
+            stabilization_evals: 0,
             flags,
             state: st,
             journal,
@@ -4887,6 +4985,8 @@ impl World {
             decision_leases: { let mut m = nexus::LeaseManager::new(); m.restore(point.leases.clone()); m },
             rules_by_event: self.rules_by_event.clone(),
             triggers: self.triggers.clone(),
+            stab_watch: self.stab_watch.clone(),
+            stabilization_evals: self.stabilization_evals,
             flags: self.flags.clone(),
             history_checkpoints: BTreeMap::from([((tick, after_inputs as u8), point.clone())]),
             history_cache: std::cell::RefCell::new(None),
@@ -5360,6 +5460,7 @@ impl Provider for World {
         self.state.lay_out(&self.content.entity_types);
         self.rules_by_event = index_rules(&self.content, wire.labels());
         self.triggers = index_triggers(&self.content, wire.labels());
+        self.stab_watch = index_stabilization_watch(&self.content, wire.labels());
     }
 
     fn describe(&self) -> ServiceDescriptor {

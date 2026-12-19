@@ -1228,6 +1228,32 @@ impl<K: Ord, T: Compile> Compile for BTreeMap<K, T> {
     }
 }
 
+/// The attributes a stabilization condition reads of its binding entity, when nothing else it reads can change
+/// between rounds without a write the watcher sees: literals and the binding's own fields are constant, the
+/// binding entity's attributes are watched, and calls and maps over those stay watchable. Anything else -- a
+/// tick, a draw, another entity, a record, a belief, a balance, a dimension, a derived value, a query -- makes
+/// the whole rule the safe fallback that evaluates every subject each round.
+fn stabilization_watches(expr: &Expr) -> Option<Vec<String>> {
+    fn watches(expr: &Expr, out: &mut Vec<String>) -> bool {
+        match expr {
+            Expr::Lit(_) => true,
+            Expr::EventField(p) => !matches!(p.first().map(String::as_str), Some("$tick" | "tick")),
+            Expr::Attr(entity, key) => match entity.as_ref() {
+                Expr::EventField(p) if p.len() == 1 && p[0] == "entity" => {
+                    out.push(key.clone());
+                    true
+                }
+                _ => false,
+            },
+            Expr::Call(_, args) => args.iter().all(|a| watches(a, out)),
+            Expr::MapOf(m) => m.values().all(|a| watches(a, out)),
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    watches(expr, &mut out).then_some(out)
+}
+
 impl Compile for Effect {
     fn compile(&mut self, labels: &Labels) {
         self.args.compile(labels);
@@ -1296,8 +1322,21 @@ impl Content {
         }
         for rule in &mut self.stabilization {
             let rule = std::sync::Arc::make_mut(rule);
-            rule.condition.compile(labels);
+            // A declared entity type's columns, by name: the rule's condition compiles with them, so an attribute
+            // read of its binding entity whose key the type declares is a direct column read (crate::compiled).
+            let slots: Vec<(String, usize)> = self
+                .entity_types
+                .iter()
+                .find(|t| t.id == rule.entity_type)
+                .map(|t| t.attributes.iter().enumerate().map(|(col, (k, _))| (k.clone(), col)).collect())
+                .unwrap_or_default();
+            if slots.is_empty() {
+                rule.condition.compile(labels);
+            } else {
+                rule.condition.compile_stabilization(labels, &slots);
+            }
             rule.effects.compile(labels);
+            rule.watches = stabilization_watches(rule.condition.expr());
         }
         self.invariants.iter_mut().for_each(|i| i.condition.compile(labels));
     }

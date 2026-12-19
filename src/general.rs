@@ -438,6 +438,12 @@ pub struct StabilizationRule {
     pub condition: Code,
     pub effects: Vec<Effect>,
     pub max_iterations: i64,
+    /// Set when the content is compiled: the attributes the condition reads of the binding entity, when nothing
+    /// else it reads can change between rounds without a write the watcher sees. None -- the safe fallback -- when
+    /// it reads anything else: another entity's attribute, a record, a belief, a balance, a dimension, a derived
+    /// value, a query, the tick, or a draw. A fallback rule is evaluated for every subject of its type each
+    /// round, as stabilization always was; a watched rule only for the subjects whose cells changed.
+    pub watches: Option<Vec<String>>,
     pub raw: Value,
 }
 
@@ -469,6 +475,7 @@ impl StabilizationRule {
             condition: Code::parse(v.get("condition").ok_or_else(|| at(bad("condition is required")))?).map_err(at)?,
             effects,
             max_iterations,
+            watches: None,
             raw: v.clone(),
             id,
         })

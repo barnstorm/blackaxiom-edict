@@ -87,6 +87,10 @@ enum Ins {
     /// The top of the stack must be text ("expected a string").
     Text,
     Attr(Label),
+    /// A binding entity's declared column, read straight from its population: the entity comes from the binding
+    /// slot `entity` (a stabilization condition's subject, of the rule's declared type) and the column is the
+    /// one the type declared for the key, known when the program was compiled.
+    BindingAttr { entity: Label, col: usize },
     Derived(Label),
     Balance(Label),
     Rand { stream: u32, bound: i64 },
@@ -134,6 +138,10 @@ pub struct Program {
 struct Compiler<'a> {
     space: &'a mut LabelSpace,
     p: Program,
+    /// The columns of a declared entity type, when the program is a stabilization condition of that type:
+    /// (attribute name, column). An attribute read of the binding entity whose key is declared here compiles to
+    /// a direct column read; all else compiles as it does anywhere.
+    binding: Option<&'a [(String, usize)]>,
 }
 
 impl Compiler<'_> {
@@ -196,6 +204,15 @@ impl Compiler<'_> {
                 }
             }
             Expr::Attr(entity, key) => {
+                if let Some(binding) = self.binding {
+                    if matches!(entity.as_ref(), Expr::EventField(p) if p.len() == 1 && p[0] == "entity") {
+                        if let Some((_, col)) = binding.iter().find(|(k, _)| k == key) {
+                            let entity = self.space.intern("entity");
+                            self.emit(Ins::BindingAttr { entity, col: *col });
+                            return;
+                        }
+                    }
+                }
                 self.expr(entity, d);
                 let key = self.space.intern(key);
                 self.emit(Ins::Attr(key));
@@ -424,7 +441,18 @@ impl Program {
     pub fn compile(expr: &Expr, labels: &Labels) -> Program {
         let p = Program { code: Vec::new(), consts: Vec::new(), texts: Vec::new(), paths: Vec::new(), maps: Vec::new(), queries: Vec::new(), labels: labels.clone() };
         labels.write(|space| {
-            let mut c = Compiler { space, p };
+            let mut c = Compiler { space, p, binding: None };
+            c.expr(expr, 0);
+            c.p
+        })
+    }
+
+    /// Compiles `expr` as a stabilization condition of a declared entity type: an attribute read of the binding
+    /// entity whose key the type declares becomes a direct read of the population's column.
+    pub fn compile_binding(expr: &Expr, labels: &Labels, binding: &[(String, usize)]) -> Program {
+        let p = Program { code: Vec::new(), consts: Vec::new(), texts: Vec::new(), paths: Vec::new(), maps: Vec::new(), queries: Vec::new(), labels: labels.clone() };
+        labels.write(|space| {
+            let mut c = Compiler { space, p, binding: Some(binding) };
             c.expr(expr, 0);
             c.p
         })
@@ -509,6 +537,19 @@ impl Program {
                     let top = pop!();
                     let Some(ent) = id_of(&top, &mut names)?.and_then(|l| st.entities.get(l)) else { return Err(missing(&top, &mut names)) };
                     stack.push(match st.attr_cell(ent, *key) {
+                        Cell::Absent => Cell::Unknown,
+                        cell => cell.clone(),
+                    });
+                }
+                Ins::BindingAttr { entity, col } => {
+                    // The binding carries the subject as a slot; the column is the one the rule's type declared.
+                    let who = ctx.slots.iter().find(|(l, _)| l == entity).and_then(|(_, c)| match c {
+                        Cell::Label(l) => Some(*l),
+                        _ => None,
+                    });
+                    let Some(l) = who else { return Err(precondition("a binding attribute read outside its binding")) };
+                    let Some(ent) = st.entities.get(l) else { return Err(missing(&Cell::Label(l), &mut names)) };
+                    stack.push(match st.binding_cell(ent, *col) {
                         Cell::Absent => Cell::Unknown,
                         cell => cell.clone(),
                     });
@@ -792,6 +833,13 @@ impl Code {
         if !self.program.as_ref().is_some_and(|p| p.is_for(labels)) {
             self.program = Some(Arc::new(Program::compile(&self.expr, labels)));
         }
+    }
+
+    /// Compiles the expression as a stabilization condition of a declared entity type
+    /// (Program::compile_binding): an attribute read of the binding entity whose key the type declares becomes a
+    /// direct read of the population's column, the entity taken from the binding's slot.
+    pub fn compile_stabilization(&mut self, labels: &Labels, slots: &[(String, usize)]) {
+        self.program = Some(Arc::new(Program::compile_binding(&self.expr, labels, slots)));
     }
 
     fn with<R>(&self, st: &mut State, f: impl FnOnce(&Program, &mut State) -> R) -> R {
