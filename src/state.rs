@@ -77,13 +77,17 @@ fn attrs_value(attrs: &Attrs, space: &LabelSpace) -> Value {
     Value::Map(attrs.iter().filter_map(|(k, c)| Some((space.name(*k).into(), c.to_value(space)?))).collect())
 }
 
-/// An entity: a row of the entity table. Its attributes are cells beside the labels of their names; a text among
-/// them is kept as text (no entity type declares which of its attributes hold names).
+/// An entity: a row of the entity table. The attributes its type does not declare are cells beside the labels
+/// of their names, label-sorted; the attributes its type declares live in the type population's columns, and
+/// `row` is the entity's place among them (zero when its type declares none). A text among its own attributes
+/// is kept as text (no entity type declares which of its attributes hold names).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entity {
     pub id: Label,
     pub etype: Label,
     pub attrs: Attrs,
+    /// The entity's row in its type's population, when the type declares attributes.
+    pub row: u32,
     pub active: bool,
     pub created_tick: Tick,
     pub updated_tick: Tick,
@@ -592,6 +596,79 @@ impl Accounts {
     }
 }
 
+static ABSENT_CELL: Cell = Cell::Absent;
+
+/// The rows a chunk of a column holds. A write copies one chunk, so what a write costs does not grow with the
+/// population (EDICT 26).
+const COLUMN_CHUNK: usize = 128;
+
+/// One declared attribute of a population: the cells of the entities of the type, in chunks of rows, indexed by
+/// the entity's row. Shared with every copy of the state; a write copies the one chunk it writes.
+#[derive(Clone, Default)]
+struct Column {
+    chunks: Vec<std::sync::Arc<Vec<Cell>>>,
+}
+
+impl Column {
+    fn cell(&self, row: u32) -> &Cell {
+        self.chunks.get(row as usize / COLUMN_CHUNK).and_then(|c| c.get(row as usize % COLUMN_CHUNK)).unwrap_or(&ABSENT_CELL)
+    }
+
+    fn set(&mut self, row: u32, cell: Cell) {
+        let (chunk, at) = (row as usize / COLUMN_CHUNK, row as usize % COLUMN_CHUNK);
+        while self.chunks.len() <= chunk {
+            self.chunks.push(std::sync::Arc::new(Vec::new()));
+        }
+        let cells = std::sync::Arc::make_mut(&mut self.chunks[chunk]);
+        while cells.len() <= at {
+            cells.push(Cell::Absent);
+        }
+        cells[at] = cell;
+    }
+}
+
+/// The population of one declared entity type: one column per declared attribute, in declaration order, and the
+/// next row a new entity of the type takes. The declared attributes of an entity are the one authoritative copy
+/// in these columns (the entity's own pairs hold only what the type does not declare); the value form of an
+/// entity carries its attributes, so a restore rebuilds the population from them. State, but never saved as
+/// columns: shared through every copy-on-write backup, copied a chunk at a time.
+#[derive(Clone, Default)]
+struct Population {
+    columns: Vec<Column>,
+    next: u32,
+}
+
+impl Population {
+    fn cell(&self, col: usize, row: u32) -> &Cell {
+        self.columns.get(col).map_or(&ABSENT_CELL, |c| c.cell(row))
+    }
+
+    fn set(&mut self, col: usize, row: u32, cell: Cell) {
+        if let Some(c) = self.columns.get_mut(col) {
+            c.set(row, cell);
+        }
+    }
+
+    /// Takes the next row, holding `cells` (one per column) at it.
+    fn take_row(&mut self, cells: &[Cell]) -> u32 {
+        let row = self.next;
+        self.next += 1;
+        for (c, cell) in self.columns.iter_mut().zip(cells) {
+            c.set(row, cell.clone());
+        }
+        row
+    }
+}
+
+/// The declared layout of the content's entity types: for each declared type, its attribute names' labels in
+/// column order, and where each name's column is. Built once when a world is made from the content
+/// (`Content::entity_types`), shared by every copy of the state, never saved and not hashed: the columns are
+/// state, the layout is content.
+#[derive(Default)]
+pub struct EntityLayout {
+    types: table::Trie<(Vec<Label>, table::Trie<usize>)>,
+}
+
 /// The world's state: its own tables, and the label space their names are numbers of.
 #[derive(Clone)]
 pub struct State {
@@ -616,6 +693,13 @@ pub struct State {
     /// saved. What a stabilization rule's or an invariant's entity-type walk reads, instead of asking every
     /// entity.
     entity_types: table::Trie<Sorted<Label>>,
+    /// The populations of the declared entity types: one column of cells per declared attribute, the one
+    /// authoritative copy of the declared attributes.
+    populations: table::Trie<Population>,
+    /// The declared layout of the content's entity types (EntityLayout): attached when a world is made from its
+    /// content, and when a state is restored into one. A state without it (one built by from_value alone) holds
+    /// every attribute on the entity's own pairs, as it always did.
+    entity_layout: std::sync::Arc<EntityLayout>,
     pub accounts: Accounts,
     pub relationships: Keyed<Relationship>,
     pub rng: BTreeMap<String, RngStream>,
@@ -690,6 +774,8 @@ impl State {
             entities: Keyed::default(),
             availability: Default::default(),
             entity_types: Default::default(),
+            populations: Default::default(),
+            entity_layout: Default::default(),
             accounts: Accounts::default(),
             relationships: Keyed::default(),
             rng: BTreeMap::new(),
@@ -739,8 +825,97 @@ impl State {
         self.entities.get(self.label(id)?)
     }
 
+    /// The population of the declared type `etype`, made with `columns` columns when it does not exist yet.
+    fn population_mut(&mut self, etype: Label, columns: usize) -> &mut Population {
+        if self.populations.get(etype.raw()).is_none() {
+            self.populations.insert(etype.raw(), Population { columns: vec![Column::default(); columns], next: 0 });
+        }
+        self.populations.get_mut(etype.raw()).expect("made above")
+    }
+
+    /// The cell of the entity `e`'s attribute `key`: its type's population column at the entity's row when the
+    /// type declares it, the entity's own pairs otherwise.
+    pub(crate) fn attr_cell<'a>(&'a self, e: &'a Entity, key: Label) -> &'a Cell {
+        if let Some((_, slots)) = self.entity_layout.types.get(e.etype.raw()) {
+            if let Some(col) = slots.get(key.raw()) {
+                if let Some(pop) = self.populations.get(e.etype.raw()) {
+                    return pop.cell(*col, e.row);
+                }
+            }
+        }
+        e.attr(key)
+    }
+
+    /// Writes the entity `id`'s attribute `key` -- its type's population column when the type declares it, the
+    /// entity's own pairs otherwise -- and returns what it held.
+    pub(crate) fn set_attr_cell(&mut self, id: Label, key: Label, cell: Cell) -> Cell {
+        let Some(e) = self.entities.get(id) else { return Cell::Absent };
+        let (etype, row) = (e.etype, e.row);
+        let column = self.entity_layout.types.get(etype.raw()).and_then(|(_, slots)| slots.get(key.raw()).copied());
+        if let Some(col) = column {
+            let columns = self.entity_layout.types.get(etype.raw()).map_or(0, |(c, _)| c.len());
+            let pop = self.population_mut(etype, columns);
+            let old = pop.cell(col, row).clone();
+            pop.set(col, row, cell);
+            return old;
+        }
+        match self.entities.get_mut(id) {
+            Some(e) => e.set_attr(key, cell),
+            None => Cell::Absent,
+        }
+    }
+
+    /// Attaches the declared layout of the content's entity types and lays every entity of a declared type into
+    /// its type's population columns: when a world is made from its content, when a state is restored into one,
+    /// and when a state is re-bound to another label space. Entities are taken in the order of their ids' text,
+    /// so the rows a restore assigns are the same every time.
+    pub(crate) fn lay_out(&mut self, defs: &[std::sync::Arc<crate::rules::EntityTypeDef>]) {
+        let mut layout = EntityLayout::default();
+        self.labels.write(|space| {
+            for def in defs {
+                let t = space.intern(&def.id);
+                let mut cols = Vec::new();
+                let mut slots = table::Trie::new();
+                for (name, _) in &def.attributes {
+                    let l = space.intern(name);
+                    slots.insert(l.raw(), cols.len());
+                    cols.push(l);
+                }
+                layout.types.insert(t.raw(), (cols, slots));
+            }
+        });
+        self.entity_layout = std::sync::Arc::new(layout);
+        self.rebuild_populations();
+    }
+
+    /// Moves the declared attributes of every entity of a declared type from its own pairs to its type's
+    /// population columns, assigning rows in the order of the ids' text.
+    fn rebuild_populations(&mut self) {
+        self.populations = table::Trie::new();
+        let ids: Vec<Label> = self.entities.ids().collect();
+        for id in ids {
+            let Some((etype, attrs)) = self.entities.get(id).map(|e| (e.etype, e.attrs.clone())) else { continue };
+            let Some((cols, slots)) = self.entity_layout.types.get(etype.raw()).cloned() else { continue };
+            let mut cells = vec![Cell::Absent; cols.len()];
+            let mut rest: Attrs = Vec::new();
+            for (k, c) in attrs {
+                match slots.get(k.raw()) {
+                    Some(col) => cells[*col] = c,
+                    None => rest.push((k, c)),
+                }
+            }
+            let pop = self.population_mut(etype, cols.len());
+            let row = pop.take_row(&cells);
+            if let Some(e) = self.entities.get_mut(id) {
+                e.attrs = rest;
+                e.row = row;
+            }
+        }
+    }
+
     /// Puts an entity row in place of any row of its id, keeping the type index with it: a row recreated with
-    /// another type leaves the first type's list.
+    /// another type leaves the first type's list. A declared type's declared attributes become the new row's
+    /// cells in the type's population columns; what the type does not declare stays on the entity's own pairs.
     pub(crate) fn put_entity(&mut self, space: &LabelSpace, e: Entity) {
         let (id, etype) = (e.id, e.etype);
         if let Some(old) = self.entities.get(id) {
@@ -749,6 +924,24 @@ impl State {
                     ids.remove_by(&id, |a, b| space.cmp_text(*a, *b));
                 }
             }
+        }
+        let mut e = e;
+        let split = self.entity_layout.types.get(etype.raw()).map(|(cols, slots)| {
+            let mut cells = vec![Cell::Absent; cols.len()];
+            let mut rest: Attrs = Vec::new();
+            for (k, c) in e.attrs.iter() {
+                match slots.get(k.raw()) {
+                    Some(col) => cells[*col] = c.clone(),
+                    None => rest.push((*k, c.clone())),
+                }
+            }
+            (cells, rest)
+        });
+        if let Some((cells, rest)) = split {
+            let columns = self.entity_layout.types.get(etype.raw()).map_or(0, |(c, _)| c.len());
+            let row = self.population_mut(etype, columns).take_row(&cells);
+            e.attrs = rest;
+            e.row = row;
         }
         self.entities.insert(space, id, e);
         match self.entity_types.get_mut(etype.raw()) {
@@ -777,9 +970,11 @@ impl State {
     }
 
     /// The attribute `key` of the entity `id`, as a value: `None` when the entity or the attribute is not there.
+    /// A declared attribute is read from its population's column (crate::rules).
     pub fn attr(&self, id: &str, key: &str) -> Option<Value> {
         let space = self.labels.read();
-        self.entities.get(space.find(id)?)?.attr(space.find(key)?).to_value(&space)
+        let e = self.entities.get(space.find(id)?)?;
+        self.attr_cell(e, space.find(key)?).to_value(&space)
     }
 
     /// The attribute `key` of the entity `id`. Panics when either is not there: for a test that knows they are.
@@ -787,11 +982,27 @@ impl State {
         self.attr(id, key).unwrap_or_else(|| panic!("{id} has no attribute {key}"))
     }
 
-    /// Every attribute of the entity `id`, by name.
+    /// Every attribute of the entity `id`, by name: its type's declared columns and its own pairs alike.
     pub fn attrs(&self, id: &str) -> Option<BTreeMap<nexus::Text, Value>> {
         let space = self.labels.read();
         let e = self.entities.get(space.find(id)?)?;
-        Some(e.attrs.iter().filter_map(|(k, c)| Some((space.name(*k).into(), c.to_value(&space)?))).collect())
+        Some(self.attrs_map(e, &space))
+    }
+
+    /// The entity's attributes as their map form: its type's population columns and its own pairs alike, as the
+    /// value form always held them.
+    pub(crate) fn attrs_map(&self, e: &Entity, space: &LabelSpace) -> BTreeMap<nexus::Text, Value> {
+        let mut m: BTreeMap<nexus::Text, Value> = e.attrs.iter().filter_map(|(k, c)| Some((space.name(*k).into(), c.to_value(space)?))).collect();
+        if let Some((cols, _)) = self.entity_layout.types.get(e.etype.raw()) {
+            if let Some(pop) = self.populations.get(e.etype.raw()) {
+                for (col, key) in cols.iter().enumerate() {
+                    if let Some(v) = pop.cell(col, e.row).to_value(space) {
+                        m.insert(space.name(*key).into(), v);
+                    }
+                }
+            }
+        }
+        m
     }
 
     /// What the account `id` holds of `resource`. Panics when there is no such account: for a test that knows it.
@@ -1097,7 +1308,7 @@ impl State {
         m.insert("next_sched".into(), (self.next_sched as i64).into());
         {
             let space = self.labels.read();
-            m.insert("entities".into(), Value::Map(self.entities.iter().map(|e| (space.name(e.id).into(), entity_value(e, &space))).collect()));
+            m.insert("entities".into(), Value::Map(self.entities.iter().map(|e| (space.name(e.id).into(), self.entity_value(e, &space))).collect()));
             m.insert("accounts".into(), Value::Map(self.accounts.iter().map(|a| (space.name(a.id).into(), account_value(a, &space))).collect()));
             m.insert("relationships".into(), Value::Map(self.relationships.iter().map(|r| (space.name(r.id).into(), relationship_value(r, &space))).collect()));
         }
@@ -1339,6 +1550,8 @@ fn list_of<'a>(v: &'a Value, k: &str) -> Result<&'a [Value]> {
 }
 
 /// An entity as its text form (EDICT 6.4, 8.1): what a checkpoint, the state hash and a query's answer hold.
+/// The state's own method (`State::entity_value`) reads a declared type's population columns as well; this, the
+/// pairs alone, is for a state with no layout.
 pub fn entity_value(e: &Entity, space: &LabelSpace) -> Value {
     Value::map([
         ("id", space.name(e.id).into()),
@@ -1351,14 +1564,46 @@ pub fn entity_value(e: &Entity, space: &LabelSpace) -> Value {
     ])
 }
 
+impl State {
+    /// An entity as its text form, its type's population columns and its own pairs alike: what a checkpoint,
+    /// the state hash and a query's answer hold, the same form as before any type was declared.
+    pub fn entity_value(&self, e: &Entity, space: &LabelSpace) -> Value {
+        Value::map([
+            ("id", space.name(e.id).into()),
+            ("type", space.name(e.etype).into()),
+            ("attrs", Value::Map(self.attrs_map(e, space).into())),
+            ("active", e.active.into()),
+            ("created_tick", e.created_tick.into()),
+            ("updated_tick", e.updated_tick.into()),
+            ("revision", (e.revision as i64).into()),
+        ])
+    }
+
+    /// An entity as an observer may read it: its text form, without the attributes named `private.` for one who
+    /// is not privileged.
+    pub fn entity_projection(&self, e: &Entity, space: &LabelSpace, privileged: bool) -> Value {
+        let mut v = self.entity_value(e, space);
+        if !privileged {
+            if let Value::Map(m) = &mut v {
+                if let Some(Value::Map(a)) = m.get_mut("attrs") {
+                    a.retain(|k, _| !k.starts_with("private."));
+                }
+            }
+        }
+        v
+    }
+}
+
 fn entity_from(id: Label, v: &Value, space: &mut LabelSpace) -> Result<Entity> {
     if req_str(v, "id")? != space.name(id) {
         return Err(bad("an entity is kept under its own id"));
     }
+    // The row is set when the state is laid out into its populations (State::lay_out).
     Ok(Entity {
         id,
         etype: space.intern(&req_str(v, "type")?),
         attrs: attrs_of(map_of(v, "attrs")?, space),
+        row: 0,
         active: req(v, "active")?.as_bool().ok_or_else(|| bad("active must be bool"))?,
         created_tick: req_int(v, "created_tick")?,
         updated_tick: req_int(v, "updated_tick")?,
@@ -1447,8 +1692,8 @@ fn relationship_from(id: Label, v: &Value, space: &mut LabelSpace) -> Result<Rel
     })
 }
 
-/// An entity as an observer may read it: its text form, without the attributes named `private.` for one who is
-/// not privileged.
+/// An entity as an observer may read it, its pairs alone: the state's own method
+/// (`State::entity_projection`) reads a declared type's population columns as well.
 pub fn entity_projection(e: &Entity, space: &LabelSpace, privileged: bool) -> Value {
     let mut v = entity_value(e, space);
     if !privileged {

@@ -334,8 +334,8 @@ pub fn apply_simultaneous_attr_writes(s: &mut State, writes: &[(String, String, 
     let tick = s.tick;
     for (ent, key, val) in writes {
         let (label, key) = (s.intern(ent), s.intern(key));
-        let e = s.entities.get_mut(label).unwrap();
-        e.set_attr(key, crate::table::plain(val));
+        s.set_attr_cell(label, key, crate::table::plain(val));
+        let e = s.entities.get_mut(label).expect("written above");
         e.updated_tick = tick;
         e.revision += 1;
     }

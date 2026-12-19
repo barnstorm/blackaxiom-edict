@@ -508,7 +508,7 @@ impl Program {
                 Ins::Attr(key) => {
                     let top = pop!();
                     let Some(ent) = id_of(&top, &mut names)?.and_then(|l| st.entities.get(l)) else { return Err(missing(&top, &mut names)) };
-                    stack.push(match ent.attr(*key) {
+                    stack.push(match st.attr_cell(ent, *key) {
                         Cell::Absent => Cell::Unknown,
                         cell => cell.clone(),
                     });
@@ -516,7 +516,7 @@ impl Program {
                 Ins::Derived(field) => {
                     let top = pop!();
                     let Some(ent) = id_of(&top, &mut names)?.and_then(|l| st.entities.get(l)) else { return Err(missing(&top, &mut names)) };
-                    match ent.attr(*field).as_int() {
+                    match st.attr_cell(ent, *field).as_int() {
                         None => stack.push(Cell::Unknown),
                         Some(base) => {
                             let space = names.space();

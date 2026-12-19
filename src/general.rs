@@ -61,7 +61,7 @@ fn transition(m: String) -> NexusError {
     NexusError::new(ErrorCode::InvalidTransition, m)
 }
 
-fn only(v: &Value, form: &str, allowed: &[&str]) -> Result<()> {
+pub(crate) fn only(v: &Value, form: &str, allowed: &[&str]) -> Result<()> {
     let m = v.as_map().ok_or_else(|| bad(&format!("{form} must be an object")))?;
     if let Some(k) = m.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(bad(&format!("{form}: unknown field {k:?} (a {form} holds {})", allowed.join(", "))));

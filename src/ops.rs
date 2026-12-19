@@ -366,7 +366,7 @@ pub fn apply_from(
                 let label = space.intern(&id);
                 let mut cells: Attrs = attrs.iter().map(|(k, v)| (space.intern(k), plain(v))).collect();
                 cells.sort_by_key(|(k, _)| *k);
-                let e = Entity { id: label, etype: space.intern(etype), attrs: cells, active: true, created_tick: tick, updated_tick: tick, revision: 1 };
+                let e = Entity { id: label, etype: space.intern(etype), attrs: cells, row: 0, active: true, created_tick: tick, updated_tick: tick, revision: 1 };
                 s.put_entity(space, e);
                 s.availability.wrote(label);
             });
@@ -379,9 +379,11 @@ pub fn apply_from(
         Op::SetAttr { entity, key, value } => {
             let label = active_entity(s, entity)?;
             let key_label = s.intern(key);
-            let e = s.entities.get_mut(label).expect("found above");
+            // A declared attribute is written to its population's column; an undeclared one to the entity's
+            // own pairs (crate::state).
             let new = plain(value);
-            let old = e.set_attr(key_label, new.clone());
+            let old = s.set_attr_cell(label, key_label, new.clone());
+            let e = s.entities.get_mut(label).expect("found above");
             e.updated_tick = tick;
             e.revision += 1;
             let names = s.labels.read();

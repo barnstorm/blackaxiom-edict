@@ -3,6 +3,7 @@
 use crate::ops::{Op, COMMAND_TYPES, EMIT};
 use crate::state::{bad, State};
 use nexus::message::req_str;
+use crate::general::only;
 pub use crate::compiled::Code;
 use nexus::{json, ErrorCode, Event, Labels, NexusError, QualifiedId, Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -802,10 +803,56 @@ fn parse_condition(v: &Value) -> Result<ConditionDef> {
     Ok(ConditionDef { id, when, terminal, raw: v.clone() })
 }
 
+/// The kind an entity type declares one of its attributes to hold (authoring's `string`, `int`, `bool`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrKind {
+    Str,
+    Int,
+    Bool,
+}
+
+/// A declared entity type (spec 24.1: content packs may define entity types): its attributes, in declaration
+/// order, each with the kind the authoring declared. The population of a type shares one column of cells per
+/// declared attribute, indexed by the entity's row (crate::state); an attribute the type does not declare stays
+/// on the entity's own pairs, as it always was. A value is not refused for disagreeing with the declared kind:
+/// the type is an authoring contract, the engine stores what it is given.
+#[derive(Clone, Debug)]
+pub struct EntityTypeDef {
+    pub id: String,
+    pub attributes: Vec<(String, AttrKind)>,
+    pub raw: Value,
+}
+
+impl EntityTypeDef {
+    pub fn parse(v: &Value) -> Result<EntityTypeDef> {
+        let id = req_str(v, "id")?;
+        QualifiedId::parse(&id)?;
+        only(v, "entity type", &["id", "attributes"])?;
+        let mut attributes = Vec::new();
+        for a in v.get("attributes").and_then(Value::as_list).unwrap_or(&[]) {
+            let key = req_str(a, "key")?;
+            only(a, "attribute", &["key", "type"])?;
+            let kind = match req_str(a, "type")?.as_str() {
+                "string" => AttrKind::Str,
+                "int" => AttrKind::Int,
+                "bool" => AttrKind::Bool,
+                other => return Err(bad(&format!("attribute {key} of {id} is a string, int or bool, not {other:?}"))),
+            };
+            if attributes.iter().any(|(k, _)| k == &key) {
+                return Err(bad(&format!("entity type {id} declares attribute {key} twice")));
+            }
+            attributes.push((key, kind));
+        }
+        Ok(EntityTypeDef { id, attributes, raw: v.clone() })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Content {
     pub resources: BTreeSet<String>,
     pub resource_defs: BTreeMap<String, ResourceDef>,
+    /// The declared entity types, in id order. Each is shared, as the rule and action definitions are.
+    pub entity_types: Vec<std::sync::Arc<EntityTypeDef>>,
     /// The rule definitions, in (priority, id) order. Each is shared: a world that fires a rule holds the
     /// definition while it writes the state, without copying it.
     pub rules: Vec<std::sync::Arc<Rule>>,
@@ -980,6 +1027,18 @@ impl Content {
         Ok(())
     }
 
+    /// Validates and registers a declared entity type: the columns the population of the type shares. Rejects
+    /// duplicate ids and duplicate attribute keys.
+    pub fn add_entity_type(&mut self, def: &Value) -> Result<()> {
+        let t = EntityTypeDef::parse(def)?;
+        if self.entity_types.iter().any(|x| x.id == t.id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("duplicate entity type {}", t.id)));
+        }
+        self.entity_types.push(std::sync::Arc::new(t));
+        self.entity_types.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(())
+    }
+
     /// Validates and registers a rule definition. Rejects duplicates and unknown effect types.
     pub fn add_rule(&mut self, def: &Value) -> Result<()> {
         let r = Rule::parse(def)?;
@@ -996,7 +1055,7 @@ impl Content {
     pub fn from_manifest(v: &Value) -> Result<Content> {
         let m = v.as_map().ok_or_else(|| bad("content must be an object"))?;
         for k in m.keys() {
-            if !matches!(k.as_str(), "resources" | "resource_defs" | "rules" | "actions" | "projections" | "conditions" | "intent_order" | "witnessed_events" | "reports" | "collections" | "procedures" | "stabilization" | "invariants") {
+            if !matches!(k.as_str(), "resources" | "resource_defs" | "entity_types" | "rules" | "actions" | "projections" | "conditions" | "intent_order" | "witnessed_events" | "reports" | "collections" | "procedures" | "stabilization" | "invariants") {
                 return Err(bad(&format!("unknown content section {k:?}")));
             }
         }
@@ -1037,6 +1096,9 @@ impl Content {
             c.witnessed_events.insert(t.as_str().filter(|t| !t.is_empty()).ok_or_else(|| bad("witnessed_events must hold event type names"))?.to_string());
         }
         // Addendum 01's declarative sections: each is optional, and content without them loads as before.
+        for d in list("entity_types")? {
+            c.add_entity_type(d)?;
+        }
         for d in list("collections")? {
             c.add_collection_def(d)?;
         }
@@ -1058,6 +1120,10 @@ impl Content {
         rules.sort();
         let mut m = BTreeMap::new();
         m.insert("resources".into(), Value::List(self.resources.iter().map(|r| r.as_str().into()).collect()));
+        // Left out when empty, so content written before the section existed keeps its hash.
+        if !self.entity_types.is_empty() {
+            m.insert("entity_types".into(), Value::List(self.entity_types.iter().map(|d| d.raw.clone()).collect()));
+        }
         m.insert("rules".into(), Value::List(rules.into_iter().map(|(_, v)| v.clone()).collect()));
         if !self.resource_defs.is_empty() {
             m.insert(

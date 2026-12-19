@@ -7,7 +7,7 @@ use nexus::{Cell, Label};
 use crate::module::{Batch, Module, ModuleContext, ModuleRegistry};
 use crate::ops::{self, Op, COMMAND_TYPES, EMIT};
 use crate::rules::Content;
-use crate::state::{self, account_projection, bad, entity_projection, relationship_projection, Phase, State};
+use crate::state::{self, account_projection, bad, relationship_projection, Phase, State};
 use nexus::message::{req, req_int, req_str};
 use nexus::{
     cap, json, ErrorCode, Event, Frontier, Intent, NexusError, Observer, Provider, Receipt, Result, ServiceDescriptor, Status, Tick, Value,
@@ -778,8 +778,9 @@ impl World {
     /// compiled for that space here, once (`Content::compile`).
     pub fn create_in(cfg: WorldConfig, mut content: Content, labels: nexus::Labels) -> Result<World> {
         nexus::QualifiedId::parse(&format!("edict:{}", cfg.world_id))?;
-        let state = State::new_in(&cfg.world_id, cfg.seed, labels);
+        let mut state = State::new_in(&cfg.world_id, cfg.seed, labels);
         content.compile(&state.labels);
+        state.lay_out(&content.entity_types);
         let rules_by_event = index_rules(&content, &state.labels);
         let triggers = index_triggers(&content, &state.labels);
         let flags = content_flags(&content);
@@ -3522,7 +3523,7 @@ impl World {
                 projection.entities.iter().flat_map(|e| e.attrs.iter().filter(|(k, _)| space.name(*k).starts_with("private.")).filter_map(|(k, c)| Some((e.id, *k, c.to_value(&space)?))).collect::<Vec<_>>()).collect()
             };
             for (id, k, v) in private {
-                changed.entities.get_mut(id).unwrap().set_attr(k, crate::table::plain(&flip(&v)));
+                changed.set_attr_cell(id, k, crate::table::plain(&flip(&v)));
             }
         }
         let caps: Vec<String> = self.state.rec("individuals", actor).and_then(|r| r.get("capabilities")).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -3866,7 +3867,7 @@ impl World {
             "entity" => {
                 let id = req_str(query, "id")?;
                 let e = self.state.entity(&id).ok_or_else(|| state::unknown(&id))?;
-                items.push(entity_projection(e, &self.state.labels.read(), privileged));
+                items.push(self.state.entity_projection(e, &self.state.labels.read(), privileged));
             }
             "account" => {
                 let id = req_str(query, "id")?;
@@ -3878,7 +3879,7 @@ impl World {
                 let space = self.state.labels.read();
                 for e in self.state.entities.iter() {
                     if (e.active || archived) && opt("type").map_or(true, |t| t == space.name(e.etype)) {
-                        items.push(entity_projection(e, &space, privileged));
+                        items.push(self.state.entity_projection(e, &space, privileged));
                     }
                 }
             }
@@ -3979,7 +3980,7 @@ impl World {
                 let found = self.state.entity(&id).ok_or_else(|| state::unknown(&id))?;
                 let ind = self.state.rec("individuals", &id).cloned().unwrap_or(Value::Null);
                 let space = self.state.labels.read();
-                let e = entity_projection(found, &space, privileged);
+                let e = self.state.entity_projection(found, &space, privileged);
                 let accts: Vec<Value> = self.state.accounts.iter().filter(|a| a.owner == found.id).map(|a| account_projection(a, &space)).collect();
                 drop(space);
                 items.push(Value::map([("entity", e), ("individual", ind), ("accounts", Value::List(accts))]));
@@ -4404,6 +4405,7 @@ impl World {
         }
         let mut st = State::from_value_in(&state_value, &content.resource_defs, labels)?;
         content.compile(&st.labels);
+        st.lay_out(&content.entity_types);
         let journal = req(checkpoint, "journal")?
             .as_list()
             .ok_or_else(|| bad("journal must be a list"))?
@@ -5299,6 +5301,7 @@ impl Provider for World {
         }
         self.history_cache.get_mut().take();
         self.content.compile(wire.labels());
+        self.state.lay_out(&self.content.entity_types);
         self.rules_by_event = index_rules(&self.content, wire.labels());
         self.triggers = index_triggers(&self.content, wire.labels());
     }
