@@ -1,5 +1,6 @@
 //! Authoritative world state records and their canonical value forms.
 
+mod availability;
 use crate::table::{self, plain, Keyed, Kind, Sorted, Table, DECLS};
 use nexus::message::{req, req_int, req_str};
 use nexus::{Cell, ErrorCode, Intent, Label, LabelSpace, Labels, NexusError, Receipt, Result, Tick, Value};
@@ -610,6 +611,7 @@ pub struct State {
     /// transaction keeps a copy to roll back to, so what a transaction costs is what it writes, not what the world
     /// holds (EDICT 17, 26).
     pub entities: Keyed<Entity>,
+    pub(crate) availability: availability::Availability,
     pub accounts: Accounts,
     pub relationships: Keyed<Relationship>,
     pub rng: BTreeMap<String, RngStream>,
@@ -682,6 +684,7 @@ impl State {
             next_event_seq: 1,
             next_sched: 1,
             entities: Keyed::default(),
+            availability: Default::default(),
             accounts: Accounts::default(),
             relationships: Keyed::default(),
             rng: BTreeMap::new(),
@@ -893,6 +896,8 @@ impl State {
     /// The collection `coll`, writable, created when it does not exist. A write copies the row written and the path
     /// to it when a backup (a [`State::clone`]) shares them.
     pub fn collection_mut(&mut self, coll: &str) -> Collection<'_> {
+        // Bulk replacement can remove arbitrary individuals. Require a fresh baseline.
+        if coll == "individuals" { self.availability = Default::default(); }
         if coll == "dimensions" || coll == "relationship_dimensions" {
             // Nothing in src/ writes these two collections through this door today: they are written by
             // `put_new` and `update`, which bring the dimension table up to date themselves. A write through
@@ -933,6 +938,7 @@ impl State {
         let table = &mut Arc::make_mut(&mut self.tables)[t];
         table.put(&self.labels, id, &Value::Map(m.into()));
         if let Some(label) = self.label(id) {
+            if t == table::individuals::T { self.availability.wrote(label); }
             self.dims_follow(t, label);
         }
     }
@@ -948,6 +954,9 @@ impl State {
         let revision = row.int(table::REVISION).unwrap_or(0);
         fields.push(("updated_tick", tick.into()));
         fields.push(("revision", (revision + 1).into()));
+        if t == table::individuals::T && fields.iter().any(|(k, _)| *k == "status") {
+            self.availability.wrote(label);
+        }
         table.write_fields(&self.labels, label, fields);
         self.dims_follow(t, label);
     }

@@ -368,6 +368,7 @@ pub fn apply_from(
                 cells.sort_by_key(|(k, _)| *k);
                 let e = Entity { id: label, etype: space.intern(etype), attrs: cells, active: true, created_tick: tick, updated_tick: tick, revision: 1 };
                 s.entities.insert(space, label, e);
+                s.availability.wrote(label);
             });
             Ok(vec![pending(
                 "entity.created",
@@ -379,15 +380,20 @@ pub fn apply_from(
             let label = active_entity(s, entity)?;
             let key_label = s.intern(key);
             let e = s.entities.get_mut(label).expect("found above");
-            let previous = e.set_attr(key_label, plain(value));
+            let new = plain(value);
+            let old = e.set_attr(key_label, new.clone());
             e.updated_tick = tick;
             e.revision += 1;
-            let previous = previous.value_or_unknown(&s.labels.read());
-            Ok(vec![pending(
-                "entity.attribute_set",
-                &[entity],
-                Value::map([("entity", entity.as_str().into()), ("key", key.as_str().into()), ("value", value.clone()), ("previous", previous)]),
-            )])
+            let names = s.labels.read();
+            let previous = old.value_or_unknown(&names);
+            let mut payload = Value::map([("entity", entity.as_str().into()), ("key", key.as_str().into()), ("value", value.clone()), ("previous", previous)]);
+            if old != new {
+                let change = nexus::Change { subject: label, field: key_label, old, new };
+                if let Value::Map(fields) = &mut payload {
+                    fields.insert(nexus::CHANGES_KEY.into(), Value::List(vec![change.to_value(&names)]));
+                }
+            }
+            Ok(vec![pending("entity.attribute_set", &[entity], payload)])
         }
         Op::ArchiveEntity { entity, transfer_to } => {
             let label = active_entity(s, entity)?;
@@ -458,6 +464,7 @@ pub fn apply_from(
             }
             let e = s.entities.get_mut(label).expect("active above");
             e.active = false;
+            s.availability.wrote(label);
             e.updated_tick = tick;
             e.revision += 1;
             events.push(pending("entity.archived", &[entity], Value::map([("id", entity.as_str().into())])));

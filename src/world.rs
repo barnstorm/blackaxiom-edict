@@ -5262,6 +5262,15 @@ impl nexus::Checkpoint for World {
 }
 
 impl Provider for World {
+    fn entity_hooks(&self, after: Option<nexus::HookCursor>, at: Option<&Frontier>, _observer: &Observer, labels: &nexus::Labels) -> Option<nexus::EntityHooks> {
+        // EntityAvailable and EntitiesOfType are public projections. Never
+        // answer for a historical view with the current world's change keys.
+        if !self.state.labels.same_space(labels) || at.is_some_and(|f| f != &self.frontier()) {
+            return None;
+        }
+        Some(self.state.availability.since(after))
+    }
+
     fn join_wire(&mut self, wire: &nexus::Wire) {
         if self.state.labels.same_space(wire.labels()) { return; }
         // Joining is a load boundary. Keep hooks, modules, leases, journal

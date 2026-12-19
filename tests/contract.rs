@@ -242,3 +242,38 @@ fn a_replay_from_a_checkpoint_in_the_tick_of_a_withdrawal_and_its_retry_reaches_
         assert_eq!(replayed.state().balance("account:a", "example:food"), retry, "{case}");
     }
 }
+
+#[test]
+fn entity_hooks_follow_committed_role_answers_and_attribute_writes() {
+    let labels = nexus::Labels::default();
+    let mut w = World::create_in(WorldConfig::new("w1", 7), Content::default(), labels.clone()).unwrap();
+    let observer = Observer::unrestricted("test");
+    let baseline = w.entity_hooks(None, None, &observer, &labels).unwrap().through;
+    let id = "ind:alice";
+    w.submit_command(&cmd("c1", "core:create_individual", Value::map([("id", id.into()), ("display_name", "Alice".into())]))).unwrap();
+    assert!(w.entity_hooks(Some(baseline), None, &observer, &labels).unwrap().changed.unwrap().is_empty());
+    w.step().unwrap();
+    let created = w.entity_hooks(Some(baseline), None, &observer, &labels).unwrap();
+    let key = nexus::HookKey::subject(labels.find(id).unwrap());
+    assert_eq!(created.changed.unwrap(), [key]);
+    let old = w.frontier();
+    w.submit_command(&cmd("c2", "core:set_availability", Value::map([("individual", id.into()), ("status", "unavailable".into())]))).unwrap();
+    w.step().unwrap();
+    assert!(w.entity_hooks(Some(baseline), Some(&old), &observer, &labels).is_none());
+    assert!(w.entity_hooks(Some(baseline), None, &observer, &nexus::Labels::default()).is_none());
+    let moved = w.entity_hooks(Some(created.through), None, &observer, &labels).unwrap();
+    assert_eq!(moved.changed.unwrap(), [key]);
+    for (op, value) in [("c3", 4_i64), ("c4", 7), ("c5", 7)] {
+        w.submit_command(&cmd(op, "core:set_attr", Value::map([("entity", id.into()), ("key", "rank".into()), ("value", value.into())]))).unwrap();
+        w.step().unwrap();
+    }
+    assert!(w.entity_hooks(Some(moved.through), None, &observer, &labels).unwrap().changed.unwrap().is_empty());
+    let changes: Vec<_> = w.events().iter().filter(|e| e.event_type == "entity.attribute_set")
+        .filter_map(|e| e.payload.get(nexus::CHANGES_KEY)?.as_list()?.first()).collect();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].get("subject").and_then(Value::as_str), Some(id));
+    assert_eq!(changes[0].get("field").and_then(Value::as_str), Some("rank"));
+    assert!(changes[0].get("old").is_none());
+    assert_eq!(changes[1].get("old"), Some(&4_i64.into()));
+    assert_eq!(changes[1].get("new"), Some(&7_i64.into()));
+}
