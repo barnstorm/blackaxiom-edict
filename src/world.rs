@@ -313,6 +313,7 @@ fn boundary_log_entry(requests: &[Intent], work_limit: Option<u64>, tick: Tick, 
 /// frontier of that tick is the state its tick left, before the input, and each replay of one already applied
 /// changes nothing.
 pub const CANCEL_COMMAND: &str = "core:cancel_command";
+const ACK_RECEIPTS: &str = "core:ack_receipts";
 pub const DECISION_OUTPUTS: &str = "core:decision_outputs";
 pub const HOST_TRIGGER: &str = "core:trigger_host_rules";
 pub const SCHEDULE_WORK: &str = "core:schedule_work";
@@ -331,6 +332,7 @@ fn between_ticks(action_type: &str) -> bool {
     matches!(
         action_type,
         RESOLVE_BOUNDARY
+            | ACK_RECEIPTS
             | CANCEL_COMMAND
             | HOST_TRIGGER
             | SCHEDULE_WORK
@@ -986,6 +988,10 @@ impl World {
                 } else {
                     Receipt::rejected(&r.operation_id, &NexusError::new(ErrorCode::DuplicateConflict, format!("{} reused with a different payload", r.operation_id)))
                 });
+                continue;
+            }
+            if let Err(e) = self.check_retired(&r.operation_id) {
+                receipts.push(Receipt::rejected(&r.operation_id, &e));
                 continue;
             }
             let receipt = match self.admit_boundary(r) {
@@ -1812,6 +1818,7 @@ impl World {
             }
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} reused with a different payload", intent.operation_id)));
         }
+        self.check_retired(&intent.operation_id)?;
         if intent.operation_id.is_empty() {
             return Err(bad("operation_id must not be empty"));
         }
@@ -1903,7 +1910,50 @@ impl World {
         Ok(tick)
     }
 
+    /// The owner of a numbered operation stream confirms delivery of these
+    /// terminal answers and promises never to issue missing lower numbers.
+    /// Keep the last `keep` acknowledged answers in delivery order. Unacknowledged
+    /// receipts (even below the watermark) keep their exact retry semantics.
+    /// Once closed, a number can never be executed again, even after restore.
+    pub fn acknowledge_receipts(&mut self, ids: &[String], keep: usize) -> Result<()> {
+        self.acknowledge_receipts_with_pending(ids, keep, &[])
+    }
+
+    /// As above, except that the producer supplies the complete set of
+    /// allocated numbers it has yet to submit (e.g. work held by an executor).
+    /// Keep supplying those ids until submitted or intentionally abandoned.
+    pub fn acknowledge_receipts_with_pending(&mut self, ids: &[String], keep: usize, pending: &[String]) -> Result<()> {
+        let count = i64::try_from(keep).map_err(|_| bad("receipt window too large"))?;
+        let mut accepted = Vec::new();
+        for id in ids {
+            if state::receipt_sequence(id).is_none() { return Err(bad("expected a numbered operation id")); }
+            if self.state.receipts.retired(id) { continue; }
+            let st = self.state.receipts.get(id).ok_or_else(|| state::unknown(id))?;
+            if !st.receipt.status.is_terminal() {
+                return Err(NexusError::new(ErrorCode::PreconditionFailed, "receipt is still in flight"));
+            }
+            accepted.push(id.clone());
+        }
+        if accepted.is_empty() && self.state.receipts.recent_len() <= keep { return Ok(()); }
+        self.state.receipts.acknowledge(&accepted, keep, pending);
+        let tick = self.state.tick;
+        self.log_input(ACK_RECEIPTS, Value::map([
+            ("ids", Value::List(accepted.into_iter().map(Value::from).collect())),
+            ("pending", Value::List(pending.iter().map(|id| id.as_str().into()).collect())),
+            ("keep", count.into()),
+        ]), tick, tick);
+        Ok(())
+    }
+
+    fn check_retired(&self, id: &str) -> Result<()> {
+        if self.state.receipts.retired(id) {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("receipt for {id} is outside the acknowledged retry window")));
+        }
+        Ok(())
+    }
+
     pub fn command_status(&self, operation_id: &str) -> Result<Receipt> {
+        self.check_retired(operation_id)?;
         self.state.receipts.get(operation_id).map(|s| s.receipt.clone()).ok_or_else(|| state::unknown(operation_id))
     }
 
@@ -1999,6 +2049,11 @@ impl World {
     /// If `due_tick == current tick` and `phase` has already passed (or the tick already completed),
     /// the work is automatically scheduled for `due_tick + 1`.
     pub fn schedule_work(&mut self, due_tick: Tick, phase: Phase, priority: i64, intent: Intent) -> Result<Receipt> {
+        if let Some(st) = self.state.receipts.get(&intent.operation_id) {
+            if st.payload_hash == intent.payload_hash() { return Ok(st.receipt.clone()); }
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} reused with a different payload", intent.operation_id)));
+        }
+        self.check_retired(&intent.operation_id)?;
         if due_tick < self.state.tick {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("due_tick {due_tick} is in the past")));
         }
@@ -2490,7 +2545,7 @@ impl World {
             // The intent's cause (spec 15.1): an intent naming an event that is not committed is rejected like any
             // other invalid intent, with a receipt.
             let causes = self.causes_of(&ai.parameters);
-            let outcome = if self.state.receipts.contains_key(&ai.intent_id) {
+            let outcome = if self.state.receipts.contains_key(&ai.intent_id) || self.state.receipts.retired(&ai.intent_id) {
                 Err(NexusError::new(ErrorCode::DuplicateConflict, format!("intent id {} was already used", ai.intent_id)))
             } else if domain::explicitly_denied(&self.state, &ai.actor_id, &ai.action_id) {
                 Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is denied {}", ai.actor_id, ai.action_id)))
@@ -4509,7 +4564,9 @@ impl World {
     pub fn export_checkpoint_after(&self, unread_from: u64) -> Value {
         let mut body = BTreeMap::new();
         let compact = self.retention_ticks.is_some() || self.journal_base != 0;
-        body.insert("format_version".into(), Value::Int(if compact { state::RETAINED_FORMAT_VERSION } else { state::FORMAT_VERSION }));
+        let ack = self.state.receipts.acknowledged();
+        let compact = compact || ack;
+        body.insert("format_version".into(), Value::Int(if ack { state::ACK_FORMAT_VERSION } else if compact { state::RETAINED_FORMAT_VERSION } else { state::FORMAT_VERSION }));
         body.insert("engine_version".into(), state::ENGINE_VERSION.into());
         body.insert("world_id".into(), self.cfg.world_id.as_str().into());
         body.insert("tick".into(), self.state.tick.into());
@@ -4623,8 +4680,8 @@ impl World {
             return Err(bad("checkpoint checksum mismatch"));
         }
         let version = req_int(checkpoint, "format_version")?;
-        if version > state::RETAINED_FORMAT_VERSION || version < 1 {
-            return Err(incompatible(&format!("unsupported checkpoint format version {version} (supported 1..={})", state::RETAINED_FORMAT_VERSION)));
+        if version > state::ACK_FORMAT_VERSION || version < 1 {
+            return Err(incompatible(&format!("unsupported checkpoint format version {version} (supported 1..={})", state::ACK_FORMAT_VERSION)));
         }
         if version == state::RETAINED_FORMAT_VERSION && checkpoint.get("retention_ticks").is_none() && checkpoint.get("journal_base").is_none() {
             return Err(incompatible("checkpoint format 5 requires a retention window or a retained journal suffix"));
@@ -4638,7 +4695,10 @@ impl World {
             return Err(incompatible(&format!("content manifest {} differs from checkpoint {cp_content}", content.manifest_hash())));
         }
         let mut state_value = req(checkpoint, "state")?.clone();
-        if version == state::RETAINED_FORMAT_VERSION {
+        if (version == state::ACK_FORMAT_VERSION) != state_value.get("receipt_ack").is_some() {
+            return Err(incompatible("receipt acknowledgements require checkpoint format 6"));
+        }
+        if version >= state::RETAINED_FORMAT_VERSION {
             state::expand_receipts(&mut state_value)?;
         }
         if json::hash(&state_value) != req_str(checkpoint, "state_hash")? {
@@ -4811,6 +4871,15 @@ impl World {
                 self.recorded_decisions.entry(tick).or_default().extend(intents);
                 return Ok(());
             }
+            ACK_RECEIPTS => {
+                self.advance_to(tick, None)?;
+                let ids = param("ids").as_list().ok_or_else(|| bad("missing acknowledged ids"))?.iter()
+                    .map(|id| id.as_str().map(str::to_owned).ok_or_else(|| bad("invalid receipt id"))).collect::<Result<Vec<_>>>()?;
+                let keep = param("keep").as_int().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad("invalid receipt window"))?;
+                let pending = param("pending").as_list().ok_or_else(|| bad("missing pending ids"))?.iter()
+                    .map(|id| id.as_str().map(str::to_owned).ok_or_else(|| bad("invalid pending id"))).collect::<Result<Vec<_>>>()?;
+                return self.acknowledge_receipts_with_pending(&ids, keep, &pending);
+            }
             CANCEL_COMMAND => {
                 self.advance_to(tick, None)?;
                 let id = text("operation_id");
@@ -4825,7 +4894,7 @@ impl World {
             SCHEDULE_WORK => {
                 self.advance_to(tick, None)?;
                 let work = Intent::from_value(&param("intent"))?;
-                if self.state.receipts.contains_key(&work.operation_id) {
+                if self.state.receipts.contains_key(&work.operation_id) || self.state.receipts.retired(&work.operation_id) {
                     return Ok(());
                 }
                 let phase = param("phase").as_int().and_then(|p| Phase::from_u8(p as u8)).ok_or_else(|| bad("recorded work names no phase"))?;
@@ -4858,7 +4927,7 @@ impl World {
             REFUSED_COMMAND => {
                 self.advance_to(tick, None)?;
                 let refused = Intent::from_value(&param("intent"))?;
-                if self.state.receipts.contains_key(&refused.operation_id) {
+                if self.state.receipts.contains_key(&refused.operation_id) || self.state.receipts.retired(&refused.operation_id) {
                     return Ok(());
                 }
                 let r = self.submit_command(&refused)?;
@@ -4901,7 +4970,7 @@ impl World {
             }
             nexus::contract::REGISTER_DECISION_PROVIDER_ACTION | nexus::contract::REVOKE_DECISION_PROVIDER_ACTION => {
                 self.advance_to(tick, None)?;
-                if self.state.receipts.contains_key(&i.operation_id) {
+                if self.state.receipts.contains_key(&i.operation_id) || self.state.receipts.retired(&i.operation_id) {
                     return Ok(());
                 }
                 let r = self.submit_command(i).map_err(|e| NexusError::new(e.code, format!("replayed command {} rejected: {}", i.operation_id, e.message)))?;
@@ -5695,7 +5764,7 @@ impl Provider for World {
     }
 
     fn validate(&self, intent: &Intent) -> Result<ValidationResult> {
-        let check = self.admit(intent).and_then(|_| {
+        let check = self.check_retired(&intent.operation_id).and_then(|_| self.admit(intent)).and_then(|_| {
             if intent.action_type == nexus::contract::REGISTER_DECISION_PROVIDER_ACTION {
                 return self.check_register_decision_provider(intent).map(|_| ());
             }

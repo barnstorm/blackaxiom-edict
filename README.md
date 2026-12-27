@@ -64,6 +64,24 @@ The world answers the six shared `topology.*` queries through `Provider::query_a
 - A NEXUS reservation is tracked only after its reserve command succeeds, is fenced against the account owner's actor and the epoch of that actor's lease (whoever holds it: the reservation carries the epoch, NEXUS §13; another epoch or no epoch is `NOT_AUTHORISED`), disappears only after a successful release, and expires at `expiry_tick` in phase 3. Sparse advancement stops for reservation expiries and configured invariant-check ticks.
 - Rule expression parsing and evaluation enforce `MAX_EXPR_DEPTH = 64`: deeper content is `INVALID_SCHEMA`, and deeper programmatic evaluation is `WORK_LIMIT_REACHED`.
 
+### Retiring delivered receipts
+
+By default EDICT answers an identical retry with its recorded result and refuses a changed payload.
+An owner of an ordered stream such as `orders.1`, `orders.2` can call
+`World::acknowledge_receipts(&ids, keep)` once it has accepted the terminal results.
+Keep a stable prefix per producer and use canonical nonnegative decimal integers up to
+`i64::MAX`. The window counts acknowledged receipts across streams, in delivery order.
+
+When a result ages out, its number and any unused lower numbers in that stream close permanently.
+An existing unacknowledged receipt still wins, including one that's queued. If lower numbers have
+been allocated to senders that have yet to submit, use `acknowledge_receipts_with_pending` and
+supply the complete outstanding list on each call. A closed id returns `STALE_CURSOR` for any
+payload. Leave unordered ids and results that might still need reconciliation unacknowledged.
+
+Checkpoint format 6 includes the closed numbers, exceptions and delivery order in the state hash.
+Older saves continue to load. The live receipt index reclaims discarded entries, while recorded
+historical checkpoints and replay logs retain their own history.
+
 ## General-purpose state (Addendum 01 E3.2, E4.2, E6, E7)
 
 Declarative content in four optional sections of the content manifest, so a package carries them and a world loads

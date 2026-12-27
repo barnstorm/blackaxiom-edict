@@ -14,6 +14,7 @@ use std::sync::Arc;
 pub const FORMAT_VERSION: i64 = 4;
 /// Opt-in bounded-history envelope. Its logical state and state hash are still v4.
 pub const RETAINED_FORMAT_VERSION: i64 = 5;
+pub const ACK_FORMAT_VERSION: i64 = 6;
 pub const ENGINE_VERSION: &str = "0.1.0";
 
 /// Default tick phases (spec 17).
@@ -347,6 +348,14 @@ const RECEIPT_SEGMENT_MAX: usize = 65_536;
 pub struct Receipts {
     sealed: Vec<Arc<ReceiptSegment>>,
     head: Sorted<Arc<str>, Option<Arc<ReceiptEntry>>>,
+    // Only explicitly acknowledged, terminal operations participate. A live
+    // receipt always takes precedence over the closed part of its stream.
+    closed: Arc<BTreeMap<String, i64>>,
+    // Numbers allocated to a delayed sender before the watermark advanced.
+    reserved: Arc<std::collections::BTreeSet<String>>,
+    recent: Arc<std::collections::VecDeque<String>>,
+    recent_ids: Arc<std::collections::BTreeSet<String>>,
+    removed: usize,
     len: usize,
 }
 
@@ -354,7 +363,74 @@ fn sought(id: &str) -> impl Fn(&Arc<str>) -> std::cmp::Ordering + '_ {
     move |k| (**k).cmp(id)
 }
 
+/// An ordered operation stream uses a stable prefix and a canonical decimal
+/// sequence. Distinct spellings (e.g. job.03) never alias an acknowledged id.
+pub fn receipt_sequence(id: &str) -> Option<(&str, i64)> {
+    let prefix = id.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &id[prefix.len()..];
+    if prefix.is_empty() || (digits.starts_with('0') && digits.len() > 1) { return None; }
+    Some((prefix, digits.parse().ok()?))
+}
+
 impl Receipts {
+    pub(crate) fn recent_len(&self) -> usize { self.recent.len() }
+
+    pub(crate) fn acknowledged(&self) -> bool {
+        !self.closed.is_empty() || !self.recent.is_empty()
+    }
+
+    pub(crate) fn retired(&self, id: &str) -> bool {
+        receipt_sequence(id).is_some_and(|(p, n)| self.closed.get(p).is_some_and(|&last| n <= last))
+            && !self.contains_key(id) && !self.reserved.contains(id)
+    }
+
+    pub(crate) fn acknowledge(&mut self, ids: &[String], keep: usize, pending: &[String]) {
+        // Snapshot the exceptions before advancing. No later call can reopen
+        // an expired number by presenting it as a delayed command.
+        let mut reserved: std::collections::BTreeSet<_> = pending.iter()
+            .filter(|id| !self.retired(id) && !self.contains_key(id)).cloned().collect();
+        for id in ids {
+            if Arc::make_mut(&mut self.recent_ids).insert(id.clone()) {
+                Arc::make_mut(&mut self.recent).push_back(id.clone());
+            }
+        }
+        while self.recent.len() > keep {
+            let id = Arc::make_mut(&mut self.recent).pop_front().unwrap();
+            Arc::make_mut(&mut self.recent_ids).remove(&id);
+            let (prefix, n) = receipt_sequence(&id).unwrap();
+            let last = Arc::make_mut(&mut self.closed).entry(prefix.to_owned()).or_default();
+            *last = (*last).max(n);
+            self.remove(&id);
+        }
+        reserved.retain(|id| receipt_sequence(id).is_some_and(|(p,n)| self.closed.get(p).is_some_and(|&last| n <= last)));
+        self.reserved = Arc::new(reserved);
+    }
+
+    fn restore_acknowledgements(&mut self, v: &Value) -> Result<()> {
+        for (key, n) in map_of(v, "closed")? {
+            if key.is_empty() || key.ends_with(|c: char| c.is_ascii_digit()) {
+                return Err(bad("invalid receipt prefix"));
+            }
+            Arc::make_mut(&mut self.closed).insert(key.to_string(), n.as_int().filter(|&n| n >= 0).ok_or_else(|| bad("invalid receipt sequence"))?);
+        }
+        for x in list_of(v, "reserved")? {
+            let id = x.as_str().ok_or_else(|| bad("expected reserved receipt id"))?;
+            if !receipt_sequence(id).is_some_and(|(p,n)| self.closed.get(p).is_some_and(|&last| n <= last))
+                || !Arc::make_mut(&mut self.reserved).insert(id.to_owned()) {
+                return Err(bad("invalid reserved receipt"));
+            }
+        }
+        for x in list_of(v, "recent")? {
+            let id = x.as_str().ok_or_else(|| bad("expected receipt id"))?;
+            if receipt_sequence(id).is_none() || !self.get(id).is_some_and(|r| r.receipt.status.is_terminal())
+                || !Arc::make_mut(&mut self.recent_ids).insert(id.to_owned()) {
+                return Err(bad("invalid acknowledged receipt"));
+            }
+            Arc::make_mut(&mut self.recent).push_back(id.to_owned());
+        }
+        Ok(())
+    }
+
     fn entry(&self, id: &str) -> Option<&Option<Arc<ReceiptEntry>>> {
         self.head.get_with(sought(id)).or_else(|| self.sealed.iter().rev().find_map(|seg| seg.get(id)))
     }
@@ -391,10 +467,21 @@ impl Receipts {
         let held = self.get(id).cloned()?;
         self.len -= 1;
         if self.sealed.iter().any(|seg| seg.contains_key(id)) {
+            self.removed += 1;
             self.head.insert_with(id.into(), None, sought(id));
             self.seal();
         } else {
             self.head.remove_with(sought(id));
+        }
+        // Tombstones hide old immutable segments but cannot reclaim them.
+        // Repack amortized, leaving existing history snapshots untouched.
+        if self.removed >= self.len.max(RECEIPT_HEAD) {
+            let mut live = ReceiptSegment::new();
+            self.walk(|key, _| { live.insert(key.to_owned(), self.entry(key).unwrap().clone()); });
+            self.sealed.clear();
+            if !live.is_empty() { self.sealed.push(Arc::new(live)); }
+            self.head.clear();
+            self.removed = 0;
         }
         Some(held)
     }
@@ -1434,6 +1521,13 @@ impl State {
                 ),
             );
         }
+        if self.receipts.acknowledged() {
+            m.insert("receipt_ack".into(), Value::map([
+                ("closed", Value::Map(self.receipts.closed.iter().map(|(p, n)| (p.into(), Value::Int(*n))).collect())),
+                ("reserved", Value::List(self.receipts.reserved.iter().map(|id| id.as_str().into()).collect())),
+                ("recent", Value::List(self.receipts.recent.iter().map(|id| id.as_str().into()).collect())),
+            ]));
+        }
         if with_receipts {
             m.insert("receipts".into(), Value::Map(self.receipts.iter().map(|(k, r)| (k.into(), receipt_value(r))).collect()));
         }
@@ -1517,6 +1611,7 @@ impl State {
         for (k, x) in map_of(v, "receipts")? {
             s.receipts.insert(k.to_string(), StoredReceipt { payload_hash: req_str(x, "hash")?, receipt: Receipt::from_value(req(x, "receipt")?)? });
         }
+        if let Some(ack) = v.get("receipt_ack") { s.receipts.restore_acknowledgements(ack)?; }
         for x in list_of(v, "deferred")? {
             s.deferred.push(x.as_str().ok_or_else(|| bad("deferred must hold strings"))?.to_string());
         }

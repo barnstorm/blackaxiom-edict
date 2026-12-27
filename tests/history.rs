@@ -1152,3 +1152,74 @@ fn held_frontier_survives_compaction_without_replaying_unavailable_history() {
     trimmed.step().unwrap();
     assert_eq!(trimmed.state_hash(), w.state_hash());
 }
+
+// Acknowledgement is an explicit producer promise. A lower queued number,
+// a normal user operation and an id with different spelling all remain live.
+#[test]
+fn acknowledged_stream_is_fenced_across_restore_and_replay() {
+    use nexus::ErrorCode;
+    let cfg = WorldConfig::new("ack", 7);
+    let content = food_content();
+    let mut w = setup_world(cfg.clone(), content.clone());
+    w.step().unwrap();
+    let produce = |id: &str, n: i64| cmd(id, "core:produce", Value::map([
+        ("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", n.into()),
+    ]));
+    let checkpoint = w.export_checkpoint();
+    let queued = at(produce("job.1", 1), 5);
+    let pending = w.submit_command(&queued).unwrap();
+    for id in ["job.2", "job.4", "game.1"] { w.submit_command(&produce(id, 1)).unwrap(); }
+    w.step().unwrap();
+    let live = w.command_status("job.4").unwrap();
+    let user = w.command_status("game.1").unwrap();
+    let hash = w.state_hash();
+    assert_eq!(w.acknowledge_receipts(&["job.2".into(), "job.1".into()], 0).unwrap_err().code, ErrorCode::PreconditionFailed);
+    assert_eq!(w.state_hash(), hash);
+    w.acknowledge_receipts_with_pending(&["job.2".into(), "job.4".into()], 1, &["job.0".into()]).unwrap();
+    let cp = w.export_checkpoint();
+    assert_eq!(cp.get("format_version"), Some(&Value::Int(6)));
+    let mut restored = World::restore(cfg.clone(), content.clone(), &cp).unwrap();
+    let log = w.command_log_after(1);
+    let replay = World::replay_from(cfg, content, &checkpoint, &log, 2).unwrap();
+    assert_eq!(w.state_hash(), replay.state_hash());
+    assert_eq!(w.state_hash(), restored.state_hash());
+    for world in [&mut w, &mut restored] {
+        assert_eq!(world.submit_command(&queued).unwrap(), pending);
+        assert_eq!(world.submit_command(&produce("game.1", 1)).unwrap(), user);
+        assert_eq!(world.submit_command(&produce("job.4", 1)).unwrap(), live);
+        assert_eq!(world.submit_command(&produce("job.4", 2)).unwrap_err().code, ErrorCode::DuplicateConflict);
+        let rev = world.revision();
+        for quantity in [1, 2] {
+            let old = produce("job.2", quantity);
+            assert_eq!(world.submit_command(&old).unwrap_err().code, ErrorCode::StaleCursor);
+            assert_eq!(world.schedule_work(3, edict::Phase::Scheduled, 0, old.clone()).unwrap_err().code, ErrorCode::StaleCursor);
+            assert_eq!(world.resolve_boundary(&[old], None).unwrap().receipts[0].code, Some(ErrorCode::StaleCursor));
+        }
+        assert_eq!(world.revision(), rev);
+        assert_eq!(world.command_status("job.2").unwrap_err().code, ErrorCode::StaleCursor);
+        assert_eq!(world.submit_command(&produce("job.02", 1)).unwrap().status, Status::Queued);
+        // An explicitly held operation below the watermark can still arrive.
+        world.acknowledge_receipts_with_pending(&[], 0, &["job.0".into(), "job.2".into()]).unwrap();
+        assert_eq!(world.submit_command(&produce("job.0", 1)).unwrap().status, Status::Queued);
+        assert_eq!(world.submit_command(&produce("job.2", 1)).unwrap_err().code, ErrorCode::StaleCursor);
+        assert_eq!(world.command_status("job.4").unwrap_err().code, ErrorCode::StaleCursor);
+        world.advance_to(5, None).unwrap();
+        assert_eq!(world.command_status("job.1").unwrap().status, Status::Completed);
+    }
+    assert_eq!(w.state_hash(), restored.state_hash());
+}
+
+#[test]
+fn retiring_sealed_receipts_reclaims_the_live_index() {
+    let mut w = setup_world(WorldConfig::new("bounded", 7), food_content());
+    for batch in 0..6 {
+        let ids: Vec<_> = (0..300).map(|i| format!("job.{}", batch * 300 + i)).collect();
+        for id in &ids {
+            w.submit_command(&cmd(id, "core:emit", Value::map([("event_type", "example:test".into()), ("payload", json::parse("{}").unwrap())]))).unwrap();
+        }
+        w.step().unwrap();
+        w.acknowledge_receipts(&ids, 8).unwrap();
+        assert_eq!(w.state().receipts.len(), 11);
+        assert!(w.state().receipts.segments().map(|s| s.len()).sum::<usize>() < 600);
+    }
+}
