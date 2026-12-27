@@ -602,18 +602,20 @@ pub struct World {
     /// after that frontier and serves only the frontiers after it. Each keeps the state of its frontier and how much
     /// of the journal and the log it had, not an export of them ([`HistoryPoint`]; ED-04.T3).
     history_checkpoints: BTreeMap<(Tick, u8), HistoryPoint>,
-    /// Single-entry cache of the most recent historical reconstruction (non-authoritative; never hashed).
-    /// With the reconstruction its state hash, computed once: a frontier's state does not change.
+    /// One exact provider view for work spanning a clock boundary.
+    pinned: Option<Box<World>>,
+    retention_ticks: Option<u64>,
+    /// Cached reconstruction and hash for arbitrary historical queries, independent of the pin.
     history_cache: std::cell::RefCell<Option<(Tick, Box<World>, String)>>,
     /// The journal's lineage index ([`LineageIndex`]).
     lineage_index: std::cell::RefCell<LineageIndex>,
-    /// A reconstruction made for a historical query holds the journal after its checkpoint only: `journal` then holds
+    /// Compacted saves and historical reconstructions hold a journal suffix: `journal` then holds
     /// the events after the first `journal_base`, and `prior_events` the earlier ones a tick may read (the events of
     /// deferred reactions, the acceptance of each pending operation, the creation or vacancy of each office). Zero and
-    /// empty in every other world (`World::restore_point`; BA-CAR-001 ED-04.T3).
+    /// empty with a full journal (`World::restore_point`; BA-CAR-001 ED-04.T3).
     journal_base: usize,
     prior_events: BTreeMap<u64, Shared<Event>>,
-    /// In such a reconstruction, what the ledger events of the first `journal_base` events recorded
+    /// For either kind of suffix, what the ledger events of the first `journal_base` events recorded
     /// ([`HistoryPoint::ledger`]); empty in every other world.
     ledger_base: std::result::Result<BTreeMap<String, LedgerSums>, String>,
     /// Tick at which this world was restored from a checkpoint, if any (`None` when created from genesis).
@@ -633,18 +635,26 @@ pub struct World {
 
 impl Clone for World {
     fn clone(&self) -> World {
+        self.copy_world(false)
+    }
+}
+
+impl World {
+    // A provider view shares the state tables but never copies the growing
+    // journal, command stream, modules, checkpoints or diagnostic traces.
+    fn copy_world(&self, view: bool) -> World {
         World {
             cfg: self.cfg.clone(),
             content: self.content.clone(),
             state: self.state.clone(),
-            journal: self.journal.clone(),
-            log: self.log.clone(),
-            log_accepted: self.log_accepted.clone(),
+            journal: if view { Default::default() } else { self.journal.clone() },
+            log: if view { Default::default() } else { self.log.clone() },
+            log_accepted: if view { Default::default() } else { self.log_accepted.clone() },
             tick_events: self.tick_events,
-            modules: self.modules.clone(),
-            traces: self.traces.clone(),
-            rule_traces: self.rule_traces.clone(),
-            decision_hook: self.decision_hook.as_ref().map(|h| h.boxed_clone()),
+            modules: if view { Default::default() } else { self.modules.clone() },
+            traces: if view { Default::default() } else { self.traces.clone() },
+            rule_traces: if view { Default::default() } else { self.rule_traces.clone() },
+            decision_hook: if view { None } else { self.decision_hook.as_ref().map(|h| h.boxed_clone()) },
             decision_observer: self.decision_observer.clone(),
             current_phase: self.current_phase,
             decision_leases: self.decision_leases.clone(),
@@ -653,14 +663,16 @@ impl Clone for World {
             stab_watch: self.stab_watch.clone(),
             stabilization_evals: self.stabilization_evals,
             flags: self.flags.clone(),
-            history_checkpoints: self.history_checkpoints.clone(),
+            history_checkpoints: if view { Default::default() } else { self.history_checkpoints.clone() },
+            pinned: if view { None } else { self.pinned.clone() },
+            retention_ticks: self.retention_ticks,
             history_cache: std::cell::RefCell::new(None),
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),
             journal_base: self.journal_base,
-            prior_events: self.prior_events.clone(),
+            prior_events: if view { Default::default() } else { self.prior_events.clone() },
             ledger_base: self.ledger_base.clone(),
             restored_from_tick: self.restored_from_tick,
-            recorded_decisions: self.recorded_decisions.clone(),
+            recorded_decisions: if view { Default::default() } else { self.recorded_decisions.clone() },
             fault: self.fault,
             commit_points: self.commit_points,
             settled: self.settled,
@@ -838,6 +850,8 @@ impl World {
             stabilization_evals: 0,
             flags,
             history_checkpoints: BTreeMap::new(),
+            pinned: None,
+            retention_ticks: None,
             history_cache: std::cell::RefCell::new(None),
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),
             journal_base: 0,
@@ -2973,23 +2987,27 @@ impl World {
     /// and the latest creation or vacancy of each office (the cause of an appointment). Found through the lineage
     /// index, so the cost follows those records and not the journal's length.
     fn prior_events_for(&self, point: &HistoryPoint) -> BTreeMap<u64, Shared<Event>> {
-        let len = point.journal_len as u64;
+        self.required_causes(&point.state, point.journal_len)
+    }
+
+    fn required_causes(&self, state: &State, journal_len: usize) -> BTreeMap<u64, Shared<Event>> {
+        let len = (self.journal_base + journal_len) as u64;
         let mut index = self.lineage_index.borrow_mut();
         index.extend(&self.journal);
-        let mut wanted: BTreeSet<u64> = point.state.deferred.iter().filter_map(|id| id.strip_prefix("event:").and_then(|n| n.parse::<u64>().ok())).collect();
+        let mut wanted: BTreeSet<u64> = state.deferred.iter().filter_map(|id| id.strip_prefix("event:").and_then(|n| n.parse::<u64>().ok())).collect();
         let latest = |subject: &str, types: &[&str]| -> Option<u64> {
-            index.by_subject.get(subject)?.iter().rev().copied().filter(|&n| n <= len).find(|&n| {
-                let e = &self.journal[n as usize - 1];
+            index.by_subject.get(subject).into_iter().flatten().rev().copied().chain(self.prior_events.keys().rev().copied()).filter(|&n| n <= len).find(|&n| {
+                let e = self.event_at(n).expect("indexed event");
                 types.contains(&e.event_type.as_str()) && e.subject_ids.first().map(String::as_str) == Some(subject)
             })
         };
-        for (id, _) in point.state.recs(crate::general::PENDING) {
+        for (id, _) in state.recs(crate::general::PENDING) {
             wanted.extend(latest(id, &["operation.accepted", "operation.revealed"]));
         }
-        for (id, _) in point.state.recs("offices") {
+        for (id, _) in state.recs("offices") {
             wanted.extend(latest(id, &["office.created", "office.vacated"]));
         }
-        wanted.into_iter().filter(|&n| n >= 1 && n <= len).map(|n| (n, self.journal[n as usize - 1].clone())).collect()
+        wanted.into_iter().filter(|&n| n >= 1 && n <= len).filter_map(|n| self.event_at(n).map(|e| (n, e.clone()))).collect()
     }
 
     /// The observer-readable causal lineage of a query's subjects among the first `limit` events of this world's
@@ -2999,16 +3017,16 @@ impl World {
     /// takes every readable event.
     fn lineage(&self, limit: usize, query: &Value, page: &ProjectionPage, observer: &Observer) -> Vec<LineageRef> {
         let subjects = lineage_subjects(query, page);
-        let limit = limit.min(self.journal.len());
+        let limit = limit.min(self.journal_base + self.journal.len());
         if subjects.is_empty() {
-            return lineage_for_query(&self.journal[..limit], query, page, observer);
+            return lineage_for_query(&self.journal[..limit.saturating_sub(self.journal_base)], query, page, observer);
         }
         let mut index = self.lineage_index.borrow_mut();
         index.extend(&self.journal);
         let mut candidates: BTreeSet<u64> = subjects.iter().filter_map(|s| index.by_subject.get(s)).flatten().copied().filter(|&n| n as usize <= limit).collect();
         let mut out = Vec::new();
         while let Some(seq) = candidates.pop_first() {
-            let e = &self.journal[seq as usize - 1];
+            let e = &self.journal[seq as usize - 1 - self.journal_base];
             if !event_readable(e, observer) {
                 continue;
             }
@@ -4287,16 +4305,14 @@ impl World {
         self.read_events_in(self.journal_view(), scope, after, through, filter, observer, limit)
     }
 
-    /// This world's journal as it holds it: all of it, or in a reconstruction made for a historical query the events
-    /// after its checkpoint ([`Self::journal_base`]).
+    /// The retained suffix of the journal, with absolute sequence numbers.
     fn journal_view(&self) -> JournalView<'_> {
         JournalView { events: &self.journal, base: self.journal_base }
     }
 
     /// [`Self::read_events`] over `journal`, which holds this world's committed events from `journal.base + 1`. A
-    /// range that starts before what `journal` holds is `STALE_CURSOR` (spec 21.3: "Return a stale-cursor error if the
-    /// requested revision is no longer available"): a reconstruction answers a historical journal read from the
-    /// world's own journal instead (`Self::query_at_frontier`). A `through` before `after` reads nothing.
+    /// lost prefix at a valid frontier is a history gap (NEXUS §10). A cursor beyond that
+    /// frontier is stale. A `through` at or before `after` requests no history.
     fn read_events_in(&self, journal: JournalView<'_>, scope: &str, after: u64, through: Option<u64>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
         if scope != nexus::journal::WORLD {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("the world keeps the {} journal, not {scope}", nexus::journal::WORLD)));
@@ -4306,7 +4322,15 @@ impl World {
         if after > head || through > head {
             return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
         }
-        let end = through.min(after.saturating_add(limit as u64)).max(after);
+        if through <= after {
+            return Ok(EventPage { events: Vec::new(), next_cursor: after, frontier: self.frontier() });
+        }
+        let base = journal.base as u64;
+        if after < base {
+            return Err(NexusError::new(ErrorCode::HistoryGap, format!("the world journal is kept from cursor {base}; {after} is before it"))
+                .with_details(Value::map([("retained_from", (base as i64).into()), ("head", (head as i64).into())])));
+        }
+        let end = through.min(after.saturating_add(limit as u64));
         let slice = journal.range(after, end).ok_or_else(|| {
             NexusError::new(ErrorCode::StaleCursor, format!("events {}..={end} are not held here: this reconstruction holds the journal after event {}", after + 1, journal.base))
         })?;
@@ -4444,18 +4468,81 @@ impl World {
 
     // ---------------------------------------------------------------- persistence
 
+    /// Keep the last N ticks of audit events in subsequent saves. None
+    /// preserves the full available journal. Zero retains just required causes.
+    /// Live readers continue to use their original cursors until reload.
+    pub fn set_history_retention(&mut self, ticks: Option<u64>) -> Result<()> {
+        if ticks.is_some_and(|n| n > i64::MAX as u64) {
+            return Err(bad("history retention exceeds the tick range"));
+        }
+        self.retention_ticks = ticks;
+        Ok(())
+    }
+
+    pub fn history_retention(&self) -> Option<u64> {
+        self.retention_ticks
+    }
+
+    /// Hold one exact observer-query frontier until its consumer releases it.
+    /// Repeated continuations cost no new snapshot. No replay, hash or journal copy.
+    pub fn pin_frontier(&mut self, frontier: Option<&Frontier>) -> Result<()> {
+        let Some(f) = frontier else {
+            self.pinned = None;
+            return Ok(());
+        };
+        if self.pinned.as_ref().is_some_and(|p| p.frontier() == *f) {
+            return Ok(());
+        }
+        if *f != self.frontier() {
+            return Err(NexusError::new(ErrorCode::StaleCursor, "can only pin the current or already held frontier"));
+        }
+        self.pinned = Some(Box::new(self.copy_world(true)));
+        Ok(())
+    }
+
     pub fn export_checkpoint(&self) -> Value {
+        self.export_checkpoint_after(self.state.next_event_seq - 1)
+    }
+
+    /// Keep all events after the earliest acknowledged consumer cursor,
+    /// even when the configured retention window would discard them.
+    pub fn export_checkpoint_after(&self, unread_from: u64) -> Value {
         let mut body = BTreeMap::new();
-        body.insert("format_version".into(), Value::Int(state::FORMAT_VERSION));
+        let compact = self.retention_ticks.is_some() || self.journal_base != 0;
+        body.insert("format_version".into(), Value::Int(if compact { state::RETAINED_FORMAT_VERSION } else { state::FORMAT_VERSION }));
         body.insert("engine_version".into(), state::ENGINE_VERSION.into());
         body.insert("world_id".into(), self.cfg.world_id.as_str().into());
         body.insert("tick".into(), self.state.tick.into());
         body.insert("revision".into(), (self.state.revision as i64).into());
         body.insert("journal_cursor".into(), ((self.state.next_event_seq - 1) as i64).into());
         body.insert("content_hash".into(), self.content.manifest_hash().into());
-        body.insert("state".into(), self.state.to_value());
+        body.insert("state".into(), if compact { self.state.retained_value() } else { self.state.to_value() });
         body.insert("state_hash".into(), self.state.hash().into());
-        body.insert("journal".into(), Value::List(self.journal.iter().map(|e| e.to_value()).collect()));
+        let mut skip = 0;
+        if let Some(n) = self.retention_ticks {
+            body.insert("retention_ticks".into(), (n as i64).into());
+            let cutoff = self.state.tick.saturating_sub(n as i64);
+            skip = self.journal.partition_point(|e| e.tick <= cutoff);
+        }
+        if let Some(view) = &self.pinned {
+            body.insert("pinned_state".into(), view.state.to_value());
+            // Keep the suffix from the consumer's cursor, even for a zero window.
+            skip = skip.min((view.frontier().cursor as usize).saturating_sub(self.journal_base));
+        }
+        skip = skip.min((unread_from as usize).saturating_sub(self.journal_base));
+        let base = self.journal_base + skip;
+        if base > 0 {
+            body.insert("journal_base".into(), (base as i64).into());
+            let sums = self.ledger_base.clone().and_then(|s| ledger_sums(&self.content, &self.journal[..skip], s))
+                .expect("committed ledger balances");
+            let ledger: BTreeMap<_, _> = sums.into_iter().map(|(key, v)| (nexus::Text::from(key), Value::map([
+                ("net", v.net.into()), ("consumed", v.consumed.into()), ("expired", v.expired.into()),
+            ]))).collect();
+            body.insert("ledger_base".into(), Value::Map(ledger.into()));
+            let causes = self.required_causes(&self.state, self.journal.len());
+            body.insert("prior_events".into(), Value::List(causes.values().filter(|e| e.sequence <= base as u64).map(|e| e.to_value()).collect()));
+        }
+        body.insert("journal".into(), Value::List(self.journal[skip..].iter().map(|e| e.to_value()).collect()));
         // Each entry is the accepted command with the tick it was accepted at (`accepted_tick`).
         let tick = self.state.tick;
         let log_entries: Vec<Value> = self
@@ -4493,7 +4580,7 @@ impl World {
             journal_len: self.journal.len(),
             log_len: self.log.len(),
             leases: self.decision_leases.iter().cloned().collect(),
-            ledger: ledger_sums(&self.content, &self.journal, BTreeMap::new()),
+            ledger: self.ledger_base.clone().and_then(|s| ledger_sums(&self.content, &self.journal, s)),
         };
         self.history_checkpoints.insert((tick, after_inputs as u8), point);
         cp
@@ -4536,8 +4623,11 @@ impl World {
             return Err(bad("checkpoint checksum mismatch"));
         }
         let version = req_int(checkpoint, "format_version")?;
-        if version > state::FORMAT_VERSION || version < 1 {
-            return Err(incompatible(&format!("unsupported checkpoint format version {version} (supported 1..={})", state::FORMAT_VERSION)));
+        if version > state::RETAINED_FORMAT_VERSION || version < 1 {
+            return Err(incompatible(&format!("unsupported checkpoint format version {version} (supported 1..={})", state::RETAINED_FORMAT_VERSION)));
+        }
+        if version == state::RETAINED_FORMAT_VERSION && checkpoint.get("retention_ticks").is_none() && checkpoint.get("journal_base").is_none() {
+            return Err(incompatible("checkpoint format 5 requires a retention window or a retained journal suffix"));
         }
         let cp_world = req_str(checkpoint, "world_id")?;
         if cp_world != cfg.world_id {
@@ -4548,6 +4638,9 @@ impl World {
             return Err(incompatible(&format!("content manifest {} differs from checkpoint {cp_content}", content.manifest_hash())));
         }
         let mut state_value = req(checkpoint, "state")?.clone();
+        if version == state::RETAINED_FORMAT_VERSION {
+            state::expand_receipts(&mut state_value)?;
+        }
         if json::hash(&state_value) != req_str(checkpoint, "state_hash")? {
             return Err(bad("checkpoint state hash mismatch"));
         }
@@ -4563,7 +4656,31 @@ impl World {
             .iter()
             .map(|e| Event::from_value(e).map(Shared::new))
             .collect::<Result<Vec<_>>>()?;
-        if journal.len() as u64 != st.next_event_seq - 1 || journal.iter().enumerate().any(|(i, e)| e.sequence != i as u64 + 1) {
+        let count = |key| checkpoint.get(key).map(|v| v.as_int().filter(|n| *n >= 0)
+            .map(|n| n as u64).ok_or_else(|| bad("invalid journal retention field"))).transpose();
+        let retention_ticks = count("retention_ticks")?;
+        let journal_base = usize::try_from(count("journal_base")?.unwrap_or(0)).map_err(|_| bad("invalid journal base"))?;
+        let mut ledger_base = BTreeMap::new();
+        let mut prior_events = BTreeMap::new();
+        if journal_base != 0 {
+            for (name, row) in req(checkpoint, "ledger_base")?.as_map().ok_or_else(|| bad("invalid ledger base"))?.iter() {
+                let number = |k| row.get(k).and_then(Value::as_int).ok_or_else(|| bad("invalid ledger summary"));
+                let sums = LedgerSums { net: number("net")?, consumed: number("consumed")?, expired: number("expired")? };
+                if sums.expired < 0 || sums.consumed < 0 || !content.resource_defs.contains_key(name.as_str()) {
+                    return Err(bad("invalid ledger resource or totals"));
+                }
+                ledger_base.insert(name.to_string(), sums);
+            }
+            for row in req(checkpoint, "prior_events")?.as_list().ok_or_else(|| bad("invalid earlier causes"))? {
+                let event = Event::from_value(row)?;
+                if event.sequence == 0 || event.sequence > journal_base as u64 || event.tick > st.tick ||
+                    prior_events.insert(event.sequence, Shared::new(event)).is_some() {
+                    return Err(bad("invalid earlier event"));
+                }
+            }
+        }
+        if (journal_base as u64).checked_add(journal.len() as u64) != st.next_event_seq.checked_sub(1)
+            || journal.iter().enumerate().any(|(i, e)| e.sequence != (journal_base + i) as u64 + 1) {
             return Err(bad("journal does not match the state cursor"));
         }
         for e in &journal {
@@ -4588,6 +4705,10 @@ impl World {
             }
         }
         World::rebuild_ledger_totals(&content, &mut st, &journal);
+        for (res, sums) in &ledger_base {
+            let totals = st.ledger_totals.get_mut(res).ok_or_else(|| bad("unexpected conserved resource"))?;
+            totals.1 = totals.1.checked_add(sums.expired).ok_or_else(|| bad("expiry overflow"))?;
+        }
         // A version 1 or 2 checkpoint has no leases: none is held.
         let leases = match checkpoint.get("decision_leases") {
             None | Some(Value::Null) => Vec::new(),
@@ -4602,9 +4723,9 @@ impl World {
         // The checkpoint a world is restored from is a recorded frontier of it: a later historical query replays
         // from it with the log after it. What lies before it is not retained here (`query_at_frontier`).
         let after_inputs = log_accepted.iter().any(|&a| a >= restored_tick);
-        let point = HistoryPoint { state: std::sync::Arc::new(st.clone()), journal_len: journal.len(), log_len: log.len(), leases, ledger: ledger_sums(&content, &journal, BTreeMap::new()) };
+        let point = HistoryPoint { state: std::sync::Arc::new(st.clone()), journal_len: journal.len(), log_len: log.len(), leases, ledger: ledger_sums(&content, &journal, ledger_base.clone()) };
         let history_checkpoints = BTreeMap::from([((restored_tick, after_inputs as u8), point)]);
-        let world = World {
+        let mut world = World {
             cfg,
             content,
             triggers,
@@ -4625,11 +4746,13 @@ impl World {
             decision_leases,
             rules_by_event,
             history_checkpoints,
+            pinned: None,
+            retention_ticks,
             history_cache: std::cell::RefCell::new(None),
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),
-            journal_base: 0,
-            prior_events: BTreeMap::new(),
-            ledger_base: Ok(BTreeMap::new()),
+            journal_base,
+            prior_events,
+            ledger_base: Ok(ledger_base),
             restored_from_tick: Some(restored_tick),
             recorded_decisions: BTreeMap::new(),
             fault: None,
@@ -4637,6 +4760,19 @@ impl World {
             settled: None,
         };
         // Validate the fully migrated state before making it available (base 23.2 step 4, 29.1).
+        if let Some(v) = checkpoint.get("pinned_state") {
+            let mut view = world.copy_world(true);
+            view.state = State::from_value_in(v, &world.content.resource_defs, world.state.labels.clone())?;
+            view.state.lay_out(&world.content.entity_types);
+            if view.state.tick > world.state.tick || view.state.revision > world.state.revision ||
+                view.state.next_event_seq > world.state.next_event_seq || view.state.next_event_seq <= journal_base as u64 {
+                return Err(bad("invalid pinned frontier"));
+            }
+            world.pinned = Some(Box::new(view));
+        }
+        if world.state.deferred.iter().any(|id| id.strip_prefix("event:").and_then(|v| v.parse().ok()).is_some_and(|seq| world.event_at(seq).is_none())) {
+            return Err(bad("missing deferred event"));
+        }
         world.check_invariants()?;
         Ok(world)
     }
@@ -4846,7 +4982,7 @@ impl World {
         // (a command, a boundary, a cancellation...): then it is reconstructed like any past frontier.
         if target_tick == self.state.tick && !self.log_accepted.last().is_some_and(|&a| a >= target_tick) {
             let page = self.query(query, observer)?;
-            let lineage = self.lineage(self.journal.len(), query, &page, observer);
+            let lineage = self.lineage(self.journal_base + self.journal.len(), query, &page, observer);
             return Ok(HistoricalQueryResult {
                 tick: self.state.tick,
                 revision: self.state.revision,
@@ -4887,8 +5023,8 @@ impl World {
     /// The journal only grows and its events are immutable (EDICT 20), so its prefix is that journal, and a journal
     /// read at a recorded frontier is answered from it, whatever part of it the reconstruction itself holds.
     fn journal_to<'a>(&'a self, frontier: &World) -> JournalView<'a> {
-        let cursor = ((frontier.state.next_event_seq - 1) as usize).min(self.journal.len());
-        JournalView { events: &self.journal[..cursor], base: 0 }
+        let cursor = ((frontier.state.next_event_seq - 1) as usize).saturating_sub(self.journal_base).min(self.journal.len());
+        JournalView { events: &self.journal[..cursor], base: self.journal_base }
     }
 
     /// The world as it stood at the frontier of `target_tick`, at or before the current tick: restored from the
@@ -4987,11 +5123,13 @@ impl World {
             stabilization_evals: self.stabilization_evals,
             flags: self.flags.clone(),
             history_checkpoints: BTreeMap::from([((tick, after_inputs as u8), point.clone())]),
+            pinned: None,
+            retention_ticks: None,
             history_cache: std::cell::RefCell::new(None),
             lineage_index: std::cell::RefCell::new(LineageIndex::default()),
-            journal_base: if full_journal { 0 } else { point.journal_len },
-            prior_events: if full_journal { BTreeMap::new() } else { self.prior_events_for(point) },
-            ledger_base: if full_journal { Ok(BTreeMap::new()) } else { point.ledger.clone() },
+            journal_base: self.journal_base + if full_journal { 0 } else { point.journal_len },
+            prior_events: if full_journal { self.prior_events.clone() } else { self.prior_events_for(point) },
+            ledger_base: if full_journal { self.ledger_base.clone() } else { point.ledger.clone() },
             restored_from_tick: Some(tick),
             recorded_decisions: BTreeMap::new(),
             fault: None,
@@ -5453,6 +5591,7 @@ impl Provider for World {
         };
         match at.filter(|f| **f != self.frontier()) {
             None => Some(of(&self.state)),
+            Some(f) if self.pinned.as_ref().is_some_and(|p| p.frontier() == *f) => self.pinned.as_ref().map(|p| of(&p.state)),
             Some(f) => self.with_past(f.tick, |past, _| (rev_string(past.state.revision) == f.revision.0).then(|| of(&past.state))).ok().flatten(),
         }
     }
@@ -5473,6 +5612,7 @@ impl Provider for World {
             point.state = std::sync::Arc::new(rebind(&point.state));
         }
         self.history_cache.get_mut().take();
+        if let Some(view) = &mut self.pinned { view.join_wire(wire); }
         self.content.compile(wire.labels());
         self.state.lay_out(&self.content.entity_types);
         self.rules_by_event = index_rules(&self.content, wire.labels());
@@ -5530,6 +5670,9 @@ impl Provider for World {
     fn query_at(&self, frontier: Option<&Frontier>, query: &Value, observer: &Observer) -> Result<ProjectionPage> {
         if let Some(f) = frontier {
             if *f != self.frontier() {
+                if let Some(view) = self.pinned.as_ref().filter(|p| p.frontier() == *f) {
+                    return view.query_in(query, observer, self.journal_to(view));
+                }
                 // The page and nothing else: a caller of the contract is given no lineage and no state hash, so none is
                 // gathered (`World::query_at_frontier` answers with both).
                 return self.with_past(f.tick, |past, _| {

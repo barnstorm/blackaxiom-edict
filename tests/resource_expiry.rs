@@ -458,3 +458,25 @@ fn joining_and_restoring_keep_the_composition_labels_and_expiry_work() {
     assert_eq!(expired(&w), vec![ex(5, "acct:a", 4, 0)]);
     w.check_invariants().unwrap();
 }
+
+#[test]
+fn repeated_compaction_preserves_expiry_and_ledger_after_the_causes_leave_the_journal() {
+    let c = content(5, r#", "conserved": true, "conserved_total": 10"#);
+    let mut w = world(c.clone());
+    submit(&mut w, ledger("p:a", "core:produce", "acct:a", 10, 2));
+    w.advance_to(2, None).unwrap();
+    submit(&mut w, transfer("t", "acct:a", "acct:b", 4, 3));
+    let mut live = w.clone();
+    w.set_history_retention(Some(0)).unwrap();
+    for t in [3, 7, 8, 9] {
+        w.advance_to(t, None).unwrap();
+        live.advance_to(t, None).unwrap();
+        assert_eq!(w.state_hash(), live.state_hash());
+        let saved = w.export_checkpoint();
+        w = World::restore(config(true), c.clone(), &saved).unwrap();
+        assert!(w.events().is_empty());
+        assert_eq!(w.export_checkpoint(), saved);
+        assert_eq!(w.state_hash(), live.state_hash());
+        w.check_invariants().unwrap();
+    }
+}

@@ -12,6 +12,8 @@ use std::sync::Arc;
 /// version 1 or 2 checkpoint restores with none. 4 names a completed external task `completed` (spec 19), where
 /// earlier formats wrote `resolved`; the migration renames the record.
 pub const FORMAT_VERSION: i64 = 4;
+/// Opt-in bounded-history envelope. Its logical state and state hash are still v4.
+pub const RETAINED_FORMAT_VERSION: i64 = 5;
 pub const ENGINE_VERSION: &str = "0.1.0";
 
 /// Default tick phases (spec 17).
@@ -520,6 +522,44 @@ impl<'a> IntoIterator for &'a Receipts {
 
 fn receipt_value(r: &StoredReceipt) -> Value {
     Value::map([("hash", r.payload_hash.as_str().into()), ("receipt", r.receipt.to_value())])
+}
+
+// The key already names the operation. Only ordinary successful receipts have
+// three variable fields left. Keep the full object for all other cases, including
+// queued work, errors, external tasks, and successful operations with details.
+fn saved_receipt(id: &str, entry: &StoredReceipt) -> Value {
+    let r = &entry.receipt;
+    if r.operation_id != id || r.status != nexus::Status::Completed || r.code.is_some()
+        || !r.message.is_empty() || r.details != Value::Null || r.external_task_id.is_some() {
+        return receipt_value(entry);
+    }
+    Value::List(vec![
+        entry.payload_hash.as_str().into(),
+        r.authority_revision.as_deref().map_or(Value::Null, Value::from),
+        Value::List(r.event_refs.iter().map(|s| s.as_str().into()).collect()),
+    ])
+}
+
+/// Expand the checkpoint representation before the canonical state hash check.
+pub(crate) fn expand_receipts(value: &mut Value) -> Result<()> {
+    let Value::Map(state) = value else { return Err(bad("state must be an object")) };
+    let Some(Value::Map(index)) = state.get_mut("receipts") else { return Err(bad("missing receipt index")) };
+    for (id, v) in index.iter_mut() {
+        let Value::List(row) = v else { continue };
+        let [Value::Str(hash), revision, Value::List(events)] = row.as_slice() else {
+            return Err(bad("invalid compact receipt"));
+        };
+        let mut r = Receipt::new(id.as_str(), nexus::Status::Completed);
+        r.authority_revision = match revision {
+            Value::Null => None,
+            Value::Str(s) => Some(s.to_string()),
+            _ => return Err(bad("invalid compact receipt revision")),
+        };
+        r.event_refs = events.iter().map(|v| v.as_str().map(str::to_owned)
+            .ok_or_else(|| bad("invalid compact receipt event"))).collect::<Result<_>>()?;
+        *v = receipt_value(&StoredReceipt { payload_hash: hash.to_string(), receipt: r });
+    }
+    Ok(())
 }
 
 /// Derived indexes share the lifetime of the account rows, including
@@ -1329,6 +1369,15 @@ impl State {
     /// the receipts' shared segments being counted once (`World::history_footprint`).
     pub fn to_value_without_receipts(&self) -> Value {
         self.value(false)
+    }
+
+    pub(crate) fn retained_value(&self) -> Value {
+        let mut value = self.to_value_without_receipts();
+        if let Value::Map(m) = &mut value {
+            m.insert("receipts".into(), Value::Map(self.receipts.iter()
+                .map(|(id, r)| (id.into(), saved_receipt(id, r))).collect()));
+        }
+        value
     }
 
     /// The record collections as their text form: each collection that has been written, by name, with its records

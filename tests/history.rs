@@ -879,16 +879,23 @@ fn an_office_vacant_before_a_recorded_checkpoint_is_filled_after_it_in_the_recon
 fn reactions_deferred_across_a_recorded_checkpoint_are_processed_in_the_reconstruction_too() {
     let mut cfg = WorldConfig::new("hist-deferred", 7);
     cfg.max_events_per_tick = 3;
-    let mut w = setup_world(cfg, food_content());
+    let mut w = setup_world(cfg.clone(), food_content());
     for (i, t) in [(1, 2), (2, 2)] {
         w.submit_command(&at(cmd(&format!("big:{i}"), "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 20.into())])), t)).unwrap();
     }
     w.advance_to(2, None).unwrap();
     assert!(!w.state().deferred.is_empty(), "the reaction limit deferred a reaction past tick 2");
     let deferred = w.state().deferred.clone();
+    let mut compact = w.clone();
+    compact.set_history_retention(Some(0)).unwrap();
+    let mut compact = World::restore(cfg, food_content(), &compact.export_checkpoint()).unwrap();
+    assert!(compact.events().is_empty());
+    compact.step().unwrap();
     w.record_checkpoint();
     w.advance_to(3, None).unwrap();
     let live3 = w.state_hash();
+    assert_eq!(compact.state_hash(), live3);
+    assert_eq!(compact.events(), w.events().iter().filter(|e| e.tick == 3).cloned().collect::<Vec<_>>().as_slice());
     let reacted: Vec<&nexus::Event> = w.events().iter().map(|e| &**e).filter(|e| e.tick == 3 && e.event_type == "example:stock_high").collect();
     assert!(!reacted.is_empty() && reacted.iter().all(|e| deferred.contains(&e.cause_event_ids[0])), "tick 3 reacted to the deferred events");
     w.advance_to(5, None).unwrap();
@@ -1066,4 +1073,82 @@ fn with_the_invariant_interval_every_frontier_around_a_recorded_checkpoint_is_th
         let e = World::restore(cfg, conserved_content(), &bad).err().expect("the corrupt checkpoint is refused");
         assert!(e.message.contains("conservation") && e.message.contains("example:token"), "{}", e.message);
     }
+}
+
+#[test]
+fn compact_saves_keep_exact_retries_conflicts_and_pending_work() {
+    let cfg = WorldConfig::new("receipts", 7);
+    let content = food_content();
+    let mut w = setup_world(cfg.clone(), content.clone());
+    w.step().unwrap();
+    let produce = |id, n: i64| cmd(id, "core:produce", Value::map([
+        ("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", n.into()),
+    ]));
+    let queued = w.submit_command(&produce("later", 3)).unwrap();
+    let done = w.command_status("c:p0").unwrap();
+    let full = w.export_checkpoint();
+    w.set_history_retention(Some(0)).unwrap();
+    let compact = w.export_checkpoint();
+    let receipts = |v: &Value| v.get("state").unwrap().get("receipts").unwrap().clone();
+    assert_eq!(compact.get("format_version"), Some(&Value::Int(5)));
+    assert_eq!(full.get("state_hash"), compact.get("state_hash"));
+    assert!(json::encode(&receipts(&compact)).len() < json::encode(&receipts(&full)).len());
+    assert_eq!(receipts(&compact).get("later"), receipts(&full).get("later"));
+    let mut restored = World::restore(cfg.clone(), content.clone(), &compact).unwrap();
+    assert_eq!(restored.submit_command(&produce("c:p0", 4)).unwrap(), done);
+    assert_eq!(restored.submit_command(&produce("later", 3)).unwrap(), queued);
+    assert_eq!(restored.submit_command(&produce("c:p0", 8)).unwrap_err().code, nexus::ErrorCode::DuplicateConflict);
+    w.step().unwrap();
+    restored.step().unwrap();
+    assert_eq!(w.state_hash(), restored.state_hash());
+    let mut corrupt = compact;
+    // A valid envelope checksum cannot substitute for the logical state hash.
+    let Value::Map(root) = &mut corrupt else { unreachable!() };
+    let Some(Value::Map(state)) = root.get_mut("state") else { unreachable!() };
+    let Some(Value::Map(index)) = state.get_mut("receipts") else { unreachable!() };
+    let Some(Value::List(row)) = index.get_mut("c:p0") else { unreachable!() };
+    row[0] = "wrong".into();
+    root.remove("checksum");
+    let checksum = json::hash(&Value::Map(root.clone()));
+    root.insert("checksum".into(), checksum.into());
+    assert!(World::restore(cfg, content, &corrupt).err().unwrap().message.contains("state hash"));
+}
+
+#[test]
+fn held_frontier_survives_compaction_without_replaying_unavailable_history() {
+    let cfg = WorldConfig::new("pin", 7);
+    let c = food_content();
+    let mut w = setup_world(cfg.clone(), c.clone());
+    w.step().unwrap();
+    let f = w.frontier();
+    let obs = Observer::unrestricted("test:pin");
+    let q = balance_query();
+    let before = w.query(&q, &obs).unwrap();
+    w.pin_frontier(Some(&f)).unwrap();
+    w.submit_command(&cmd("p:later", "core:produce", Value::map([("account", "account:a".into()), ("resource", "example:food".into()), ("quantity", 3.into())]))).unwrap();
+    w.step().unwrap();
+    w.pin_frontier(Some(&f)).unwrap();
+    w.set_history_retention(Some(0)).unwrap();
+    assert_ne!(before.items, w.query(&q, &obs).unwrap().items);
+    let mut restored = World::restore(cfg.clone(), c.clone(), &w.export_checkpoint()).unwrap();
+    assert_eq!(restored.query_at(Some(&f), &q, &obs).unwrap(), before);
+    restored.pin_frontier(None).unwrap();
+    assert!(restored.query_at(Some(&f), &q, &obs).is_err());
+    let mut trimmed = World::restore(cfg, c, &restored.export_checkpoint()).unwrap();
+    assert!(trimmed.events().is_empty());
+    assert_eq!(trimmed.history_retention(), Some(0));
+    assert_eq!(trimmed.state_hash(), w.state_hash());
+    let read = |after, through| trimmed.read_events(nexus::journal::WORLD, after, through, &nexus::EventFilter::any(), &obs, 1);
+    let head = trimmed.frontier().cursor;
+    let gap = read(0, None).unwrap_err();
+    assert_eq!(gap.code, nexus::ErrorCode::HistoryGap);
+    for field in ["retained_from", "head"] {
+        assert_eq!(gap.details.get(field).and_then(Value::as_int), Some(head as i64));
+    }
+    assert_eq!(read(0, Some(0)).unwrap().next_cursor, 0);
+    assert_eq!(read(head, None).unwrap().next_cursor, head);
+    assert_eq!(read(head + 1, None).unwrap_err().code, nexus::ErrorCode::StaleCursor);
+    w.step().unwrap();
+    trimmed.step().unwrap();
+    assert_eq!(trimmed.state_hash(), w.state_hash());
 }

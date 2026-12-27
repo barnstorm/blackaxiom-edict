@@ -544,7 +544,9 @@ fn sys_r01_every_supported_checkpoint_version_migrates_and_unsupported_versions_
     let mut c = Content::new();
     c.add_resource("example:food").unwrap();
     let mut live = World::restore(WorldConfig::new("legacy", 5), c.clone(), &original).unwrap();
-    for version in [0, 5, 99] {
+    // A legacy payload relabelled 5 lacks the required retention metadata.
+    // Version 6 is the first unknown version.
+    for version in [0, 5, 6, 99] {
         let mut cp = original.clone();
         let Value::Map(body) = &mut cp else {
             unreachable!()
