@@ -1159,7 +1159,12 @@ fn held_frontier_survives_compaction_without_replaying_unavailable_history() {
 fn acknowledged_stream_is_fenced_across_restore_and_replay() {
     use nexus::ErrorCode;
     let cfg = WorldConfig::new("ack", 7);
-    let content = food_content();
+    let mut content = food_content();
+    // Enable the procedure boundary as a second intake path for a retired id.
+    content.add_action(&json::parse(r#"{"id":"example:fresh","command":"core:emit",
+        "effects":[{"type":"core:set_attr","args":{"entity":{"event_field":"target"},"key":"freshed","value":{"event_field":"actor_id"}}}]}"#).unwrap()).unwrap();
+    content.add_procedure(&json::parse(r#"{"id":"example:turn","selection":"sequential","order":"fifo",
+        "steps":[{"id":"act","operations":[{"action":"example:fresh"}]}]}"#).unwrap()).unwrap();
     let mut w = setup_world(cfg.clone(), content.clone());
     w.step().unwrap();
     let produce = |id: &str, n: i64| cmd(id, "core:produce", Value::map([
