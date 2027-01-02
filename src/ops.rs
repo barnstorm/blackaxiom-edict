@@ -516,12 +516,12 @@ pub fn apply_from(
             });
             Ok(vec![pending("resource.consumed", &[account], ledger_payload(account, resource, *quantity, nb))])
         }
-        Op::Transfer { from, to, resource, quantity } => Ok(vec![apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, tick)?]),
+        Op::Transfer { from, to, resource, quantity } => Ok(vec![apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, 0)?]),
         Op::TransferLegs(legs) => {
             let backup = s.accounts.clone();
             let mut out = Vec::with_capacity(legs.len());
             for (from, to, resource, quantity) in legs {
-                match apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, tick) {
+                match apply_transfer_leg(s, resources, defs, from, to, resource, *quantity, 0) {
                     Ok(ev) => out.push(ev),
                     Err(e) => {
                         s.accounts = backup;
@@ -598,7 +598,9 @@ pub fn apply_from(
     }
 }
 
-fn apply_transfer_leg(
+/// `held` is zero for ordinary transfers. A settlement can spend its own reservation
+/// and must retire it in the same transaction. All other holds stay funded.
+pub(crate) fn apply_transfer_leg(
     s: &mut State,
     resources: &BTreeSet<String>,
     defs: &BTreeMap<String, crate::rules::ResourceDef>,
@@ -606,8 +608,9 @@ fn apply_transfer_leg(
     to: &str,
     resource: &str,
     quantity: i64,
-    tick: nexus::Tick,
+    held: i64,
 ) -> Result<Pending> {
+    let tick = s.tick;
     known_resource(resources, resource)?;
     if from == to {
         return Err(precondition("transfer endpoints must differ".into()));
@@ -617,8 +620,13 @@ fn apply_transfer_leg(
     let t = active_account(s, to)?;
     let (fid, tid) = (f.id, t.id);
     let allow_debt = defs.get(resource).map_or(false, |d| d.allow_debt);
-    if !allow_debt && f.available(res) < quantity {
-        return Err(insufficient(from, resource, quantity, f.available(res)));
+    let reserved = f.reserved(res);
+    if held > reserved {
+        return Err(precondition(format!("{from} reserves only {reserved} {resource}")));
+    }
+    let uncovered = quantity - held.min(quantity);
+    if (!allow_debt || reserved > held) && f.available(res) < uncovered {
+        return Err(insufficient(from, resource, uncovered, f.available(res)));
     }
     let tb = t.balance(res).checked_add(quantity).ok_or_else(|| precondition("balance overflow".into()))?;
     if let Some(cap) = defs.get(resource).and_then(|d| d.max_per_account) {

@@ -146,6 +146,119 @@ fn commitments_settle_and_expire() {
     assert_eq!(w.state().rec("commitments", "commitment:2").unwrap().get("status"), Some(&s("expired")));
 }
 
+const FOOD: &str = "example:food";
+const A: &str = "account:1";
+const B: &str = "account:2";
+
+fn line(account: &str, resource: &str, quantity: i64) -> Value {
+    Value::map([("account", s(account)), ("resource", s(resource)), ("quantity", quantity.into())])
+}
+
+fn ledger(stock: i64) -> World {
+    let mut c = Content::new();
+    let mut food = ResourceDef::new(FOOD).unwrap();
+    food.max_per_account = Some(10);
+    c.add_resource_def(food).unwrap();
+    c.add_resource("example:fuel").unwrap();
+    let mut w = World::create(WorldConfig::new("domain", 11), c).unwrap();
+    for (owner, account) in [("person:1", A), ("person:2", B)] {
+        individual(&mut w, owner, None);
+        assert_eq!(run(&mut w, "core:create_account", Value::map([("id", s(account)), ("owner", s(owner))])), Status::Completed);
+    }
+    assert_eq!(run(&mut w, "core:produce", line(A, FOOD, stock)), Status::Completed);
+    w
+}
+
+fn accept(w: &mut World, id: &str, held: Vec<Value>, due: Option<i64>) {
+    let proposal = Value::map([
+        ("id", s(id)), ("debtor", s("person:1")), ("creditor", s("person:2")),
+        ("resource", s(FOOD)), ("quantity", 4.into()), ("reservations", Value::List(held)),
+        ("due_tick", due.map_or(Value::Null, Value::Int)),
+    ]);
+    assert_eq!(run(w, "core:create_commitment", proposal), Status::Completed);
+    assert_eq!(run(w, "core:transition_commitment", Value::map([("commitment", s(id)), ("to", s("accepted"))])), Status::Completed);
+}
+
+fn payment(id: &str) -> Value {
+    Value::map([("commitment", s(id)), ("from_account", s(A)), ("to_account", s(B))])
+}
+
+#[test]
+fn reserved_settlement_survives_restore_and_pays_once() {
+    let mut w = ledger(4);
+    accept(&mut w, "com:due", vec![line(A, FOOD, 4)], None);
+    assert_eq!(w.state().available(A, FOOD), 0);
+    assert_eq!(run(&mut w, "core:consume", line(A, FOOD, 1)), Status::Failed);
+    let transfer = Value::map([("from", s(A)), ("to", s(B)), ("resource", s(FOOD)), ("quantity", 1.into())]);
+    assert_eq!(run(&mut w, "core:transfer", transfer), Status::Failed);
+    let mut restored = World::restore(WorldConfig::new("domain", 11), w.content().clone(), &w.export_checkpoint()).unwrap();
+    let pay = cmd("op:pay", "core:settle_commitment", payment("com:due"));
+    for world in [&mut w, &mut restored] {
+        world.submit_command(&pay).unwrap();
+        world.step().unwrap();
+        let receipt = world.command_status("op:pay").unwrap();
+        assert_eq!(receipt.status, Status::Completed);
+        assert_eq!(world.submit_command(&pay).unwrap(), receipt);
+        assert_eq!(world.state().balance(A, FOOD), 0);
+        assert_eq!(world.state().reserved(A, FOOD), Some(0));
+        assert_eq!(world.state().balance(B, FOOD), 4);
+        assert_eq!(world.state().rec("commitments", "com:due").unwrap().get("status"), Some(&s("fulfilled")));
+        world.check_invariants().unwrap();
+    }
+    assert_eq!((w.state_hash(), w.journal_hash()), (restored.state_hash(), restored.journal_hash()));
+    assert_eq!(run(&mut restored, "core:settle_commitment", payment("com:due")), Status::Failed);
+    for ty in ["resource.transferred", "resource.released", "commitment.fulfilled"] {
+        assert_eq!(restored.events().iter().filter(|e| e.event_type == ty).count(), 1, "{ty}");
+    }
+}
+
+#[test]
+fn settlement_uses_only_its_paying_line_and_releases_surplus() {
+    let mut w = ledger(6);
+    assert_eq!(run(&mut w, "core:produce", line(A, "example:fuel", 2)), Status::Completed);
+    assert_eq!(run(&mut w, "core:produce", line(B, FOOD, 2)), Status::Completed);
+    accept(&mut w, "com:other", vec![line(A, FOOD, 3)], None);
+    accept(&mut w, "com:due", vec![line(A, FOOD, 1), line(B, FOOD, 2), line(A, "example:fuel", 2), line(A, FOOD, 1)], None);
+    // Two held and one free. Neither collateral nor the other commitment can pay the missing unit.
+    let before = w.events().len();
+    assert_eq!(run(&mut w, "core:settle_commitment", payment("com:due")), Status::Failed);
+    assert_eq!(w.events().len(), before);
+    assert_eq!(w.state().reserved(A, FOOD), Some(5));
+    assert_eq!(w.state().reserved(B, FOOD), Some(2));
+    assert_eq!(w.state().reserved(A, "example:fuel"), Some(2));
+    assert_eq!(w.state().rec("commitments", "com:due").unwrap().get("status"), Some(&s("accepted")));
+    assert_eq!(run(&mut w, "core:produce", line(A, FOOD, 1)), Status::Completed);
+    assert_eq!(run(&mut w, "core:settle_commitment", payment("com:due")), Status::Completed);
+    assert_eq!(w.state().balance(A, FOOD), 3);
+    assert_eq!(w.state().reserved(A, FOOD), Some(3));
+    assert_eq!(w.state().available(B, FOOD), 6);
+    assert_eq!(w.state().available(A, "example:fuel"), 2);
+    assert_eq!(run(&mut w, "core:transition_commitment", Value::map([("commitment", s("com:other")), ("to", s("cancelled"))])), Status::Completed);
+    assert_eq!(w.state().available(A, FOOD), 3);
+    w.check_invariants().unwrap();
+}
+
+#[test]
+fn rejected_destination_preserves_reservations_until_expiry() {
+    let mut w = ledger(5);
+    assert_eq!(run(&mut w, "core:produce", line(B, FOOD, 7)), Status::Completed);
+    let due = w.tick() + 4;
+    accept(&mut w, "com:due", vec![line(A, FOOD, 5)], Some(due));
+    let before = w.events().len();
+    w.submit_command(&cmd("op:pay", "core:settle_commitment", payment("com:due"))).unwrap();
+    w.step().unwrap();
+    assert_eq!(w.command_status("op:pay").unwrap().code, Some(nexus::ErrorCode::PreconditionFailed));
+    assert_eq!(w.events().len(), before);
+    assert_eq!(w.state().balance(A, FOOD), 5);
+    assert_eq!(w.state().available(A, FOOD), 0);
+    assert_eq!(w.state().balance(B, FOOD), 7);
+    assert_eq!(w.state().rec("commitments", "com:due").unwrap().get("status"), Some(&s("accepted")));
+    w.advance_to(due + 1, None).unwrap();
+    assert_eq!(w.state().rec("commitments", "com:due").unwrap().get("status"), Some(&s("expired")));
+    assert_eq!(w.state().available(A, FOOD), 5);
+    w.check_invariants().unwrap();
+}
+
 #[test]
 fn beliefs_are_scoped_and_not_corroborated_by_repetition() {
     let mut w = world();

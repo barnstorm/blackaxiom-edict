@@ -1368,8 +1368,16 @@ pub fn apply(
             if &*owner(&fa)? != field_str(&c, "debtor") || &*owner(&ta)? != field_str(&c, "creditor") {
                 return Err(precondition("accounts must belong to the debtor and creditor".into()));
             }
-            let mut out = crate::ops::apply_with_defs(s, resources, defs, &Op::Transfer { from: fa, to: ta, resource: field_str(&c, "resource").to_string(), quantity: c.get("quantity").and_then(Value::as_int).unwrap_or(0) })?;
-            out.extend(release_stored(s, resources, c.get("reservations").unwrap_or(&Value::Null))?);
+            // §12.2–3: only this commitment's holds on the paying line fund the transfer.
+            // Its other holds and any excess end with fulfillment, in the same transaction.
+            let resource = field_str(&c, "resource");
+            let reservations = c.get("reservations").unwrap_or(&Value::Null);
+            let held = reservations.as_list().unwrap_or_default().iter()
+                .filter(|r| field_str(r, "account") == fa && field_str(r, "resource") == resource)
+                .try_fold(0i64, |sum, r| sum.checked_add(i_req(r, "quantity")?).ok_or_else(|| precondition("reservation overflow".into())))?;
+            let transfer = crate::ops::apply_transfer_leg(s, resources, defs, &fa, &ta, resource, i_req(&c, "quantity")?, held)?;
+            let mut out = vec![transfer];
+            out.extend(release_stored(s, resources, reservations)?);
             s.update("commitments", &id, vec![("status", "fulfilled".into())]);
             out.push(ev("commitment.fulfilled", vec![id.clone()], Value::map([("id", id.as_str().into())])));
             Ok(out)
